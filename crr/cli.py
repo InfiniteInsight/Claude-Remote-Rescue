@@ -3725,8 +3725,11 @@ def _tab_spawner_with_reason(
         spawner = tab_spawn.spawner_for(kind, timeout)
         if spawner.available():
             return spawner, True, ""
-        return None, True, ("neither Terminal.app nor iTerm2 could be found "
-                            "(Launch Services does not know the chosen app)")
+        # Only the chosen app is checked, so name only that one; APP_NAME is
+        # the bundle name ("Terminal", "iTerm" for iTerm2).
+        app = getattr(spawner, "APP_NAME", "") or kind
+        return None, True, (f"{app}.app could not be found "
+                            "(Launch Services does not know it)")
     if system == "Linux":
         # WSL first: reach the Windows side via wt.exe (crr runs in the distro).
         if host.is_wsl():

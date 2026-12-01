@@ -9792,6 +9792,16 @@ def test_tab_spawner_with_reason_macos_without_a_terminal_app(monkeypatch):
     assert "Terminal.app" in reason
 
 
+def test_tab_spawner_with_reason_macos_names_only_the_chosen_app(monkeypatch):
+    # crr checks one app (the chosen kind), so the reason must not claim it
+    # looked for both.
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(cli.tab_spawn.ITerm2Spawner, "available", lambda self: False)
+    spawner, _expected, reason = cli._tab_spawner_with_reason(cfg.Config({"terminal": "iterm"}))
+    assert spawner is None
+    assert "iTerm.app" in reason and "Terminal.app" not in reason
+
+
 def test_tab_spawner_with_reason_other_platform(monkeypatch):
     monkeypatch.setattr(cli.platform, "system", lambda: "Windows")
     spawner, expected, reason = cli._tab_spawner_with_reason(cfg.Config())
