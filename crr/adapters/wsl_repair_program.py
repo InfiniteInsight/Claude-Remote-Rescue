@@ -27,6 +27,7 @@ from __future__ import annotations
 import collections
 import errno
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -238,10 +239,10 @@ def read_mountinfo() -> str:
 
 def repair_interop(binfmt_misc: str, *, exists, write, log) -> bool:
     """Register WSLInterop if no interop handler exists. False if that failed."""
-    if any(exists(os.path.join(binfmt_misc, name)) for name in INTEROP_HANDLERS):
+    if any(exists(posixpath.join(binfmt_misc, name)) for name in INTEROP_HANDLERS):
         log("WSLInterop present")
         return True
-    register = os.path.join(binfmt_misc, "register")
+    register = posixpath.join(binfmt_misc, "register")  # Linux paths, on any host
     if not exists(register):
         log("skip WSLInterop: binfmt_misc is not mounted (no register file)")
         return True

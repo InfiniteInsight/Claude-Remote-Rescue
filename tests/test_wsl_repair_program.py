@@ -357,6 +357,14 @@ def test_interop_is_registered_when_both_handlers_are_absent():
     assert lines == ["registered WSLInterop"]
 
 
+def test_proc_paths_are_posix_whatever_the_host(monkeypatch):
+    # Windows CI: os.path.join wrote '/bfm\\register'. The paths are Linux's.
+    import ntpath
+    monkeypatch.setattr(prog.os, "path", ntpath)
+    _ok, written, _lines = _interop(present=())
+    assert written == [("/bfm/register", ":WSLInterop:M::MZ::/init:FP\n")]
+
+
 def test_the_registration_string_is_the_one_the_existing_unit_uses():
     assert prog.INTEROP_REGISTRATION == ":WSLInterop:M::MZ::/init:FP"
     cli_src = (Path(prog.__file__).parent.parent / "cli.py").read_text(encoding="utf-8")
@@ -507,7 +515,7 @@ def test_run_command_does_not_inherit_the_callers_environment(monkeypatch):
 # --- the program is self-contained ------------------------------------------------
 
 _SRC = Path(prog.__file__).read_text(encoding="utf-8")
-_STDLIB_ALLOWED = {"__future__", "errno", "os", "re", "subprocess", "sys", "threading",
+_STDLIB_ALLOWED = {"__future__", "errno", "os", "posixpath", "re", "subprocess", "sys", "threading",
                    "collections"}
 
 
