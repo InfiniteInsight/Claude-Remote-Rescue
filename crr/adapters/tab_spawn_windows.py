@@ -96,6 +96,16 @@ def _stat_mount(path: Path) -> object:
     return os.stat(path)
 
 
+# Named so crr.cli can recognise it and point at the fix, `crr wsl-repair
+# --install` (#196), without matching on wording.
+DEAD_C_DRIVE_REASON = (
+    "the C: drive (/mnt/c) is unreadable from this process "
+    "(Input/output error): its DrvFs mount is dead in this "
+    "process's mount namespace, and a service such as crr-web can "
+    "see a different /mnt/c than your terminal shells do"
+)
+
+
 def unavailable_reason(
     binfmt_misc: Path | None = None, mnt_root: Path | None = None,
 ) -> str | None:
@@ -119,12 +129,7 @@ def unavailable_reason(
         _stat_mount(root / "c")
     except OSError as exc:
         if exc.errno == errno.EIO:
-            return (
-                "the C: drive (/mnt/c) is unreadable from this process "
-                "(Input/output error): its DrvFs mount is dead in this "
-                "process's mount namespace, and a service such as crr-web can "
-                "see a different /mnt/c than your terminal shells do"
-            )
+            return DEAD_C_DRIVE_REASON
     return "neither wt.exe nor powershell.exe was found on PATH or under /mnt/*/Users"
 
 

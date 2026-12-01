@@ -114,10 +114,35 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # v29 (2026-10-09): diagnose_scan_cap (#148 — journald host events are
     # classified from up to this many scanned lines, then capped).
     # v30 (2026-11-06): logs_default_lines (#161 — `crr logs` without --lines).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 30
+    # v31 (2026-12-01): wsl_repair_interval_seconds / wsl_repair_run_timeout_seconds
+    # (baked into the crr-wsl-repair units) and wsl_repair_stat_timeout_seconds /
+    # wsl_repair_command_timeout_seconds (baked into the root program's source) (#196).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 31
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
     assert cfg.APPLY_RULES["logs_default_lines"] == "live"
+
+
+def test_wsl_repair_defaults_and_how_they_apply():
+    # #196: the interval and the unit's run bound are baked into the units at
+    # `crr wsl-repair --install`; the two per-step waits live in the program's
+    # own source, which reads no config at all.
+    assert cfg.DEFAULTS["wsl_repair_interval_seconds"] == 300
+    assert cfg.DEFAULTS["wsl_repair_run_timeout_seconds"] == 180
+    assert cfg.DEFAULTS["wsl_repair_stat_timeout_seconds"] == 5
+    assert cfg.DEFAULTS["wsl_repair_command_timeout_seconds"] == 30
+    assert cfg.APPLY_RULES["wsl_repair_interval_seconds"] == "reinstall"
+    assert cfg.APPLY_RULES["wsl_repair_run_timeout_seconds"] == "reinstall"
+    assert cfg.APPLY_RULES["wsl_repair_stat_timeout_seconds"] == "fixed"
+    assert cfg.APPLY_RULES["wsl_repair_command_timeout_seconds"] == "fixed"
+
+
+def test_a_wsl_repair_run_outlasts_two_full_remounts():
+    # TimeoutStartSec must not kill a legitimate run: C: and D: both dead,
+    # each needing a stat that answers late plus a umount and a mount.
+    d = cfg.DEFAULTS
+    per_mount = d["wsl_repair_stat_timeout_seconds"] + 2 * d["wsl_repair_command_timeout_seconds"]
+    assert d["wsl_repair_run_timeout_seconds"] > 2 * per_mount
 
 
 def test_zombie_strikes_default_is_five():

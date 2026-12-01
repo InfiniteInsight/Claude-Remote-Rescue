@@ -23,6 +23,8 @@ Invoked only from crr.cli; no core port (core never spawns services).
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import shlex
 import shutil
@@ -30,6 +32,7 @@ import subprocess
 from pathlib import Path
 
 from crr import __version__
+from crr.adapters import wsl_repair_program
 from crr.core.config import CONFIG_DEFAULTS_VERSION, DEFAULTS
 from crr.core.service import UnitState
 
@@ -599,6 +602,202 @@ def user_manager_fallback_uninstall_argv() -> list[str]:
 def _shq(text: str) -> str:
     """Single-quote ``text`` for the bash -c script (no shlex import churn)."""
     return "'" + text.replace("'", "'\\''") + "'"
+
+
+# --- WSL self-repair (#196: systemd's namespace lost its DrvFs C:) ---------
+#
+# On 2026-12-01 the mount namespace PID 1, the user manager and crr-web share
+# lost its C: mount (stat answered EIO) while terminal shells' /mnt/c was
+# fine, so crr-web could find no Windows launcher. Separately, systemd can
+# shadow the WSLInterop binfmt handler. A root timer heals both whether or
+# not anyone is looking, and gives the tailnet-reachable dashboard no root
+# reach. The repair program is wsl_repair_program.py, installed verbatim;
+# these build its two units and the root install/uninstall around it, the
+# same wsl.exe -u root door as the user-manager fallback above.
+
+WSL_REPAIR_SERVICE = "crr-wsl-repair.service"
+WSL_REPAIR_TIMER = "crr-wsl-repair.timer"
+WSL_REPAIR_PROGRAM = "/usr/local/libexec/crr-wsl-repair"
+_SYSTEM_UNIT_DIR = "/etc/systemd/system"
+_STAGED_SUFFIX = ".crr-new"
+
+
+def wsl_repair_program_source() -> bytes:
+    """The exact bytes ``--install`` writes to ``WSL_REPAIR_PROGRAM``."""
+    return Path(wsl_repair_program.__file__).read_bytes()
+
+
+def wsl_repair_service_unit(
+    run_timeout_seconds: int = DEFAULTS["wsl_repair_run_timeout_seconds"],
+) -> str:
+    """crr-wsl-repair.service: one root run of the repair program."""
+    return (
+        _stamp()
+        + "# Runs as root in PID 1's mount namespace, which crr-web shares. Give it\n"
+        "# no namespace of its own (PrivateMounts=, ProtectSystem= and the like),\n"
+        "# or every repair lands in a private copy nobody else sees.\n"
+        "[Unit]\n"
+        "Description=crr: re-register WSL interop and remount dead DrvFs drives (#196)\n"
+        "ConditionVirtualization=wsl\n"
+        "# Register into the binfmt_misc instance systemd left in place, not one\n"
+        "# it is about to mount over.\n"
+        "After=proc-sys-fs-binfmt_misc.mount\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "# Not yes: a unit stuck in active (exited) is never run again when the\n"
+        "# timer or a binfmt_misc remount wants it a second time.\n"
+        "RemainAfterExit=no\n"
+        f"TimeoutStartSec={run_timeout_seconds}s\n"
+        f"ExecStart=/usr/bin/python3 -I {WSL_REPAIR_PROGRAM}\n"
+        "\n"
+        "[Install]\n"
+        "# multi-user.target covers boot. Wanting the mount unit re-runs the repair\n"
+        "# whenever systemd remounts binfmt_misc, which is what drops WSLInterop.\n"
+        "WantedBy=multi-user.target proc-sys-fs-binfmt_misc.mount\n"
+    )
+
+
+def wsl_repair_timer_unit(
+    interval_seconds: int = DEFAULTS["wsl_repair_interval_seconds"],
+) -> str:
+    """crr-wsl-repair.timer: the periodic backstop (#196)."""
+    return (
+        _stamp()
+        + "[Unit]\n"
+        f"Description=crr: run crr-wsl-repair every {interval_seconds}s (#196)\n"
+        "ConditionVirtualization=wsl\n"
+        "\n"
+        "[Timer]\n"
+        "# An OnBootSec already past when the timer starts fires at once, so\n"
+        "# --install usually runs the first repair straight away.\n"
+        f"OnBootSec={interval_seconds}s\n"
+        "# Not OnUnitActiveSec: the oneshot never stays active, so that would\n"
+        "# schedule one run and then none (learned on a hand-made interop timer).\n"
+        f"OnUnitInactiveSec={interval_seconds}s\n"
+        "# The interval is the judgment call; the timer keeps to it.\n"
+        "AccuracySec=1s\n"
+        f"Unit={WSL_REPAIR_SERVICE}\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+
+
+def wsl_repair_files(
+    interval_seconds: int, run_timeout_seconds: int,
+) -> list[tuple[str, bytes, str]]:
+    """(path, exact content, mode) for each file ``--install`` writes."""
+    return [
+        (WSL_REPAIR_PROGRAM, wsl_repair_program_source(), "0755"),
+        (f"{_SYSTEM_UNIT_DIR}/{WSL_REPAIR_SERVICE}",
+         wsl_repair_service_unit(run_timeout_seconds).encode("utf-8"), "0644"),
+        (f"{_SYSTEM_UNIT_DIR}/{WSL_REPAIR_TIMER}",
+         wsl_repair_timer_unit(interval_seconds).encode("utf-8"), "0644"),
+    ]
+
+
+def _install_file_steps(path: str, content: bytes, mode: str) -> list[str]:
+    """Write ``content`` to ``path`` as root:root ``mode``, verified first.
+
+    The content travels as base64, which no quoting layer can alter: wsl.exe
+    hands the command line to root's shell inside interop's double quotes,
+    where ``$``, backquotes and backslashes in the program's source would be
+    expanded before bash -c saw them. The sha256 check proves the bytes on
+    disk are crr's before the file is renamed into place.
+    """
+    staged = path + _STAGED_SUFFIX
+    payload = base64.b64encode(content).decode("ascii")
+    digest = hashlib.sha256(content).hexdigest()
+    return [
+        f"printf '%s' {_shq(payload)} | base64 -d > {_shq(staged)}",
+        f"echo {_shq(f'{digest}  {staged}')} | sha256sum -c --status",
+        f"chown root:root {_shq(staged)}",
+        f"chmod {mode} {_shq(staged)}",
+        f"mv -f {_shq(staged)} {_shq(path)}",
+    ]
+
+
+def wsl_repair_install_script(
+    interval_seconds: int, run_timeout_seconds: int, *, root: str = "",
+) -> str:
+    """The bash script ``wsl_repair_install_argv`` runs as root.
+
+    ``root`` prefixes every path; tests run the script against a scratch
+    root. Each step runs only if the one before succeeded.
+    """
+    steps = ["umask 022", f"mkdir -p {_shq(root + os.path.dirname(WSL_REPAIR_PROGRAM))}"]
+    for path, content, mode in wsl_repair_files(interval_seconds, run_timeout_seconds):
+        steps += _install_file_steps(root + path, content, mode)
+    steps += [
+        "systemctl daemon-reload",
+        # The service is enabled for its own WantedBy: boot, and the
+        # binfmt_misc mount. --now on the timer runs the first repair at once.
+        f"systemctl enable {WSL_REPAIR_SERVICE}",
+        f"systemctl enable --now {WSL_REPAIR_TIMER}",
+    ]
+    return " && ".join(steps)
+
+
+def wsl_repair_install_argv(interval_seconds: int, run_timeout_seconds: int) -> list[str]:
+    """Word-form argv installing + enabling crr-wsl-repair as root."""
+    script = wsl_repair_install_script(interval_seconds, run_timeout_seconds)
+    return [_WSL_EXE, "-u", "root", "--", "bash", "-c", script]
+
+
+def wsl_repair_uninstall_script(*, root: str = "") -> str:
+    """The bash script ``wsl_repair_uninstall_argv`` runs as root."""
+    paths = [root + path for path, _content, _mode in wsl_repair_files(
+        DEFAULTS["wsl_repair_interval_seconds"], DEFAULTS["wsl_repair_run_timeout_seconds"])]
+    doomed = " ".join(_shq(p) for path in paths for p in (path, path + _STAGED_SUFFIX))
+    return (
+        f"systemctl disable --now {WSL_REPAIR_TIMER}; "
+        f"systemctl disable {WSL_REPAIR_SERVICE}; "
+        f"rm -f {doomed} && systemctl daemon-reload"
+    )
+
+
+def wsl_repair_uninstall_argv() -> list[str]:
+    """Word-form argv disabling + removing crr-wsl-repair as root."""
+    return [_WSL_EXE, "-u", "root", "--", "bash", "-c", wsl_repair_uninstall_script()]
+
+
+def wsl_repair_state(timeout_seconds: float) -> str:
+    """Tri-state install probe: "installed" | "missing" | "unknown".
+
+    Installed means the timer AND the service are enabled: the service's own
+    enablement is the binfmt_misc hook. Needs no root. Every probe failure
+    degrades to "unknown", never a guess (F16).
+    """
+    if shutil.which("systemctl") is None:
+        return "unknown"
+    try:
+        r = subprocess.run(
+            ["systemctl", "is-enabled", WSL_REPAIR_TIMER, WSL_REPAIR_SERVICE],
+            capture_output=True, text=True, timeout=timeout_seconds,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return "unknown"
+    answers = (r.stdout or "").split()
+    if len(answers) != 2:
+        return "unknown"
+    if answers == ["enabled", "enabled"]:
+        return "installed"
+    known = ("enabled", "not-found", "disabled", "masked", "static")
+    return "missing" if all(a in known for a in answers) else "unknown"
+
+
+def wsl_repair_program_state(path: str = WSL_REPAIR_PROGRAM) -> str:
+    """Is the installed program this build's? "current" | "differs" |
+    "missing" | "unreadable". A crr upgrade leaves the old copy running
+    until ``crr wsl-repair --install`` is run again."""
+    try:
+        installed = Path(path).read_bytes()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unreadable"
+    return "current" if installed == wsl_repair_program_source() else "differs"
 
 
 def unit_states(timeout: float) -> list[UnitState] | None:

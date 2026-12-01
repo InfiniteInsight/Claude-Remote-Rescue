@@ -223,10 +223,13 @@ def _no_real_service_probes(request, monkeypatch):
     real unit's PATH, and a stand-in ``claude`` the test put on PATH would
     lose to the real one.
 
+    The crr-wsl-repair timer's state (#196) answers "unknown" the same way:
+    the WSL tab-refusal path asks the system manager about it.
+
     Tests that need an answer stub ``systemd.web_unit_props``,
-    ``scheduled_task.crr_tasks_installed`` or ``*.installed_revive_path``
-    themselves; the adapter tests of the probes opt out with
-    ``real_service_probes``.
+    ``scheduled_task.crr_tasks_installed``, ``*.installed_revive_path`` or
+    ``systemd.wsl_repair_state`` themselves; the adapter tests of the probes
+    opt out with ``real_service_probes``.
     """
     if "real_service_probes" in request.keywords:
         return
@@ -236,3 +239,6 @@ def _no_real_service_probes(request, monkeypatch):
     monkeypatch.setattr(scheduled_task, "crr_tasks_installed", lambda timeout: False)
     monkeypatch.setattr(systemd, "installed_revive_path", lambda home: None)
     monkeypatch.setattr(launchd, "installed_revive_path", lambda home: None)
+    # The crr-wsl-repair timer's install state (#196), asked of the SYSTEM
+    # manager whenever a WSL tab refusal is about a dead C:.
+    monkeypatch.setattr(systemd, "wsl_repair_state", lambda timeout: "unknown")
