@@ -452,6 +452,19 @@ def test_it_refuses_to_run_as_a_normal_user():
     assert "root" in rec.lines[0]
 
 
+def test_it_imports_where_os_has_no_geteuid():
+    # crr.cli and the systemd adapter import this module on every platform,
+    # and Windows' os has no geteuid: binding it at import broke crr there.
+    import subprocess
+    code = ("import os, runpy; os.__dict__.pop('geteuid', None); "
+            f"ns = runpy.run_path({str(Path(prog.__file__))!r}, run_name='crr_probe'); "
+            "print(ns['repair'](argv=[], log=lambda line: None))")
+    r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True,
+                       text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "2"  # and with no way to tell, it refuses to run
+
+
 # --- the real side-effect primitives, on harmless targets ------------------------
 
 def test_bounded_stat_reports_ok_and_errors(tmp_path):
@@ -471,6 +484,7 @@ def test_bounded_stat_gives_up_on_a_stat_that_hangs():
     assert time.monotonic() - start < 5
 
 
+@pytest.mark.skipif(os.name != "posix", reason="runs real POSIX tools (true, sh, sleep)")
 def test_run_command_reports_success_failure_and_timeout():
     assert prog.run_command(["true"], 5) == (True, "")
     ok, detail = prog.run_command(["sh", "-c", "echo no such device >&2; exit 32"], 5)
@@ -483,6 +497,7 @@ def test_run_command_reports_success_failure_and_timeout():
     assert time.monotonic() - start < 5
 
 
+@pytest.mark.skipif(os.name != "posix", reason="runs real POSIX tools (true, sh, sleep)")
 def test_run_command_does_not_inherit_the_callers_environment(monkeypatch):
     monkeypatch.setenv("CRR_LEAK", "yes")
     ok, detail = prog.run_command(["sh", "-c", 'test -z "$CRR_LEAK" || exit 3'], 5)

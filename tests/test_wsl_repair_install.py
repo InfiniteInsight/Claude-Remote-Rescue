@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -164,6 +165,15 @@ def test_uninstall_argv_disables_and_removes_everything():
 
 
 # --- the scripts, run --------------------------------------------------------------
+#
+# The install and uninstall scripts only ever run as root inside a WSL distro,
+# and they use GNU coreutils (sha256sum, base64 -d). Running them anywhere
+# else tests the host's tools, not the scripts: macOS has no sha256sum.
+
+_LINUX_ONLY = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="the root scripts run only in a WSL (Linux) distro, with GNU coreutils")
+
 
 def _fake_root(tmp_path):
     """A scratch root, plus a bin dir whose systemctl and chown only log."""
@@ -188,6 +198,7 @@ def _mode(path):
     return stat.S_IMODE(os.stat(path).st_mode)
 
 
+@_LINUX_ONLY
 @pytest.mark.parametrize("through_outer_shell", [False, True])
 def test_install_script_installs_the_files_then_enables(tmp_path, through_outer_shell):
     root, env = _fake_root(tmp_path)
@@ -214,6 +225,7 @@ def test_install_script_installs_the_files_then_enables(tmp_path, through_outer_
     ]
 
 
+@_LINUX_ONLY
 def test_install_script_stops_when_a_payload_does_not_check_out(tmp_path):
     root, env = _fake_root(tmp_path)
     script = systemd.wsl_repair_install_script(INTERVAL, RUN_TIMEOUT, root=str(root))
@@ -225,6 +237,7 @@ def test_install_script_stops_when_a_payload_does_not_check_out(tmp_path):
     assert _log(tmp_path, "systemctl") == []
 
 
+@_LINUX_ONLY
 def test_uninstall_script_removes_the_files_and_reloads(tmp_path):
     root, env = _fake_root(tmp_path)
     install = systemd.wsl_repair_install_script(INTERVAL, RUN_TIMEOUT, root=str(root))

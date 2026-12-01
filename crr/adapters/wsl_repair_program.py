@@ -295,13 +295,18 @@ def repair_mounts(mounts: list, *, stat, run, log) -> bool:
 
 def repair(*, argv, read_mountinfo=read_mountinfo, exists=os.path.exists,
            write=write_register, stat=bounded_stat, run=run_command, log=log,
-           geteuid=os.geteuid, binfmt_misc=BINFMT_MISC) -> int:
+           geteuid=None, binfmt_misc=BINFMT_MISC) -> int:
     """One run. 0 when nothing it tried failed, 1 when something did, 2 when
-    it refused to run at all."""
+    it refused to run at all.
+
+    ``geteuid`` is looked up per call, never bound at import: crr imports
+    this module on every platform, and Windows' os has no geteuid.
+    """
     if argv:
         log("crr-wsl-repair takes no arguments (crr-wsl-repair.service runs it)")
         return 2
-    if geteuid() != 0:
+    geteuid = geteuid or getattr(os, "geteuid", None)
+    if geteuid is None or geteuid() != 0:
         log("crr-wsl-repair must run as root")
         return 2
     ok = repair_interop(binfmt_misc, exists=exists, write=write, log=log)
