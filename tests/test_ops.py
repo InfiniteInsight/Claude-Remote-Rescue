@@ -2258,3 +2258,62 @@ def test_after_a_clean_exit_the_reviver_has_nothing_to_revive(tmp_path):
         store.scan().entries, FakeBoot(), _PerPidProbe(alive=()), FakeTmux(),
         store, archive, max_strikes=5, now=_NOW, remote_control_enabled=False)
     assert outcome.revived == []
+
+
+# --- the no-spawner reason (#195) -------------------------------------------
+
+_REASON = "the C: drive (/mnt/c) is unreadable from this process (Input/output error)"
+
+
+def test_detmux_no_spawner_message_carries_the_reason(tmp_path):
+    store, archive = JournalStore(tmp_path), ArchiveStore(tmp_path)
+    _seed_parked(store, 42, "crr-8a1b2c3d")
+    res = ops.detmux(store, archive, FakeTmux(live={"crr-8a1b2c3d"}), FakeBoot(), FakeProbe(),
+                     42, _NOW, tab_spawner=None, tab_unavailable_reason=_REASON)
+    assert not res.ok
+    assert res.message == f"no terminal tab spawner available on this host: {_REASON}"
+
+
+def test_detmux_no_spawner_message_is_unchanged_without_a_reason(tmp_path):
+    store, archive = JournalStore(tmp_path), ArchiveStore(tmp_path)
+    _seed_parked(store, 42, "crr-8a1b2c3d")
+    res = ops.detmux(store, archive, FakeTmux(live={"crr-8a1b2c3d"}), FakeBoot(), FakeProbe(),
+                     42, _NOW, tab_spawner=None)
+    assert res.message == "no terminal tab spawner available on this host"
+
+
+def test_untmux_no_spawner_message_carries_the_reason(tmp_path):
+    store, archive = JournalStore(tmp_path), ArchiveStore(tmp_path)
+    _seed_parked(store, 42, "crr-8a1b2c3d")
+    tmux = FakeTmux(live={"crr-8a1b2c3d"})
+    res = ops.untmux(store, archive, tmux, FakeBoot(), FakeProbe(), 42, _NOW,
+                     tab_spawner=None, tab_unavailable_reason=_REASON)
+    assert not res.ok
+    assert res.message == f"no terminal tab spawner available on this host: {_REASON}"
+    assert tmux.killed == []
+
+
+def test_untmux_no_spawner_message_is_unchanged_without_a_reason(tmp_path):
+    store, archive = JournalStore(tmp_path), ArchiveStore(tmp_path)
+    _seed_parked(store, 42, "crr-8a1b2c3d")
+    res = ops.untmux(store, archive, FakeTmux(live={"crr-8a1b2c3d"}), FakeBoot(), FakeProbe(),
+                     42, _NOW, tab_spawner=None)
+    assert res.message == "no terminal tab spawner available on this host"
+
+
+def test_open_tab_no_spawner_suffix_carries_the_reason():
+    msg, landed = ops._open_tab(None, "crr-8a1b2c3d", unavailable_reason=_REASON)
+    assert landed is False
+    assert msg == (f" (no tab spawner on this host: {_REASON} — "
+                   "attach with: tmux attach -t crr-8a1b2c3d)")
+
+
+def test_reopen_crashed_threads_the_reason_into_the_suffix(tmp_path):
+    store, archive = JournalStore(tmp_path), ArchiveStore(tmp_path)
+    _seed(store, 42, boot="old-boot", claude=_claude())
+    ctrl, flags = _idle_ctrl_flags()
+    res = ops.reopen(store, archive, FakeTmux(live=set()), ctrl, flags, FakeBoot(), FakeProbe(),
+                     42, _NOW, grace=0.1, remote_control=True, tab_spawner=None,
+                     tabs_expected=True, tab_unavailable_reason=_REASON)
+    assert res.ok and _REASON in res.message
+    assert "attach with: tmux attach -t" in res.message

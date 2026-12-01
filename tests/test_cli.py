@@ -1040,7 +1040,7 @@ def test_cmd_reopen_warns_on_stderr_but_still_exits_zero_when_no_tab_opened(
     # a script must not start reading a live session as a failure. So: loud
     # on stderr, exit 0.
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
-    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (None, True))
+    monkeypatch.setattr(cli, "_tab_spawner_with_reason", lambda config, **k: (None, True, ""))
     monkeypatch.setattr(cli.ops, "reopen",
                         lambda *a, **k: cli.ops.OpResult(True, "reopened 42 as crr-abc12345",
                                                           degraded=True))
@@ -1054,7 +1054,7 @@ def test_cmd_reopen_warns_on_stderr_but_still_exits_zero_when_no_tab_opened(
 
 def test_cmd_reopen_stays_quiet_when_the_tab_opened(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
-    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (None, True))
+    monkeypatch.setattr(cli, "_tab_spawner_with_reason", lambda config, **k: (None, True, ""))
     monkeypatch.setattr(cli.ops, "reopen",
                         lambda *a, **k: cli.ops.OpResult(True, "reopened 42 (opened in a new tab)"))
     monkeypatch.setattr(cli.tmux, "RealTmux", lambda *a, **k: type("T", (), {"available": lambda s: True, "attached_sessions": lambda s: set()})())
@@ -3255,7 +3255,7 @@ def test_reopen_revives_one_crashed_session(tmp_path, monkeypatch):
     # Windows Terminal tab per suite run whose dead `tmux attach` outlived
     # the test (bug 2026-09-03; see conftest._forbid_unstubbed_tab_spawn).
     # The tmux revival below is the behavior under test, not the tab.
-    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (None, False))
+    monkeypatch.setattr(cli, "_tab_spawner_with_reason", lambda config, **k: (None, False, ""))
 
     store = JournalStore(tmp_path)
     sid = "dddddddd-4444-4444-8444-444444444444"
@@ -3294,7 +3294,7 @@ def test_reopen_headless_drops_you_into_tmux(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
     monkeypatch.setattr(cli.boot_identity, "detect", lambda: _FakeBoot())
     monkeypatch.setattr(cli.tmux, "RealTmux", _FakeTmuxRescued)  # available(), list_sessions()
-    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (None, False))  # headless
+    monkeypatch.setattr(cli, "_tab_spawner_with_reason", lambda config, **k: (None, False, ""))  # headless
     monkeypatch.delenv("TMUX", raising=False)  # not in tmux
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
@@ -3323,7 +3323,7 @@ def test_reopen_headless_ghost_still_drops_you_in(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
     monkeypatch.setattr(cli.boot_identity, "detect", lambda: _FakeBoot())
     monkeypatch.setattr(cli.tmux, "RealTmux", _FakeTmuxRescued)
-    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (None, False))
+    monkeypatch.setattr(cli, "_tab_spawner_with_reason", lambda config, **k: (None, False, ""))
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
@@ -3416,7 +3416,7 @@ def _stub_reopen_env(monkeypatch, tmp_path):
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
     monkeypatch.setattr(cli.boot_identity, "detect", lambda: _FakeBoot())
     monkeypatch.setattr(cli.tmux, "RealTmux", _FakeTmuxRescued)
-    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (None, True))
+    monkeypatch.setattr(cli, "_tab_spawner_with_reason", lambda config, **k: (None, True, ""))
     calls = []
 
     def fake_reopen(*a, **k):
@@ -3544,7 +3544,7 @@ def test_detmux_attaches_a_session_via_cli(tmp_path, monkeypatch, capsys):
             pass
 
     monkeypatch.setattr(cli.tmux, "RealTmux", _FakeTmux)
-    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (_FakeTab(), True))
+    monkeypatch.setattr(cli, "_tab_spawner_with_reason", lambda config, **k: (_FakeTab(), True, ""))
 
     store = JournalStore(tmp_path)
     store.write(new_entry(
@@ -3612,7 +3612,7 @@ def test_untmux_kills_and_relaunches_via_cli(tmp_path, monkeypatch, capsys):
             opened.append((list(argv), cwd))
 
     monkeypatch.setattr(cli.tmux, "RealTmux", _FakeTmux)
-    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (_FakeTab(), True))
+    monkeypatch.setattr(cli, "_tab_spawner_with_reason", lambda config, **k: (_FakeTab(), True, ""))
 
     store = JournalStore(tmp_path)
     store.write(new_entry(
@@ -9729,3 +9729,122 @@ def test_every_tmux_adapter_in_cli_is_built_by_the_helper():
     # A site that builds RealTmux directly would spawn under its caller's PATH.
     source = Path(cli.__file__).read_text(encoding="utf-8")
     assert source.count("tmux.RealTmux(") == 1
+
+
+# --- _tab_spawner_with_reason (#195) ----------------------------------------
+
+def test_tab_spawner_with_reason_has_no_reason_when_a_spawner_exists(monkeypatch):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: True)
+    monkeypatch.setattr(cli.tab_spawn_windows.WindowsTerminalSpawner, "available",
+                        lambda self, probe=False: True)
+    spawner, expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert isinstance(spawner, cli.tab_spawn_windows.WindowsTerminalSpawner)
+    assert expected is True and reason == ""
+
+
+def test_tab_spawner_with_reason_returns_the_adapters_reason_under_wsl(monkeypatch):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: True)
+    monkeypatch.setattr(cli.tab_spawn_windows, "wt_path", lambda: None)
+    monkeypatch.setattr(cli.tab_spawn_windows, "powershell_path", lambda: None)
+    monkeypatch.setattr(cli.tab_spawn_windows, "interop_registered", lambda: True)
+    monkeypatch.setattr(cli.tab_spawn_windows, "_stat_mount",
+                        lambda p: (_ for _ in ()).throw(OSError(5, "Input/output error")))
+    spawner, expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert spawner is None and expected is True
+    assert "/mnt/c" in reason and "Input/output error" in reason
+
+
+def test_tab_spawner_with_reason_wsl_without_interop(monkeypatch):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: True)
+    monkeypatch.setattr(cli.tab_spawn_windows, "interop_registered", lambda: False)
+    spawner, _expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert spawner is None
+    assert "WSLInterop" in reason
+
+
+def test_tab_spawner_with_reason_headless_linux(monkeypatch):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: False)
+    monkeypatch.setattr(cli.os, "environ", {})
+    spawner, expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert spawner is None and expected is False
+    assert "DISPLAY" in reason and "WAYLAND_DISPLAY" in reason
+
+
+def test_tab_spawner_with_reason_linux_desktop_without_a_terminal(monkeypatch):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: False)
+    monkeypatch.setattr(cli.os, "environ", {"DISPLAY": ":0"})
+    monkeypatch.setattr(cli.tab_spawn_linux, "detect", lambda *a, **k: None)
+    spawner, expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert spawner is None and expected is True
+    assert "gnome-terminal" in reason and "konsole" in reason
+
+
+def test_tab_spawner_with_reason_macos_without_a_terminal_app(monkeypatch):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(cli.tab_spawn.TerminalAppSpawner, "available", lambda self: False)
+    spawner, expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert spawner is None and expected is True
+    assert "Terminal.app" in reason
+
+
+def test_tab_spawner_with_reason_macos_names_only_the_chosen_app(monkeypatch):
+    # crr checks one app (the chosen kind), so the reason must not claim it
+    # looked for both.
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(cli.tab_spawn.ITerm2Spawner, "available", lambda self: False)
+    spawner, _expected, reason = cli._tab_spawner_with_reason(cfg.Config({"terminal": "iterm"}))
+    assert spawner is None
+    assert "iTerm.app" in reason and "Terminal.app" not in reason
+
+
+def test_tab_spawner_with_reason_other_platform(monkeypatch):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Windows")
+    spawner, expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert spawner is None and expected is False
+    assert reason
+
+
+def test_tab_spawner_two_tuple_is_unchanged(monkeypatch):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Windows")
+    assert cli._tab_spawner(cfg.Config()) == (None, False)
+
+
+@pytest.mark.skipif(platform.system() not in ("Linux", "Darwin"), reason="needs the Linux or macOS boot adapter")
+@pytest.mark.parametrize("command", ["untrack", "untmux"])
+def test_untrack_and_untmux_refusal_names_the_reason(tmp_path, monkeypatch, capsys, command):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    name = "crr-reasontest"
+
+    class _FakeTmux:
+        def __init__(self, *a, **k):
+            pass
+
+        def available(self):
+            return True
+
+        def list_sessions(self):
+            return {name}
+
+        def attached_sessions(self):
+            return set()
+
+    monkeypatch.setattr(cli.tmux, "RealTmux", _FakeTmux)
+    monkeypatch.setattr(cli, "_tab_spawner_with_reason",
+                        lambda config, **k: (None, True, "R-EASON"))
+    store = JournalStore(tmp_path)
+    store.write(new_entry(
+        pid=42, cwd=str(tmp_path), host="tmux", shell="zsh", boot_id="old-boot",
+        now="2026-07-24T00:00:00Z", claude=_claude_field(),
+    ))
+    entry = store.read(42)
+    entry["tmux_session"] = name
+    store.write(entry)
+
+    rc = cli.main([command, "42"])
+    assert rc == 1
+    assert "no terminal tab spawner available on this host: R-EASON" in capsys.readouterr().err

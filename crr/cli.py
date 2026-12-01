@@ -3685,6 +3685,20 @@ def _cmd_dismiss(args: argparse.Namespace) -> int:
 def _tab_spawner(config: cfg.Config, *, probe: bool = False) -> tuple[object | None, bool]:
     """Return ``(spawner, tabs_expected)`` for this host.
 
+    The 2-tuple form of ``_tab_spawner_with_reason`` for callers that do not
+    surface why no spawner is available. See that function for the rules."""
+    spawner, tabs_expected, _reason = _tab_spawner_with_reason(config, probe=probe)
+    return spawner, tabs_expected
+
+
+def _tab_spawner_with_reason(
+    config: cfg.Config, *, probe: bool = False,
+) -> tuple[object | None, bool, str]:
+    """Return ``(spawner, tabs_expected, reason)`` for this host.
+
+    ``reason`` is "" when a spawner exists; otherwise a short plain-English
+    account of why none does, for the refusal a user reads (#195).
+
     The wt liveness probe (``wt.exe --version``) is never run: it opens a
     GUI help window (wt is a GUI app with no console), and the tiered
     launcher fallthrough in ``open_tab`` makes it redundant — a broken alias
@@ -3709,7 +3723,13 @@ def _tab_spawner(config: cfg.Config, *, probe: bool = False) -> tuple[object | N
     if system == "Darwin":
         kind = tab_spawn.choose(config.get("terminal"), os.environ)
         spawner = tab_spawn.spawner_for(kind, timeout)
-        return (spawner if spawner.available() else None), True
+        if spawner.available():
+            return spawner, True, ""
+        # Only the chosen app is checked, so name only that one; APP_NAME is
+        # the bundle name ("Terminal", "iTerm" for iTerm2).
+        app = getattr(spawner, "APP_NAME", "") or kind
+        return None, True, (f"{app}.app could not be found "
+                            "(Launch Services does not know it)")
     if system == "Linux":
         # WSL first: reach the Windows side via wt.exe (crr runs in the distro).
         if host.is_wsl():
@@ -3721,14 +3741,23 @@ def _tab_spawner(config: cfg.Config, *, probe: bool = False) -> tuple[object | N
                 host.distro_name(os.environ, timeout=config.get("interop_timeout_seconds")),
             )
             if spawner.available(probe=probe):
-                return spawner, True
+                return spawner, True, ""
             # No usable spawner, but this host still owes a tab.
-            return None, True
+            return None, True, (spawner.unavailable_reason()
+                                or "the Windows launcher did not answer its probe")
         # A graphical session is the "should have tabs" signal on native
         # Linux; without one there is no display to draw a tab on.
         graphical = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-        return tab_spawn_linux.detect(config.get("terminal"), os.environ, timeout), graphical
-    return None, False
+        linux_spawner = tab_spawn_linux.detect(config.get("terminal"), os.environ, timeout)
+        if linux_spawner is not None:
+            return linux_spawner, graphical, ""
+        if not graphical:
+            return None, graphical, ("no graphical session (DISPLAY and "
+                                     "WAYLAND_DISPLAY are unset), so there is no "
+                                     "display to open a tab on")
+        return None, graphical, ("no supported terminal app found (looked for "
+                                 "gnome-terminal, konsole, kitty and wezterm)")
+    return None, False, "this platform has no supported terminal tab spawner"
 
 
 def _host_crash_loop_records(records: list[dict]) -> list[dict]:
@@ -3792,7 +3821,7 @@ def _cmd_reopen(args: argparse.Namespace) -> int:
     controller = process_probe.PsProcessController(config.get("interop_timeout_seconds"))
     sd = state_dir.state_dir()
     flags = FlagStore(sd)
-    spawner, tabs_expected = _tab_spawner(config)
+    spawner, tabs_expected, tab_reason = _tab_spawner_with_reason(config)
     # One lock across restore + reopen for --sid: released in between, the
     # watchdog could revive (and re-key) the restored entry first, and the
     # reopen below would then miss it by pid.
@@ -3828,6 +3857,7 @@ def _cmd_reopen(args: argparse.Namespace) -> int:
                          grace=config.get("close_grace_seconds"),
                          remote_control=config.get("remote_control"),
                          tab_spawner=spawner, tabs_expected=tabs_expected,
+                         tab_unavailable_reason=tab_reason,
                          crr_bin=_resolve_service_bin(None),
                          tab_health=tab_health.TabHealthStore(sd))
     print(res.message, file=sys.stdout if res.ok else sys.stderr)
@@ -3899,9 +3929,10 @@ def _cmd_untrack(args: argparse.Namespace) -> int:
         return 2
     probe = process_probe.PsProcessProbe(config.get("interop_timeout_seconds"))
     sd = state_dir.state_dir()
+    spawner, _expected, tab_reason = _tab_spawner_with_reason(config)
     with mutation_lock(sd):
         res = ops.detmux(JournalStore(sd), ArchiveStore(sd), tmux_spawner, boot, probe, args.pid, _now(),
-                         tab_spawner=_tab_spawner(config)[0],
+                         tab_spawner=spawner, tab_unavailable_reason=tab_reason,
                          tab_health=tab_health.TabHealthStore(sd))
     print(res.message, file=sys.stdout if res.ok else sys.stderr)
     return 0 if res.ok else 1
@@ -3920,9 +3951,10 @@ def _cmd_untmux(args: argparse.Namespace) -> int:
         return 2
     probe = process_probe.PsProcessProbe(config.get("interop_timeout_seconds"))
     sd = state_dir.state_dir()
+    spawner, _expected, tab_reason = _tab_spawner_with_reason(config)
     with mutation_lock(sd):
         res = ops.untmux(JournalStore(sd), ArchiveStore(sd), tmux_spawner, boot, probe, args.pid, _now(),
-                         tab_spawner=_tab_spawner(config)[0],
+                         tab_spawner=spawner, tab_unavailable_reason=tab_reason,
                          tab_health=tab_health.TabHealthStore(sd))
     print(res.message, file=sys.stdout if res.ok else sys.stderr)
     return 0 if res.ok else 1
@@ -5605,11 +5637,12 @@ def _cmd_web(args: argparse.Namespace) -> int:
             if op == "remove":
                 res = ops.remove(store, archive, pid, _now())
             elif op == "reopen":
-                spawner, tabs_expected = _tab_spawner(config)
+                spawner, tabs_expected, tab_reason = _tab_spawner_with_reason(config)
                 res = ops.reopen(store, archive, tmux_spawner, controller, flags, boot, probe,
                                   pid, _now(), grace=config.get("close_grace_seconds"),
                                   remote_control=config.get("remote_control"),
                                   tab_spawner=spawner, tabs_expected=tabs_expected,
+                                  tab_unavailable_reason=tab_reason,
                                   crr_bin=_resolve_service_bin(None),
                                   tab_health=tab_health.TabHealthStore(sd))
             elif op == "close":
@@ -5619,12 +5652,14 @@ def _cmd_web(args: argparse.Namespace) -> int:
                 res = ops.kick(store, controller, flags, boot, probe, pid,
                                 grace=config.get("close_grace_seconds"))
             elif op in ("untrack", "detmux"):  # detmux: deprecated alias, same op
+                spawner, _expected, tab_reason = _tab_spawner_with_reason(config)
                 res = ops.detmux(store, archive, tmux_spawner, boot, probe, pid, _now(),
-                                  tab_spawner=_tab_spawner(config)[0],
+                                  tab_spawner=spawner, tab_unavailable_reason=tab_reason,
                                   tab_health=tab_health.TabHealthStore(sd))
             elif op == "untmux":
+                spawner, _expected, tab_reason = _tab_spawner_with_reason(config)
                 res = ops.untmux(store, archive, tmux_spawner, boot, probe, pid, _now(),
-                                  tab_spawner=_tab_spawner(config)[0],
+                                  tab_spawner=spawner, tab_unavailable_reason=tab_reason,
                                   tab_health=tab_health.TabHealthStore(sd))
             else:
                 return False, f"unknown op {op}", False

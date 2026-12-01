@@ -8,6 +8,7 @@ Linux CI — only the builder/parse logic is; the real wt.exe integration is
 author-verified on Windows (task #8's Windows replay).
 """
 
+import errno
 import subprocess
 
 import pytest
@@ -199,9 +200,11 @@ def test_available_default_never_calls_the_gui_probe(monkeypatch):
     assert tsw.WindowsTerminalSpawner(5).available() is True
 
 
-def test_available_default_still_requires_wt_and_interop(monkeypatch):
+def test_available_default_still_requires_a_windows_launcher_and_interop(monkeypatch, tmp_path):
     monkeypatch.setattr(tsw, "wt_path", lambda: None)
+    monkeypatch.setattr(tsw, "powershell_path", lambda: None)
     monkeypatch.setattr(tsw, "interop_registered", lambda: True)
+    monkeypatch.setattr(tsw, "MNT_ROOT", tmp_path / "no-mnt")
     assert tsw.WindowsTerminalSpawner(5).available() is False
 
 
@@ -515,3 +518,155 @@ def test_a_timeout_does_not_fall_through(monkeypatch):
     # A cold Windows Terminal may still open the tab (#53). Trying the next
     # tier would risk a second window; exactly one attempt must be made.
     assert len(calls) == 1
+
+
+# --- unavailable_reason (#195) ---------------------------------------------
+#
+# "no terminal tab spawner available on this host" named nothing. The reason
+# is ordered: interop first (nothing Windows can run without it), then the
+# dead C: mount (the live case: a systemd service whose namespace holds a
+# DrvFs mount that answers EIO), then the plain "not found".
+
+def _fake_binfmt(tmp_path, *, enabled):
+    root = tmp_path / "binfmt_misc"
+    root.mkdir()
+    if enabled:
+        (root / "WSLInterop").write_text("enabled\ninterpreter /init\n")
+    return root
+
+
+def _no_launchers(monkeypatch):
+    monkeypatch.setattr(tsw, "wt_path", lambda: None)
+    monkeypatch.setattr(tsw, "powershell_path", lambda: None)
+
+
+def _raises(exc):
+    def _call(*_a, **_k):
+        raise exc
+
+    return _call
+
+
+def test_powershell_path_is_which_powershell_exe(monkeypatch):
+    seen = []
+    monkeypatch.setattr(tsw.shutil, "which",
+                        lambda b: seen.append(b) or "/mnt/c/Windows/powershell.exe")
+    assert tsw.powershell_path() == "/mnt/c/Windows/powershell.exe"
+    assert seen == ["powershell.exe"]
+
+
+def test_unavailable_reason_is_none_when_usable(monkeypatch, tmp_path):
+    monkeypatch.setattr(tsw, "wt_path", lambda: "/mnt/c/wt.exe")
+    monkeypatch.setattr(tsw, "powershell_path", lambda: None)
+    assert tsw.unavailable_reason(binfmt_misc=_fake_binfmt(tmp_path, enabled=True)) is None
+
+
+def test_unavailable_reason_names_the_missing_interop_handler(monkeypatch, tmp_path):
+    monkeypatch.setattr(tsw, "wt_path", lambda: "/mnt/c/wt.exe")
+    monkeypatch.setattr(tsw, "powershell_path", lambda: "/mnt/c/powershell.exe")
+    reason = tsw.unavailable_reason(binfmt_misc=_fake_binfmt(tmp_path, enabled=False))
+    assert reason is not None
+    assert "WSLInterop" in reason and "binfmt" in reason
+    assert "Windows programs" in reason
+
+
+def test_unavailable_reason_interop_wins_over_a_dead_mount(monkeypatch, tmp_path):
+    _no_launchers(monkeypatch)
+    monkeypatch.setattr(tsw, "_stat_mount", _raises(OSError(errno.EIO, "x")))
+    reason = tsw.unavailable_reason(binfmt_misc=_fake_binfmt(tmp_path, enabled=False),
+                                    mnt_root=tmp_path)
+    assert "WSLInterop" in reason
+
+
+def test_unavailable_reason_names_a_dead_c_mount_on_eio(monkeypatch, tmp_path):
+    _no_launchers(monkeypatch)
+    stat_calls = []
+
+    def _stat(path):
+        stat_calls.append(path)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(tsw, "_stat_mount", _stat)
+    reason = tsw.unavailable_reason(binfmt_misc=_fake_binfmt(tmp_path, enabled=True),
+                                    mnt_root=tmp_path / "mnt")
+    assert stat_calls == [tmp_path / "mnt" / "c"]
+    assert "/mnt/c" in reason and "Input/output error" in reason
+    assert "mount namespace" in reason and "crr-web" in reason
+
+
+def test_unavailable_reason_non_eio_stat_error_falls_to_not_found(monkeypatch, tmp_path):
+    _no_launchers(monkeypatch)
+    monkeypatch.setattr(tsw, "_stat_mount", _raises(FileNotFoundError(errno.ENOENT, "x")))
+    reason = tsw.unavailable_reason(binfmt_misc=_fake_binfmt(tmp_path, enabled=True),
+                                    mnt_root=tmp_path)
+    assert "neither wt.exe nor powershell.exe" in reason
+    assert "Input/output error" not in reason
+
+
+def test_unavailable_reason_neither_launcher_found(monkeypatch, tmp_path):
+    _no_launchers(monkeypatch)
+    monkeypatch.setattr(tsw, "_stat_mount", lambda p: None)  # mount is fine
+    reason = tsw.unavailable_reason(binfmt_misc=_fake_binfmt(tmp_path, enabled=True),
+                                    mnt_root=tmp_path)
+    assert reason == ("neither wt.exe nor powershell.exe was found on PATH or "
+                      "under /mnt/*/Users")
+
+
+def test_unavailable_reason_ignores_a_dead_mount_when_a_launcher_is_found(monkeypatch, tmp_path):
+    monkeypatch.setattr(tsw, "wt_path", lambda: None)
+    monkeypatch.setattr(tsw, "powershell_path", lambda: "/usr/bin/powershell.exe")
+    monkeypatch.setattr(tsw, "_stat_mount", _raises(OSError(errno.EIO, "x")))
+    assert tsw.unavailable_reason(binfmt_misc=_fake_binfmt(tmp_path, enabled=True)) is None
+
+
+def test_available_without_wt_when_powershell_is_reachable(monkeypatch):
+    # Tiers 2 (AUMID) and 3 (console) only need powershell.exe; tier 1's
+    # missing wt.exe raises OSError, which open_tab already falls through.
+    monkeypatch.setattr(tsw, "wt_path", lambda: None)
+    monkeypatch.setattr(tsw, "powershell_path", lambda: "/mnt/c/powershell.exe")
+    monkeypatch.setattr(tsw, "interop_registered", lambda: True)
+    assert tsw.WindowsTerminalSpawner(5).available() is True
+
+
+def test_spawner_unavailable_reason_is_none_when_usable(monkeypatch, tmp_path):
+    monkeypatch.setattr(tsw, "wt_path", lambda: None)
+    monkeypatch.setattr(tsw, "powershell_path", lambda: "/mnt/c/powershell.exe")
+    monkeypatch.setattr(tsw, "BINFMT_MISC", _fake_binfmt(tmp_path, enabled=True))
+    assert tsw.WindowsTerminalSpawner(5).unavailable_reason() is None
+
+
+def test_available_with_powershell_never_probes_a_missing_wt(monkeypatch):
+    monkeypatch.setattr(tsw, "wt_path", lambda: None)
+    monkeypatch.setattr(tsw, "powershell_path", lambda: "/mnt/c/powershell.exe")
+    monkeypatch.setattr(tsw, "interop_registered", lambda: True)
+
+    def _boom(path, timeout):
+        raise AssertionError("no wt path, nothing to probe")
+
+    monkeypatch.setattr(tsw, "wt_probe", _boom)
+    assert tsw.WindowsTerminalSpawner(5).available(probe=True) is True
+
+
+def test_available_false_when_interop_is_missing_even_with_powershell(monkeypatch, tmp_path):
+    monkeypatch.setattr(tsw, "wt_path", lambda: "/mnt/c/wt.exe")
+    monkeypatch.setattr(tsw, "powershell_path", lambda: "/mnt/c/powershell.exe")
+    monkeypatch.setattr(tsw, "BINFMT_MISC", _fake_binfmt(tmp_path, enabled=False))
+    spawner = tsw.WindowsTerminalSpawner(5)
+    assert spawner.available() is False
+    assert "WSLInterop" in spawner.unavailable_reason()
+
+
+def test_open_tab_falls_through_a_missing_wt_to_the_powershell_tiers(monkeypatch):
+    monkeypatch.setattr(tsw, "wt_path", lambda: None)
+    calls = []
+
+    def _run(cmd, **kw):
+        calls.append(cmd[0])
+        if cmd[0] == "wt.exe":
+            raise FileNotFoundError("wt.exe")
+
+    monkeypatch.setattr(tsw.subprocess, "run", _run)
+    spawner = tsw.WindowsTerminalSpawner(5)
+    spawner.open_tab(_ARGV)
+    assert calls == ["wt.exe", "powershell.exe"]
+    assert spawner.last_tier == tab_health.TIER_AUMID

@@ -6,7 +6,10 @@ that re-enters the WSL distro (``wsl.exe -e``) and runs the word-form argv
 argv directly — no shell string, so ``[lesson: word-form exec]`` holds.
 
 Ported from ccresume's ``wt.exe new-tab -p <profile>`` launcher. Selected in
-crr.cli only when running under WSL with ``wt.exe`` reachable.
+crr.cli only when running under WSL with a Windows launcher reachable:
+``wt.exe`` (tier 1) or ``powershell.exe`` (tiers 2 and 3, which do not need
+wt.exe on PATH at all). When neither is usable, ``unavailable_reason`` says
+why in plain English (#195).
 
 UNVERIFIED from Linux CI: the builder logic is unit-tested, but the real
 wt.exe/wsl.exe round-trip is author-verified on Windows (task #8).
@@ -14,6 +17,8 @@ wt.exe/wsl.exe round-trip is author-verified on Windows (task #8).
 
 from __future__ import annotations
 
+import errno
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -51,6 +56,15 @@ def wt_path() -> str | None:
         pass
     return None
 
+def powershell_path() -> str | None:
+    """Absolute path to powershell.exe on PATH — or None.
+
+    Tiers 2 (AUMID) and 3 (console) launch through it, so it alone is enough
+    to open a tab even when wt.exe cannot be found (#195).
+    """
+    return shutil.which("powershell.exe")
+
+
 # WSL registers one of these; newer images use the "-late" variant.
 _INTEROP_HANDLERS = ("WSLInterop", "WSLInterop-late")
 
@@ -75,6 +89,43 @@ def interop_registered(binfmt_misc: Path | None = None) -> bool:
         if first == "enabled":
             return True
     return False
+
+
+def _stat_mount(path: Path) -> object:
+    """``os.stat`` of a mount point; a seam so tests need no real /mnt/c."""
+    return os.stat(path)
+
+
+def unavailable_reason(
+    binfmt_misc: Path | None = None, mnt_root: Path | None = None,
+) -> str | None:
+    """Why no Windows tab can be opened from this process, or None if one can.
+
+    Checked in the order a user can act on them: no interop handler means
+    nothing Windows can run at all; then, when no launcher was found, a dead
+    C: mount (the live case, #195: ``crr-web`` is a systemd service whose
+    mount namespace held a DrvFs mount of C: that answers EIO, while the
+    user's own shells see a healthy /mnt/c) versus a plain absence.
+    """
+    if not (interop_registered() if binfmt_misc is None else interop_registered(binfmt_misc)):
+        return (
+            "Linux cannot run Windows programs right now: the WSLInterop "
+            "binfmt handler is not registered in this process's namespace"
+        )
+    if wt_path() is not None or powershell_path() is not None:
+        return None
+    root = MNT_ROOT if mnt_root is None else mnt_root
+    try:
+        _stat_mount(root / "c")
+    except OSError as exc:
+        if exc.errno == errno.EIO:
+            return (
+                "the C: drive (/mnt/c) is unreadable from this process "
+                "(Input/output error): its DrvFs mount is dead in this "
+                "process's mount namespace, and a service such as crr-web can "
+                "see a different /mnt/c than your terminal shells do"
+            )
+    return "neither wt.exe nor powershell.exe was found on PATH or under /mnt/*/Users"
 
 
 def wt_probe(path: str, timeout: float) -> bool:
@@ -193,7 +244,8 @@ def console_command(argv: Sequence[str], distro: str | None = None) -> list[str]
 
 
 class WindowsTerminalSpawner:
-    """TabSpawner backed by wt.exe (WSL host)."""
+    """TabSpawner for a WSL host: Windows Terminal via wt.exe, the shell AUMID
+    or a plain console, the last two through powershell.exe."""
 
     def __init__(self, timeout_seconds: float, profile: str = "", distro: str | None = None) -> None:
         self._timeout = timeout_seconds
@@ -205,14 +257,22 @@ class WindowsTerminalSpawner:
         self.last_tier: str | None = None
         self.last_confirmed: bool = False
 
+    def unavailable_reason(self) -> str | None:
+        """Plain-English reason this spawner cannot be used, else None."""
+        return unavailable_reason()
+
     def available(self, probe: bool = False) -> bool:
-        # wt.exe reachable and interop handler registered. The probe
-        # (wt.exe --version) is never used: it opens a GUI help window, and
-        # the tiered fallthrough in open_tab makes it redundant.
-        path = wt_path()
-        if path is None or not interop_registered():
+        # Interop handler registered and at least one Windows launcher
+        # reachable: wt.exe is NOT required — tiers 2 and 3 only need
+        # powershell.exe, and tier 1's missing wt.exe raises OSError, which
+        # open_tab falls through (#195). The probe (wt.exe --version) is
+        # never used by default: it opens a GUI help window, and the tiered
+        # fallthrough makes it redundant. With probe=True it runs only when
+        # there is a wt.exe to probe.
+        if self.unavailable_reason() is not None:
             return False
-        return wt_probe(path, self._timeout) if probe else True
+        path = wt_path()
+        return wt_probe(path, self._timeout) if probe and path else True
 
     def open_tab(self, argv: Sequence[str], cwd: str | None = None) -> None:
         """Open a visible tab, falling through launcher tiers on failure.

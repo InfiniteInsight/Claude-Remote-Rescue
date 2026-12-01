@@ -171,6 +171,17 @@ No tag or release has been cut yet. This section describes everything on
 
 ### Fixed
 
+- Untrack, Un-tmux and Reopen now say why no terminal tab can be opened
+  (#195). They used to refuse with only "no terminal tab spawner available
+  on this host". On WSL the message now names the cause: the WSLInterop
+  handler is not registered, the C: drive (/mnt/c) is unreadable
+  (Input/output error), or neither wt.exe nor powershell.exe was found. The
+  live case was `crr-web`, a systemd service whose mount namespace held a
+  dead DrvFs mount of C: while your terminal shells saw a healthy one. Other
+  hosts get a short reason too (no graphical session, no supported terminal
+  app). `wt.exe` is also no longer required: when `powershell.exe` is
+  reachable, crr opens the tab through it (Windows Terminal by AUMID, else a
+  plain console window).
 - Opening your first shell after a reboot no longer restarts the sessions
   the watchdog already revived (#189). `crr rescue-check` reopened each one
   the way the dashboard's Reopen does, and since #117 that kills a running

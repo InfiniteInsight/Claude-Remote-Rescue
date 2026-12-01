@@ -1919,11 +1919,11 @@ def test_cmd_web_resolves_the_tab_spawner_per_action_not_once_at_startup(monkeyp
 
     def counting_tab_spawner(config, *, probe=False):
         calls["n"] += 1
-        return None, True
+        return None, True, ""
 
     monkeypatch.setattr(cli, "make_web_handler", fake_make_web_handler)
     monkeypatch.setattr(cli, "ThreadingHTTPServer", _FakeServer)
-    monkeypatch.setattr(cli, "_tab_spawner", counting_tab_spawner)
+    monkeypatch.setattr(cli, "_tab_spawner_with_reason", counting_tab_spawner)
     assert cli.main(["web", "--port", "1"]) == 0
 
     # Startup must not have decided anything about tabs.
