@@ -3778,11 +3778,13 @@ def _tab_spawner_with_reason(
                       or "the Windows launcher did not answer its probe")
             # A dead C: is what the crr-wsl-repair timer heals (#196). Only a
             # confident "missing" earns the hint: an unknown probe is no claim.
-            if (reason == tab_spawn_windows.DEAD_C_DRIVE_REASON
+            repairable = (tab_spawn_windows.DEAD_C_DRIVE_REASON,
+                          tab_spawn_windows.INTEROP_MISSING_REASON)
+            if (reason in repairable
                     and systemd.wsl_repair_state(
                         config.get("interop_timeout_seconds")) == "missing"):
                 reason += ("; run `crr wsl-repair --install` to have a root "
-                           "timer remount it automatically")
+                           "timer repair this automatically")
             return None, True, reason
         # A graphical session is the "should have tabs" signal on native
         # Linux; without one there is no display to draw a tab on.

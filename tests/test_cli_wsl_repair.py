@@ -270,6 +270,15 @@ def test_dead_c_reason_has_no_hint_when_installed_or_unknown(monkeypatch, state)
     assert reason == cli.tab_spawn_windows.DEAD_C_DRIVE_REASON
 
 
+def test_interop_reason_suggests_the_repair_timer_when_it_is_missing(monkeypatch):
+    # The timer re-registers a missing WSLInterop handler too.
+    _dead_c(monkeypatch, "missing")
+    monkeypatch.setattr(cli.tab_spawn_windows, "interop_registered", lambda: False)
+    _spawner, _expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert reason.startswith(cli.tab_spawn_windows.INTEROP_MISSING_REASON)
+    assert "crr wsl-repair --install" in reason
+
+
 def test_other_wsl_reasons_get_no_hint(monkeypatch):
     _dead_c(monkeypatch, "missing")
     monkeypatch.setattr(cli.tab_spawn_windows, "_stat_mount", lambda p: None)

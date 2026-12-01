@@ -127,12 +127,24 @@ def valid_mountpoint(mountpoint: str) -> bool:
 
 
 def carried_options(super_options: list, mount_options: list):
-    """(options to remount with, "") or (None, why the mount is skipped)."""
+    """(options to remount with, "") or (None, why the mount is skipped).
+
+    Each option is carried once: mount.drvfs adds its own symlinkroot=, so a
+    remounted drive lists it twice, and carrying both would add a copy per
+    repair. One key with two different values skips the mount instead of
+    guessing which one mount honoured.
+    """
     carried = []
+    seen = {}
     for token in super_options:
         key, sep, value = token.partition("=")
         if key not in _OPTION_PATTERNS:
             continue
+        if key in seen:
+            if seen[key] != token:
+                return None, f"option {key} has two values ({_shown(seen[key])}, {_shown(token)})"
+            continue
+        seen[key] = token
         pattern = _OPTION_PATTERNS[key]
         if pattern is None:
             ok = not sep

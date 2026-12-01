@@ -127,6 +127,26 @@ def test_remount_carries_only_the_allowlisted_options():
                         "case=dir,symlinkroot=/mnt/,noatime")
 
 
+def test_remount_carries_each_option_once():
+    # Live, 2026-12-01: mount.drvfs adds its own symlinkroot=/mnt/, so a
+    # remount that carries one over shows it twice. Carrying both would add
+    # another copy on every repair.
+    line = ("163 82 0:200 / /mnt/c rw,relatime - 9p C: rw,aname=drvfs;path=C:;uid=1000;"
+            "gid=1000;symlinkroot=/mnt/;symlinkroot=/mnt/,cache=0x5,access=client")
+    (m,) = prog.parse_mountinfo(line)
+    argv, why = prog.remount_argv(m)
+    assert why == ""
+    assert argv[-1] == "uid=1000,gid=1000,symlinkroot=/mnt/"
+
+
+def test_remount_skips_a_mount_whose_option_has_two_values():
+    # Which uid= mount honoured is not this program's guess to make.
+    line = _drvfs_line(extra="uid=1000;uid=0;gid=1000")
+    (m,) = prog.parse_mountinfo(line)
+    argv, why = prog.remount_argv(m)
+    assert argv is None and "uid" in why
+
+
 def test_remount_without_carried_options_has_no_empty_dash_o():
     line = "700 534 0:140 / /mnt/d rw,relatime - 9p D: rw,aname=drvfs;path=D:,cache=0x5"
     (m,) = prog.parse_mountinfo(line)

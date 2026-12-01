@@ -26,8 +26,11 @@ No tag or release has been cut yet. This section describes everything on
   `[y/N]` (or takes `--yes`), and checks each file's sha256 before moving it
   into place. With no flag, the command shows whether the timer is installed
   and current, and how interop and each DrvFs drive look from crr's own
-  process. When the #195 tab refusal is about a dead `C:` and the timer is
-  not installed, the refusal says to run `crr wsl-repair --install`. New
+  process. When the #195 tab refusal is about a dead `C:` or a missing
+  WSLInterop handler and the timer is not installed, the refusal says to
+  run `crr wsl-repair --install`. A remount carries each option once
+  (mount.drvfs adds its own `symlinkroot=`, which would otherwise pile up
+  one copy per repair). New
   config (defaults v31): `wsl_repair_interval_seconds`,
   `wsl_repair_run_timeout_seconds`, `wsl_repair_stat_timeout_seconds`,
   `wsl_repair_command_timeout_seconds`.
