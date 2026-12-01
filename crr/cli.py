@@ -16,11 +16,13 @@ and the shim-facing hooks.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -51,6 +53,7 @@ from crr.adapters import diagnostics_windows, host, scheduled_task, tab_spawn_li
 from crr.adapters import (power_hold_linux, power_hold_macos,
                           power_hold_windows, power_source, power_state)
 from crr.adapters import harden_windows
+from crr.adapters import wsl_repair_program
 from crr.adapters._proc import run_capture
 from crr.adapters.locking import mutation_lock
 from crr.core import config as cfg  # ...and core
@@ -700,6 +703,34 @@ def _build_parser() -> argparse.ArgumentParser:
         help="remove what --install registered",
     )
     rab.set_defaults(func=_cmd_reachable_at_boot)
+
+    wr = sub.add_parser(
+        "wsl-repair",
+        help="WSL with systemd only: show (or --install/--uninstall) the root "
+             "timer that re-registers WSL interop and remounts a dead C: drive",
+        description=textwrap.fill(
+            "A root systemd timer that re-registers the WSLInterop handler if "
+            "systemd shadowed it, and remounts any DrvFs drive (C:, D:, ...) "
+            "whose mount answers Input/output error in systemd's mount "
+            "namespace, the one crr-web runs in (#196). With no flag, shows "
+            "whether it is installed and how interop and the drives look from "
+            "this process.", width=78),
+    )
+    wr_mode = wr.add_mutually_exclusive_group()
+    wr_mode.add_argument(
+        "--install", action="store_true",
+        help="install it as root through wsl.exe -u root (shows what and "
+             "why, then asks to confirm)")
+    wr_mode.add_argument("--uninstall", action="store_true",
+                         help="remove what --install installed")
+    wr_mode.add_argument(
+        "--print-script", action="store_true",
+        help="print the root install script and exit (to read it, or to "
+             "install by hand: crr wsl-repair --print-script | sudo bash)")
+    wr.add_argument("--yes", action="store_true",
+                    help="with --install: skip the confirmation, which also "
+                         "lets it run without a terminal")
+    wr.set_defaults(func=_cmd_wsl_repair)
 
     hold = sub.add_parser(
         "holder",
@@ -3743,8 +3774,18 @@ def _tab_spawner_with_reason(
             if spawner.available(probe=probe):
                 return spawner, True, ""
             # No usable spawner, but this host still owes a tab.
-            return None, True, (spawner.unavailable_reason()
-                                or "the Windows launcher did not answer its probe")
+            reason = (spawner.unavailable_reason()
+                      or "the Windows launcher did not answer its probe")
+            # A dead C: is what the crr-wsl-repair timer heals (#196). Only a
+            # confident "missing" earns the hint: an unknown probe is no claim.
+            repairable = (tab_spawn_windows.DEAD_C_DRIVE_REASON,
+                          tab_spawn_windows.INTEROP_MISSING_REASON)
+            if (reason in repairable
+                    and systemd.wsl_repair_state(
+                        config.get("interop_timeout_seconds")) == "missing"):
+                reason += ("; run `crr wsl-repair --install` to have a root "
+                           "timer repair this automatically")
+            return None, True, reason
         # A graphical session is the "should have tabs" signal on native
         # Linux; without one there is no display to draw a tab on.
         graphical = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
@@ -6225,23 +6266,27 @@ def _quote(part: str) -> str:
     return f'"{part}"' if " " in part else part
 
 
-def _run_commands(cmds: list[list[str]], label: str) -> bool:
+def _run_commands(cmds: list[list[str]], label: str,
+                  shown: Sequence[str] | None = None) -> bool:
     """Run each argv; surface every failure on stderr. True iff all exited 0.
 
     [lesson] a swallowed exit code turned hard failures into green
     checkmarks — install/uninstall must report what actually happened.
+
+    ``shown``, when given, is how each command is named in those messages:
+    `crr wsl-repair --install`'s argv carries a 19 KB script.
     """
     ok = True
-    for cmd in cmds:
-        shown = " ".join(cmd)
+    for i, cmd in enumerate(cmds):
+        shown_cmd = shown[i] if shown is not None else " ".join(cmd)
         try:
             result = subprocess.run(cmd, check=False)
         except OSError as exc:
-            print(f"crr {label}: {shown} failed to run: {exc}", file=sys.stderr)
+            print(f"crr {label}: {shown_cmd} failed to run: {exc}", file=sys.stderr)
             ok = False
             continue
         if result.returncode != 0:
-            print(f"crr {label}: {shown} exited {result.returncode}", file=sys.stderr)
+            print(f"crr {label}: {shown_cmd} exited {result.returncode}", file=sys.stderr)
             ok = False
     return ok
 
@@ -6734,6 +6779,174 @@ def _cmd_reachable_at_boot(args: argparse.Namespace) -> int:
     return _reachable_at_boot_report(system, wsl, config)
 
 
+# ---------------------------------------------------------------------------
+# `crr wsl-repair` (#196): status by default; --install/--uninstall a root
+# timer that heals WSL interop and dead DrvFs mounts in systemd's namespace.
+# The program is crr.adapters.wsl_repair_program, installed verbatim; units
+# and the root argv come from crr.adapters.systemd. This section is wiring.
+# ---------------------------------------------------------------------------
+
+_WSL_REPAIR_SHOWN = "wsl.exe -u root -- bash -c <crr wsl-repair install script>"
+
+
+def _wsl_repair_refusal() -> str | None:
+    """Why this host cannot take the repair timer, or None if it can."""
+    if platform.system() != "Linux" or not host.is_wsl():
+        return ("this is not WSL — the repair is for a WSL distro's interop "
+                "handler and its DrvFs (Windows drive) mounts")
+    if not host.systemd_booted():
+        return ("systemd is not PID 1 in this distro, so no systemd timer can "
+                "run: set systemd=true under [boot] in /etc/wsl.conf, then "
+                "restart WSL (wsl.exe --shutdown)")
+    return None
+
+
+def _wsl_repair_mount_health(mount: str, answer: tuple) -> str:
+    kind, exc = answer
+    if kind == "ok":
+        return f"{mount}: readable"
+    if kind == "timeout":
+        return (f"{mount}: did not answer within "
+                f"{wsl_repair_program.STAT_TIMEOUT_SECONDS}s")
+    said = getattr(exc, "strerror", None) or str(exc)
+    if getattr(exc, "errno", None) in wsl_repair_program.DEAD_ERRNOS:
+        return f"{mount}: DEAD ({said}) — the repair timer remounts this"
+    return f"{mount}: error ({said})"
+
+
+def _wsl_repair_status(config: cfg.Config) -> int:
+    state = systemd.wsl_repair_state(config.get("interop_timeout_seconds"))
+    print("wsl-repair: " + {
+        "installed": (f"installed ({systemd.WSL_REPAIR_TIMER} and "
+                      f"{systemd.WSL_REPAIR_SERVICE} enabled)"),
+        "missing": "not installed — run `crr wsl-repair --install`",
+        "unknown": "unknown (systemctl did not answer)",
+    }[state])
+    program = systemd.wsl_repair_program_state()
+    if state == "installed" or program != "missing":
+        print(f"  program: {systemd.WSL_REPAIR_PROGRAM} " + {
+            "current": "matches this crr",
+            "differs": "differs from this crr — rerun `crr wsl-repair --install`",
+            "missing": "is missing — rerun `crr wsl-repair --install`",
+            "unreadable": "cannot be read",
+        }[program])
+    # crr's own namespace is the terminal's here; crr-web's is systemd's,
+    # which a non-root process cannot look into. Say which one this is.
+    print("  from this process (crr-web runs in systemd's mount namespace, "
+          "which can differ):")
+    interop = tab_spawn_windows.interop_registered()
+    print("    WSLInterop: " + ("registered" if interop else "NOT registered"))
+    try:
+        mounts = wsl_repair_program.parse_mountinfo(wsl_repair_program.read_mountinfo())
+    except OSError as exc:
+        print(f"    could not read {wsl_repair_program.MOUNTINFO}: {exc.strerror or exc}")
+        return 0
+    if not mounts:
+        print("    no DrvFs mounts found")
+    for mount in mounts:
+        answer = wsl_repair_program.bounded_stat(
+            mount.mountpoint, wsl_repair_program.STAT_TIMEOUT_SECONDS)
+        print("    " + _wsl_repair_mount_health(mount.mountpoint, answer))
+    return 0
+
+
+def _wsl_repair_install(config: cfg.Config, assume_yes: bool) -> int:
+    """Show exactly what goes in as root and why, confirm, install.
+
+    Without --yes it refuses without a terminal (unattended must never be
+    the path that installs a root unit, as with reachable-at-boot) and
+    installs only on an explicit y/yes.
+    """
+    if not assume_yes and not sys.stdin.isatty():
+        print("crr wsl-repair --install: refusing to install without a terminal "
+              "to confirm — rerun it interactively, or pass --yes",
+              file=sys.stderr)
+        return 3
+    interval = config.get("wsl_repair_interval_seconds")
+    run_timeout = config.get("wsl_repair_run_timeout_seconds")
+    files = systemd.wsl_repair_files(interval, run_timeout)
+    print(
+        "crr wsl-repair --install will install, as root (through wsl.exe -u "
+        "root), a systemd timer that at boot, every "
+        f"{interval}s, and whenever systemd remounts binfmt_misc:\n"
+        "  - re-registers the WSLInterop handler if none is registered\n"
+        "  - remounts each DrvFs drive (C:, D:, ...) whose mount answers "
+        "Input/output error, with its own drive letter and options\n"
+        "Why: on 2026-12-01 systemd's mount namespace, which crr-web shares, "
+        "lost its C: mount while your terminals' /mnt/c stayed fine, so the "
+        "dashboard could open no Windows tabs until a root remount. The "
+        "dashboard itself gets no root access.\n"
+        "\nFiles (root:root):")
+    for path, content, mode in files:
+        print(f"  {path}  mode {mode}, {len(content)} bytes, "
+              f"sha256 {hashlib.sha256(content).hexdigest()}")
+    for path, content, _mode in files[1:]:
+        print(f"\n{path}:")
+        print(textwrap.indent(content.decode("utf-8"), "  "), end="")
+    print(
+        "\nThen: systemctl daemon-reload, systemctl enable "
+        f"{systemd.WSL_REPAIR_SERVICE}, systemctl enable --now "
+        f"{systemd.WSL_REPAIR_TIMER} (the first repair runs at once).\n"
+        "The program is crr's crr/adapters/wsl_repair_program.py, copied as "
+        "is; `crr wsl-repair --print-script` shows the whole root script.")
+    if not assume_yes:
+        try:
+            answer = input("Install? [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\ncrr wsl-repair --install: aborted — nothing was installed.",
+                  file=sys.stderr)
+            return 3
+        if answer not in ("y", "yes"):
+            print("crr wsl-repair --install: aborted — nothing was installed.",
+                  file=sys.stderr)
+            return 3
+    argv = systemd.wsl_repair_install_argv(interval, run_timeout)
+    if not _run_commands([argv], "wsl-repair", shown=[_WSL_REPAIR_SHOWN]):
+        print("crr wsl-repair --install: installing as root FAILED (see above). "
+              "To install by hand, read the script, then run it with sudo:\n"
+              "  crr wsl-repair --print-script | sudo bash", file=sys.stderr)
+        return 1
+    print(f"installed {systemd.WSL_REPAIR_TIMER} — its runs log to "
+          f"`journalctl -u {systemd.WSL_REPAIR_SERVICE}`; `crr wsl-repair` "
+          "shows the status")
+    return 0
+
+
+def _wsl_repair_uninstall() -> int:
+    argv = systemd.wsl_repair_uninstall_argv()
+    if not _run_commands([argv], "wsl-repair"):
+        manual = shlex.join(["sudo", "bash", "-c", systemd.wsl_repair_uninstall_script()])
+        print("crr wsl-repair --uninstall: the removal as root FAILED (see "
+              f"above) — run it by hand:\n  {manual}", file=sys.stderr)
+        return 1
+    print(f"removed {systemd.WSL_REPAIR_TIMER}, {systemd.WSL_REPAIR_SERVICE} "
+          f"and {systemd.WSL_REPAIR_PROGRAM} (if they existed)")
+    return 0
+
+
+def _cmd_wsl_repair(args: argparse.Namespace) -> int:
+    """Status (default), --install, --uninstall or --print-script for the
+    crr-wsl-repair timer (#196). WSL with systemd as PID 1 only."""
+    if args.yes and not args.install:
+        print("crr wsl-repair: --yes only applies to --install", file=sys.stderr)
+        return 2
+    refusal = _wsl_repair_refusal()
+    if refusal is not None:
+        print(f"crr wsl-repair: {refusal}", file=sys.stderr)
+        return 2
+    config = _load_config()
+    if args.print_script:
+        print(systemd.wsl_repair_install_script(
+            config.get("wsl_repair_interval_seconds"),
+            config.get("wsl_repair_run_timeout_seconds")))
+        return 0
+    if args.uninstall:
+        return _wsl_repair_uninstall()
+    if args.install:
+        return _wsl_repair_install(config, args.yes)
+    return _wsl_repair_status(config)
+
+
 def _holder_hold_path() -> Path:
     """The hold flag, next to the holder launcher on the Windows side —
     resolved through ``wslpath`` at call time (never a hardcoded /mnt/c,
@@ -6908,6 +7121,8 @@ def _apply_commands(key: str, kind: str, timeout: float) -> list[str]:
                 "crr reachable-at-boot --install"]
     if key == "dashboard_port":
         return list(_DASHBOARD_PORT_APPLY)
+    if kind == "reinstall" and key.startswith("wsl_repair_"):
+        return ["crr wsl-repair --install"]  # baked into the root units (#196)
     if kind == "restart-web" and _web_kill_mode(timeout) != "process":
         # Restarting a crr-web from before KillMode=process (#140), or one
         # whose KillMode can't be read, may end conversations. The install

@@ -11,6 +11,29 @@ No tag or release has been cut yet. This section describes everything on
 
 ### Added
 
+- `crr wsl-repair [--install | --uninstall | --print-script]` (#196): a root
+  systemd timer for WSL distros running systemd. At boot, every
+  `wsl_repair_interval_seconds` (300) and whenever systemd remounts
+  binfmt_misc, it re-registers the WSLInterop handler if none is registered,
+  and remounts any DrvFs drive whose mount answers EIO or ENOTCONN, keeping
+  its drive letter and an allowlist of validated options. The incident behind
+  it: systemd's mount namespace, which crr-web shares, lost its `C:` mount
+  while terminals' `/mnt/c` stayed fine, so the dashboard could open no
+  Windows tabs. The root program is `crr/adapters/wsl_repair_program.py`,
+  stdlib-only and copied as is to `/usr/local/libexec/crr-wsl-repair`. It
+  takes no input and logs every check and action to the journal. The install
+  goes through `wsl.exe -u root`: it shows the files and unit texts, asks
+  `[y/N]` (or takes `--yes`), and checks each file's sha256 before moving it
+  into place. With no flag, the command shows whether the timer is installed
+  and current, and how interop and each DrvFs drive look from crr's own
+  process. When the #195 tab refusal is about a dead `C:` or a missing
+  WSLInterop handler and the timer is not installed, the refusal says to
+  run `crr wsl-repair --install`. A remount carries each option once
+  (mount.drvfs adds its own `symlinkroot=`, which would otherwise pile up
+  one copy per repair). New
+  config (defaults v31): `wsl_repair_interval_seconds`,
+  `wsl_repair_run_timeout_seconds`, `wsl_repair_stat_timeout_seconds`,
+  `wsl_repair_command_timeout_seconds`.
 - Session journal + classifier: `register`/`deregister`/`last-cmd` shell
   hooks feed a per-shell journal, and a classifier turns raw journal state
   into `live` / `ghost` / `crashed` session status.

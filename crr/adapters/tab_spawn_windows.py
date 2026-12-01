@@ -96,6 +96,20 @@ def _stat_mount(path: Path) -> object:
     return os.stat(path)
 
 
+# Named so crr.cli can recognise them and point at the fix, `crr wsl-repair
+# --install` (#196), without matching on wording. The repair timer heals both.
+INTEROP_MISSING_REASON = (
+    "Linux cannot run Windows programs right now: the WSLInterop "
+    "binfmt handler is not registered in this process's namespace"
+)
+DEAD_C_DRIVE_REASON = (
+    "the C: drive (/mnt/c) is unreadable from this process "
+    "(Input/output error): its DrvFs mount is dead in this "
+    "process's mount namespace, and a service such as crr-web can "
+    "see a different /mnt/c than your terminal shells do"
+)
+
+
 def unavailable_reason(
     binfmt_misc: Path | None = None, mnt_root: Path | None = None,
 ) -> str | None:
@@ -108,10 +122,7 @@ def unavailable_reason(
     user's own shells see a healthy /mnt/c) versus a plain absence.
     """
     if not (interop_registered() if binfmt_misc is None else interop_registered(binfmt_misc)):
-        return (
-            "Linux cannot run Windows programs right now: the WSLInterop "
-            "binfmt handler is not registered in this process's namespace"
-        )
+        return INTEROP_MISSING_REASON
     if wt_path() is not None or powershell_path() is not None:
         return None
     root = MNT_ROOT if mnt_root is None else mnt_root
@@ -119,12 +130,7 @@ def unavailable_reason(
         _stat_mount(root / "c")
     except OSError as exc:
         if exc.errno == errno.EIO:
-            return (
-                "the C: drive (/mnt/c) is unreadable from this process "
-                "(Input/output error): its DrvFs mount is dead in this "
-                "process's mount namespace, and a service such as crr-web can "
-                "see a different /mnt/c than your terminal shells do"
-            )
+            return DEAD_C_DRIVE_REASON
     return "neither wt.exe nor powershell.exe was found on PATH or under /mnt/*/Users"
 
 

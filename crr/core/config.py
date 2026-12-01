@@ -128,7 +128,12 @@ from crr.core import contracts
 # benign matches and WSL kernel-log replays can't crowd out a real OOM)
 # v30: added logs_default_lines (#161 — `crr logs` without --lines shows this
 # many journal lines of the chosen service)
-CONFIG_DEFAULTS_VERSION = 30
+# v31: added wsl_repair_interval_seconds / wsl_repair_run_timeout_seconds (#196 —
+# the crr-wsl-repair timer's period and its service's TimeoutStartSec, baked
+# into the root units by `crr wsl-repair --install`) and
+# wsl_repair_stat_timeout_seconds / wsl_repair_command_timeout_seconds (the
+# root program's own waits; it reads no config, so tests pin its constants)
+CONFIG_DEFAULTS_VERSION = 31
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -353,6 +358,22 @@ DEFAULTS: dict[str, Any] = {
     # holder runs; longer only widens the window in which WSL's ~15s idle
     # shutdown can kill the distro under revived sessions.
     "boot_holder_rearm_minutes": 1,
+    # WSL self-repair (#196): a root timer that re-registers WSLInterop and
+    # remounts a dead DrvFs drive in systemd's mount namespace. How often it
+    # checks: a dead C: hides every Windows launcher from crr-web, so 5
+    # minutes bounds that outage, and a healthy run is a few stats.
+    "wsl_repair_interval_seconds": 300,
+    # The service's TimeoutStartSec: a backstop for a wedged run (the next
+    # timer run retries). Each step inside a run is bounded on its own, and
+    # this outlasts two drives each needing a full remount.
+    "wsl_repair_run_timeout_seconds": 180,
+    # The program's own waits. Fixed: it imports nothing from crr, so these
+    # pin its STAT_TIMEOUT_SECONDS / COMMAND_TIMEOUT_SECONDS (tests check).
+    # A healthy stat answers in milliseconds; one silent for 5s is logged and
+    # left for the next run. umount/mount get 30s: a cold DrvFs mount asks
+    # the Windows host for the drive.
+    "wsl_repair_stat_timeout_seconds": 5,
+    "wsl_repair_command_timeout_seconds": 30,
     # launcher (Phase 3)
     "launcher_tag": "tag:crr",
     # dashboard reauth (Task 5): how long the reauth modal shows "Login
@@ -409,6 +430,9 @@ APPLY_RULES: dict[str, str] = {
     "dashboard_port": "reinstall",
     "watchdog_interval_seconds": "reinstall",
     "web_restart_seconds": "reinstall",
+    # Baked into the root units by `crr wsl-repair --install` (#196).
+    "wsl_repair_interval_seconds": "reinstall",
+    "wsl_repair_run_timeout_seconds": "reinstall",
     # --- restart-awake: `crr awake` builds its holder once ------------------
     "power_block_max_hours": "restart-awake",
     # --- restart-web: read by `crr web` from the config it loads once -------
@@ -490,6 +514,10 @@ APPLY_RULES: dict[str, str] = {
     "reply_tail_lines": "fixed",
     "cwd_scan_lines": "fixed",
     "context_bytes_per_token": "fixed",
+    # Constants in the root program's own source (#196), which reads no
+    # config; tests pin them to these defaults.
+    "wsl_repair_stat_timeout_seconds": "fixed",
+    "wsl_repair_command_timeout_seconds": "fixed",
 }
 
 

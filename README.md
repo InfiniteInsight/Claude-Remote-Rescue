@@ -142,6 +142,13 @@ Flags: `-y` (unattended), `--dry-run` (show, don't change),
    `crr schtasks` (Windows/WSL) installs the watchdog and dashboard
    **only** — no keep-awake task. Run `crr awake` yourself there, or
    install the systemd units inside WSL.
+
+   On WSL with systemd, also consider `crr wsl-repair --install`. It installs
+   a small root timer that re-registers WSL interop and remounts a dead `C:`
+   (or other DrvFs drive) in systemd's mount namespace, the one the
+   dashboard runs in. That namespace can lose its `C:` while your terminals
+   still see a healthy `/mnt/c`, and then the dashboard cannot open Windows
+   Terminal tabs. `crr wsl-repair` with no flag shows the state.
 3. **Expose the dashboard on your tailnet** (loopback-only by default):
    ```sh
    tailscale serve --bg 8377
@@ -242,6 +249,7 @@ the Tailscale API**, so both are done by hand:
 | `crr launchd [--install\|--uninstall]` | Print (or install/uninstall) the macOS launchd user agents (watchdog + dashboard + keep-awake) |
 | `crr schtasks [--install\|--uninstall]` | Print (or install/uninstall) the Windows/WSL Scheduled Tasks (watchdog + dashboard). **No keep-awake task** — the command says so; run `crr awake` yourself or use `crr systemd --install` inside WSL |
 | `crr holder [status\|pause MIN\|stop [--until-reboot]\|resume] [--shutdown]` | WSL only: control the `crr-wsl-boot` holder task (registered by `crr reachable-at-boot --install`) that keeps the distro running. It re-arms every minute, so to shut WSL down on purpose, `pause`/`stop` first (`--shutdown` does both). `resume` starts it again at once. A pause expires on its own; `--until-reboot` lasts until Windows next restarts |
+| `crr wsl-repair [--install\|--uninstall\|--print-script] [--yes]` | WSL with systemd only: show (or install/uninstall, as root through `wsl.exe -u root`) the `crr-wsl-repair` timer. At boot, every `wsl_repair_interval_seconds` and whenever systemd remounts binfmt_misc, it re-registers the WSLInterop handler if none is registered and remounts any DrvFs drive whose mount answers Input/output error. `--install` shows the files and unit texts and asks `[y/N]` (`--yes` skips the question, and is required without a terminal). `--print-script` prints the root script, so `crr wsl-repair --print-script \| sudo bash` installs it by hand. Runs log to `journalctl -u crr-wsl-repair.service` |
 | `crr config --effective [--json]` | Every config key with its value and origin (`override` / `configured` / `default`), including values set from the dashboard. `--json` adds each key's default, type and how a change takes effect, plus `degraded` when `config.toml` was set aside as bad or a settings file could not be read |
 | `crr config set KEY VALUE` / `crr config unset KEY` | Change a setting without touching `config.toml` (crr never writes it): the value is validated and stored in a crr-owned `config_overrides.json` (the dashboard-owned keys go to the dashboard's own stores). Prints how the change takes effect (`live`, `restart-web`, `restart-awake`, `reinstall`, `windows-installer`) and the command to run. List keys take JSON, e.g. `crr config set host_allowlist_extras '["a.example"]'`. `discover_exclude_dirs` takes the whole list `--effective` shows: entries that come from `config.toml` (or the built-in default) stay there and can only be removed in `config.toml`, and the rest go to the dashboard's exclusions. A value that starts with `-` needs `--` before the key, e.g. `crr config set -- wt_profile -x`; the tray always passes `--`. Exit 2 for an unknown key, a bad value, or a built-in prior crr doesn't read from settings; exit 1 when a store it would write is unreadable |
 | `crr doctor` | Install-health checklist |

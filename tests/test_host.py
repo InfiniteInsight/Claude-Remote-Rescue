@@ -101,3 +101,9 @@ def test_distro_name_prefers_wslpath_then_env_then_nothing(monkeypatch):
     assert host.distro_name({"WSL_DISTRO_NAME": "Baked-Name"}) == "Baked-Name"
     # Neither -> None, and the caller omits --distribution as it does today.
     assert host.distro_name({}) is None
+
+
+def test_systemd_booted_is_sd_booteds_runtime_dir_test(tmp_path):
+    # sd_booted(3): systemd is PID 1 exactly when /run/systemd/system exists.
+    assert host.systemd_booted(str(tmp_path)) is True
+    assert host.systemd_booted(str(tmp_path / "missing")) is False

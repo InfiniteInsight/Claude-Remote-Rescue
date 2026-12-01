@@ -27,6 +27,13 @@ def is_wsl(proc_version_path: str = "/proc/version") -> bool:
         return False
 
 
+def systemd_booted(run_dir: str = "/run/systemd/system") -> bool:
+    """True if systemd is PID 1 here: sd_booted(3)'s test, the directory
+    systemd creates at boot. A WSL distro without ``systemd=true`` in
+    /etc/wsl.conf has none, and no system unit there ever runs."""
+    return os.path.isdir(run_dir)
+
+
 def login_shell() -> str:
     """The user's login shell, as a journal ``shell`` value.
 
