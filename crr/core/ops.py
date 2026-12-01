@@ -138,6 +138,7 @@ def reopen(
     crr_bin: str | None = None,
     tab_health: "TabHealthStore | None" = None,
     restart: bool = True,
+    tab_unavailable_reason: str = "",
 ) -> OpResult:
     """Revive a session on demand, dispatching on the classifier state.
 
@@ -209,6 +210,7 @@ def reopen(
             return OpResult(False, f"session {pid} has no running tmux session to open "
                                    "a tab on — left it running")
         suffix, landed = _open_tab(tab_spawner, name, tab_health=tab_health,
+                                    unavailable_reason=tab_unavailable_reason,
                                     now=now, boot_id=boot.current(), tmux=tmux)
         return OpResult(True, f"already running as {name}" + suffix,
                         degraded=tabs_expected and not landed)
@@ -227,6 +229,7 @@ def reopen(
             entry["updated"] = now
             store.write(entry)
             suffix, landed = _open_tab(tab_spawner, name, tab_health=tab_health,
+                                        unavailable_reason=tab_unavailable_reason,
                                         now=now, boot_id=boot.current(), tmux=tmux)
             return OpResult(True, f"restarted {name}" + suffix,
                             degraded=tabs_expected and not landed)
@@ -251,6 +254,7 @@ def reopen(
             store, archive, tmux, controller, flags, boot, entry, pid, now,
             live=live, grace=grace, remote_control=remote_control, tab_spawner=tab_spawner,
             tabs_expected=tabs_expected, crr_bin=crr_bin, tab_health=tab_health,
+            tab_unavailable_reason=tab_unavailable_reason,
         )
 
     # CRASHED — original path, unchanged.
@@ -267,6 +271,7 @@ def reopen(
         store.write(entry)
         base = f"reopened {pid} as {name}"
     suffix, landed = _open_tab(tab_spawner, name, tab_health=tab_health,
+                                unavailable_reason=tab_unavailable_reason,
                                 now=now, boot_id=boot.current(), tmux=tmux)
     return OpResult(True, base + suffix, degraded=tabs_expected and not landed)
 
@@ -289,6 +294,7 @@ def _reopen_ghost(
     tabs_expected: bool,
     crr_bin: str | None = None,
     tab_health: "TabHealthStore | None" = None,
+    tab_unavailable_reason: str = "",
 ) -> OpResult:
     """The GHOST branch of ``reopen`` (see its docstring for the "why").
 
@@ -339,6 +345,7 @@ def _reopen_ghost(
 
     if name in live:
         suffix, landed = _open_tab(tab_spawner, name, tab_health=tab_health,
+                                    unavailable_reason=tab_unavailable_reason,
                                     now=now, boot_id=boot.current(), tmux=tmux)
         return OpResult(
             True, f"restored {pid}'s conversation as {name} (already running){kill_suffix}"
@@ -363,6 +370,7 @@ def _reopen_ghost(
             degraded=True,
         )
     suffix, landed = _open_tab(tab_spawner, name, tab_health=tab_health,
+                                unavailable_reason=tab_unavailable_reason,
                                 now=now, boot_id=boot.current(), tmux=tmux)
     return OpResult(
         True, f"restored {pid}'s conversation into detached tmux as {name}{kill_suffix}"
@@ -481,6 +489,7 @@ def detmux(
     *,
     tab_spawner: TabSpawner | None,
     tab_health: "TabHealthStore | None" = None,
+    tab_unavailable_reason: str = "",
 ) -> OpResult:
     """Re-home a revived (detached-tmux) session into a visible tab.
 
@@ -534,7 +543,7 @@ def detmux(
         return OpResult(False, f"session {pid} is {state}, not parked — refusing "
                                "(detmux re-homes revived sessions only)")
     if tab_spawner is None:
-        return OpResult(False, "no terminal tab spawner available on this host")
+        return OpResult(False, _no_spawner_message(tab_unavailable_reason))
     _forward_title(tmux, name)
     try:
         tab_spawner.open_tab(attach_argv(name))
@@ -619,6 +628,7 @@ def untmux(
     *,
     tab_spawner: TabSpawner | None,
     tab_health: "TabHealthStore | None" = None,
+    tab_unavailable_reason: str = "",
 ) -> OpResult:
     """Un-tmux a parked session: kill the tmux wrapper and relaunch the
     conversation in a crr-shimmed interactive shell — a plain window that
@@ -672,7 +682,7 @@ def untmux(
         return OpResult(False, f"session {pid} is {state}, not parked — refusing "
                                "(untmux re-homes revived sessions only)")
     if tab_spawner is None:
-        return OpResult(False, "no terminal tab spawner available on this host")
+        return OpResult(False, _no_spawner_message(tab_unavailable_reason))
     try:
         tmux.kill_session(name)
     except Exception as exc:  # adapter subprocess failure
@@ -880,10 +890,21 @@ def set_skip_permissions(
     return OpResult(True, f"--dangerously-skip-permissions {label} for {sid[:8]}")
 
 
+def _no_spawner_message(reason: str) -> str:
+    """The refusal text when no tab spawner is available (#195).
+
+    The reason is computed by crr.cli from the adapter (core stays
+    adapter-free); empty keeps the bare message.
+    """
+    base = "no terminal tab spawner available on this host"
+    return f"{base}: {reason}" if reason else base
+
+
 def _open_tab(
     tab_spawner: TabSpawner | None,
     name: str,
     *,
+    unavailable_reason: str = "",
     tab_health: "TabHealthStore | None" = None,
     now: str = "",
     boot_id: str = "",
@@ -903,7 +924,8 @@ def _open_tab(
     from a confirmed success (#53).
     """
     if tab_spawner is None:
-        return f" (no tab spawner on this host — attach with: tmux attach -t {name})", False
+        why = f": {unavailable_reason}" if unavailable_reason else ""
+        return f" (no tab spawner on this host{why} — attach with: tmux attach -t {name})", False
     _forward_title(tmux, name)
     try:
         tab_spawner.open_tab(attach_argv(name))
