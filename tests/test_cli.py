@@ -7846,7 +7846,9 @@ def test_qr_prints_code_and_url(tmp_path, monkeypatch, capsys):
             return {"Self": {"DNSName": "lovelace.tail3af2d9.ts.net."}}
 
         def serve_status(self):
-            return {"TCP": {"443": {"HTTPS": True}}}
+            return {"TCP": {"443": {"HTTPS": True}},
+                    "Web": {"lovelace.tail3af2d9.ts.net:443": {
+                        "Handlers": {"/": {"Proxy": "http://127.0.0.1:8377"}}}}}
 
     monkeypatch.setattr(cli.tailscale, "RealTailscale", _FakeTS)
     rc = cli.main(["qr"])
@@ -7876,6 +7878,35 @@ def test_qr_degrades_with_hint_when_serve_not_live(tmp_path, monkeypatch, capsys
     assert rc == 0
     assert "tailscale serve" in out           # the hint
     assert "127.0.0.1" in out or "loopback" in out
+
+
+def test_qr_json_does_not_advertise_a_url_when_serve_holds_another_app(
+        tmp_path, monkeypatch, capsys):
+    # #199, live 2026-12-01: serve held only an unrelated :3080 handler, yet
+    # `crr qr --json` handed out the tailnet URL beside a reachable verdict.
+    # No handler on :443 means no URL (the setup hint instead).
+    host = "hedylamarr-1.tail3af2d9.ts.net"
+
+    class _FakeTS(cli.tailscale.RealTailscale):
+        def status(self):
+            return {"Self": {"DNSName": f"{host}."}}
+
+        def serve_status(self):
+            return {"TCP": {"3080": {"HTTPS": True}},
+                    "Web": {f"{host}:3080": {
+                        "Handlers": {"/": {"Proxy": "http://127.0.0.1:3080"}}}}}
+
+    monkeypatch.setattr(cli.tailscale, "RealTailscale", _FakeTS)
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "_dashboard_answers", lambda url, timeout: True)
+    rc = cli.main(["qr", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    contracts.validate_qr_payload(payload)
+    assert rc == 0
+    assert payload["provider"] == "tailscale"
+    assert payload["url"] is None
+    assert payload["hint"]
 
 
 # --- reviver hardening (spec 2026-08-29): strike visibility in the CLI ----

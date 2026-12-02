@@ -89,12 +89,14 @@ class RealTailscale:
         serve = self.serve_status()
         if serve is None:
             return TunnelHealth("unknown", "tailscale serve status unavailable")
-        if serve:
-            return TunnelHealth("up", "tailscale serve is live")
-        return TunnelHealth("down", "tailscale serve not configured")
+        # "Up" means a :443 handler proxies to THIS dashboard, not merely that
+        # serve holds something: another app's handler is not crr's tunnel (#199).
+        verdict = tailnet.dashboard_serve(serve, self._dashboard_port)
+        return TunnelHealth("up" if verdict.served else "down", verdict.detail)
 
     def advertise_url(self) -> str | None:
-        return tailnet.self_dashboard_url(self.status(), self.serve_status())
+        return tailnet.self_dashboard_url(
+            self.status(), self.serve_status(), self._dashboard_port)
 
     def setup_hint(self) -> str | None:
         return f"tailscale serve --bg {self._dashboard_port}"
