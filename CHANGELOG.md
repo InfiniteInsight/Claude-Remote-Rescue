@@ -194,6 +194,20 @@ No tag or release has been cut yet. This section describes everything on
 
 ### Fixed
 
+- `crr tunnel status` and `crr qr` no longer call the tailnet dashboard live
+  when `tailscale serve` holds only another app's handler (#199). On
+  2026-12-01 serve held just an unrelated `:3080` handler, crr's
+  `443 → 127.0.0.1:8377` handler was gone and the tailnet URL refused
+  connections, yet `crr tunnel status` said "up — tailscale serve is live" and
+  `crr qr --json` handed out the URL beside `"dashboard_reachable": true`.
+  Health is now "up" only when a `:443` handler at `/` proxies to this
+  dashboard's port on loopback (`http://127.0.0.1:N`, `localhost`, `[::1]`,
+  or a bare port). Otherwise it is "down" and names what serve holds instead,
+  e.g. "tailscale serve holds :3080 only; nothing serves the dashboard on
+  :443 — run crr tunnel up". `crr qr` advertises the tailnet URL under the
+  same test, so with no matching handler it prints the setup hint and
+  `"url": null`. `dashboard_reachable` still means the loopback dashboard
+  answers; the qr contract shape is unchanged.
 - Untrack, Un-tmux and Reopen now say why no terminal tab can be opened
   (#195). They used to refuse with only "no terminal tab spawner available
   on this host". On WSL the message now names the cause: the WSLInterop

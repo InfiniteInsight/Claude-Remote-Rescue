@@ -1017,14 +1017,62 @@ def test_tailscale_provider_name_and_start_stop_argv(monkeypatch):
     assert calls[-1] == ["tailscale", "serve", "--https=443", "off"]
 
 
+_SERVE_HOST = "hedylamarr-1.tail3af2d9.ts.net"
+# `tailscale serve status --json` after `crr tunnel up` on the live host
+# (2026-12-01): crr's 443 handler beside an unrelated :3080 one.
+_SERVE_WITH_DASHBOARD = {
+    "TCP": {"443": {"HTTPS": True}, "3080": {"HTTPS": True}},
+    "Web": {
+        f"{_SERVE_HOST}:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8377"}}},
+        f"{_SERVE_HOST}:3080": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3080"}}},
+    },
+}
+_SERVE_WITHOUT_DASHBOARD = {
+    "TCP": {"3080": {"HTTPS": True}},
+    "Web": {f"{_SERVE_HOST}:3080": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3080"}}}},
+}
+
+
 def test_tailscale_provider_health_tri_state(monkeypatch):
     ts = tailscale.RealTailscale(2.0)
-    monkeypatch.setattr(ts, "serve_status", lambda: {"TCP": {"443": {}}})
+    monkeypatch.setattr(ts, "serve_status", lambda: _SERVE_WITH_DASHBOARD)
     assert ts.health().state == "up"
     monkeypatch.setattr(ts, "serve_status", lambda: {})
     assert ts.health().state == "down"
     monkeypatch.setattr(ts, "serve_status", lambda: None)
     assert ts.health().state == "unknown"
+
+
+def test_tailscale_health_is_down_when_serve_holds_only_another_app(monkeypatch):
+    # #199, live 2026-12-01: serve held only an unrelated :3080 handler and
+    # health() said "up — tailscale serve is live" while the tailnet URL
+    # refused connections.
+    ts = tailscale.RealTailscale(2.0)
+    monkeypatch.setattr(ts, "serve_status", lambda: _SERVE_WITHOUT_DASHBOARD)
+    health = ts.health()
+    assert health.state == "down"
+    assert health.detail == (
+        "tailscale serve holds :3080 only; nothing serves the dashboard on "
+        ":443 — run crr tunnel up")
+
+
+def test_tailscale_health_checks_the_configured_dashboard_port(monkeypatch):
+    ts = tailscale.RealTailscale(2.0, dashboard_port=9000)
+    monkeypatch.setattr(ts, "serve_status", lambda: _SERVE_WITH_DASHBOARD)
+    health = ts.health()
+    assert health.state == "down"
+    assert "http://127.0.0.1:8377" in health.detail
+    assert "127.0.0.1:9000" in health.detail
+
+
+def test_tailscale_advertise_url_needs_the_dashboard_handler(monkeypatch):
+    ts = tailscale.RealTailscale(2.0)
+    monkeypatch.setattr(ts, "status",
+                        lambda: {"Self": {"DNSName": f"{_SERVE_HOST}."}})
+    monkeypatch.setattr(ts, "serve_status", lambda: _SERVE_WITH_DASHBOARD)
+    assert ts.advertise_url() == f"https://{_SERVE_HOST}/"
+    monkeypatch.setattr(ts, "serve_status", lambda: _SERVE_WITHOUT_DASHBOARD)
+    assert ts.advertise_url() is None
 
 
 def test_tailscale_provider_start_fails_without_binary(monkeypatch):

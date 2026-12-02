@@ -166,6 +166,11 @@ SERVICE_CONTRACT_VERSION = 1
 # v1 shipped, R25) is true when settings.json could not be read, so the tunnel
 # selection may have fallen back to config.toml, or when a provider call
 # failed, so a null `url` or `hint` may not mean "none".
+# (#199, no shape change, no bump: `dashboard_reachable` has always meant the
+# LOOPBACK dashboard answers. What changed is `url`: the tailscale provider
+# now sets it only when a :443 serve handler proxies to this dashboard's
+# port, so a URL beside `dashboard_reachable: true` no longer rides on another
+# app's serve handler; with none, `url` is null and `hint` says how to set up.)
 QR_CONTRACT_VERSION = 1
 
 # --------------------------------------------------------------------------
