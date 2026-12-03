@@ -3643,6 +3643,7 @@ def _post_reauth_recovery(
     running = controller.resume_session_ids()
     exit_times = transcript_source.RealExitLog().last_exits()
     transcripts = transcript_source.RealTranscriptSource()
+    kicked_sids: set[str] = set()
     for entry in entries:
         pid = entry["pid"]
         sid = entry["claude"]["session_id"]
@@ -3666,6 +3667,8 @@ def _post_reauth_recovery(
                     tab_health=tab_health.TabHealthStore(sd),
                 )
         elif kind == classifier.LIVE:
+            if sid in kicked_sids:
+                continue  # already kicked once this sweep via a duplicate entry (#96)
             state = states.get(sid)
             if state is None:
                 continue  # nothing readable to act on (mirrors `_reachability_by_sid`)
@@ -3686,8 +3689,11 @@ def _post_reauth_recovery(
                 idle_window = config.get("takeover_idle_seconds")
                 if not takeover.ready_to_take_over(seconds_idle, sig["tail_kind"], idle_window=idle_window):
                     continue  # idle but mid-turn — wait for a clean boundary
-            with mutation_lock(sd):
-                _do_kick(entry, kick_store, config, boot, probe, controller, flags, store)
+            try:
+                with mutation_lock(sd):
+                    _do_kick(entry, kick_store, config, boot, probe, controller, flags, store)
+            finally:
+                kicked_sids.add(sid)
 
 
 def _cmd_remove(args: argparse.Namespace) -> int:

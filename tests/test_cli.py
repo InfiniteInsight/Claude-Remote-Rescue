@@ -6941,6 +6941,70 @@ def test_post_reauth_recovery_skips_idle_session_mid_turn(tmp_path, monkeypatch)
     assert kicked_pids == []
 
 
+def test_post_reauth_recovery_deduplicates_kicks_across_duplicate_sid_entries(
+        tmp_path, monkeypatch):
+    """#96: Two LIVE journal entries sharing a `session_id` (`duplicate_group`)
+    share one state file and transcript, so without `kicked_sids` dedup
+    `_post_reauth_recovery` kicks both entries in one sweep."""
+    from crr.adapters import session_state, transcript_source
+    from crr.core import bridge_kicks
+    from crr.core.flags import FlagStore
+
+    sd = tmp_path
+    store = JournalStore(sd)
+    archive = ArchiveStore(sd)
+    flags = FlagStore(sd)
+    _BOOT = "current-boot"
+    sid = "8a1b2c3d-0096-4a6b-8c7d-9e0f1a2b3c4d"
+
+    for pid in (2001, 2002):
+        store.write(new_entry(
+            pid=pid, cwd="/home/u/project", host="tmux", shell="zsh",
+            boot_id=_BOOT, now="2026-08-21T00:00:00Z",
+            claude={"session_id": sid, "sid_source": "injected",
+                    "started": "2026-08-21T00:00:00Z",
+                    "skip_permissions": False}))
+
+    class _Boot:
+        def current(self):
+            return _BOOT
+
+    class _Probe:
+        def is_alive(self, pid):
+            return True
+
+        def has_controlling_tty(self, pid):
+            return True
+
+        def claude_pids(self, pids):
+            return {p: [7001] for p in pids}
+
+    class _Controller:
+        def resume_session_ids(self):
+            return {sid}
+
+    states = {
+        sid: session_state.SessionState(
+            pid=7001, bridge_session_id=None, field_present=True,
+            status="waiting", waiting_for="input needed"),
+    }
+    monkeypatch.setattr(session_state, "read_all", lambda: states)
+    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (None, False))
+    monkeypatch.setattr(bridge_kicks.KickHistoryStore, "reset",
+                        lambda self, s, now=None: None)
+    monkeypatch.setattr(transcript_source.RealExitLog, "last_exits", lambda self: {})
+
+    kicked_pids = []
+    monkeypatch.setattr(cli, "_do_kick", lambda entry, *a, **kw: kicked_pids.append(entry["pid"]))
+
+    cli._post_reauth_recovery(
+        store, archive, _Boot(), _Probe(), _Controller(), flags,
+        cfg.Config(), sd, tmux_spawner=None,
+    )
+
+    assert kicked_pids == [2001]
+
+
 # --------------------------------------------------------------------------
 # Dashboard login wiring (spec 2026-08-26, Task 5) — the closures `_cmd_web`
 # builds around `dashboard_auth.DashboardAuthStore` and hands to
