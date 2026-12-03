@@ -1260,7 +1260,7 @@ def test_page_version_is_80():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 80
+    assert web.PAGE_VERSION == 81
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
@@ -2182,6 +2182,91 @@ def test_the_conflict_warning_is_not_a_dismissible_toast():
     # A toast scrolls away and the conflict does not. It belongs on the card.
     page = web.render_page()
     assert "conflict-warn" in page
+
+
+def test_render_card_returns_the_card_with_actions_when_conflicted(tmp_path):
+    """#163: `renderCard` on `s.conflict === true` used to end with a bare
+    `return;` (returning `undefined` into `appendChild`, which throws) and
+    without attaching `actions` to `card`."""
+    import shutil
+    import subprocess
+    if shutil.which("node") is None:
+        pytest.skip("node not available")
+    page = web.render_page()
+    script_body = page.split("<script>")[1].split("</script>")[0]
+    harness = r"""
+function makeEl(tag) {
+  return {
+    tag: tag,
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    disabled: false,
+    style: {},
+    attrs: {},
+    children: [],
+    classList: { add: function () {} },
+    setAttribute: function (k, v) { this.attrs[k] = v; },
+    addEventListener: function () {},
+    appendChild: function (child) {
+      if (!child || typeof child !== "object") {
+        throw new TypeError("appendChild expected a node, got " + typeof child);
+      }
+      this.children.push(child);
+      return child;
+    },
+  };
+}
+globalThis.document = {
+  createElement: makeEl,
+  createTextNode: function (t) { return { tag: "#text", textContent: String(t), children: [] }; },
+  getElementById: function () { return makeEl("div"); },
+  querySelectorAll: function () { return []; },
+  addEventListener: function () {},
+  body: makeEl("body"),
+};
+globalThis.window = { addEventListener: function () {}, location: { search: "" } };
+globalThis.localStorage = { getItem: function () { return null; }, setItem: function () {} };
+globalThis.fetch = function () { return new Promise(function () {}); };
+globalThis.setInterval = function () { return 1; };
+globalThis.setTimeout = function () { return 1; };
+""" + script_body + r"""
+const container = makeEl("div");
+const card = renderCard({
+  pid: 1687,
+  session_id: "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+  sid8: "8a1b2c3d",
+  sid_source: "injected",
+  state: "live",
+  cwd: "/home/u/proj",
+  conflict: true,
+  duplicate_group: 1,
+  remote_control: "reachable",
+  context_pressure: "ok",
+  autokick: "on",
+  skip_permissions: false,
+  revive_strikes: 0,
+  running_elsewhere: false,
+  can_take_over: false,
+  attached: false,
+  adopted: false,
+}, {}, null, {});
+container.appendChild(card);
+const actions = card.children.find((c) => c.className === "actions");
+if (!actions) throw new Error("card missing .actions container");
+const warn = actions.children.find((c) => c.className === "conflict-warn");
+if (!warn || !warn.innerHTML.includes("TWO AGENTS ON THIS CONVERSATION")) {
+  throw new Error("missing conflict warning inside .actions");
+}
+const btnTexts = actions.children.filter((c) => c.tag === "button").map((c) => c.textContent);
+console.log(JSON.stringify(btnTexts));
+"""
+    f = tmp_path / "render_conflict.js"
+    f.write_text(harness)
+    res = subprocess.run(["node", str(f)], capture_output=True, text=True)
+    assert res.returncode == 0, f"renderCard threw:\n{res.stderr}"
+    assert json.loads(res.stdout.strip()) == ["End this one", "Search"]
 
 
 # --------------------------------------------------------------------------

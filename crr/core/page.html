@@ -1115,7 +1115,8 @@ function renderCard(s, uncertain, groupColor, latest) {
     actions.appendChild(warn);
     addBtn("End this one", "close", true);
     actions.appendChild(searchBtnFor(s));   // read-only, always safe
-    return;
+    card.appendChild(actions);
+    return card;
   }
   if (s.state === "crashed") {
     // (#158) A journaled session never appears in Discoverable, so the card
