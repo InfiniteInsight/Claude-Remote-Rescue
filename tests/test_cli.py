@@ -6297,6 +6297,48 @@ def test_web_provider_includes_auth_state(tmp_path, monkeypatch):
     assert payload["auth_reauth_url"] is None
 
 
+def test_web_provider_passes_claude_owners_from_single_snapshot(tmp_path, monkeypatch):
+    """#163: `_cmd_web`'s `provider()` must pass `claude_owners` to
+    `status.assemble_sessions` using one per-poll `probe.claude_pids` snapshot
+    shared with `_reachability_by_sid`, matching `_cmd_status`."""
+    sid = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    store = JournalStore(tmp_path)
+    for pid in (1687, 1957):
+        store.write(new_entry(
+            pid=pid, cwd="/home/u/p", host="tab", shell="bash",
+            boot_id="boot-cur", now="2026-01-01T00:00:00+00:00",
+            claude={"session_id": sid, "sid_source": "injected",
+                    "started": "2026-01-01T00:00:00+00:00",
+                    "skip_permissions": False}))
+
+    class _Boot:
+        def current(self): return "boot-cur"
+
+    monkeypatch.setattr(cli.boot_identity, "detect", lambda: _Boot())
+    claude_pids_calls = []
+
+    class FakeProbe:
+        def is_alive(self, pid): return pid in (1687, 1957)
+        def controlling_tty(self, pid): return "pts/1"
+        def controlling_ttys(self, pids): return {p: "pts/1" for p in pids}
+        def claude_pids(self, pids):
+            claude_pids_calls.append(list(pids))
+            return {1687: [5001], 1957: [5002]}
+
+    class FakeController:
+        def resume_session_ids(self): return {sid}
+
+    monkeypatch.setattr(cli.process_probe, "PsProcessProbe", lambda *_a, **_k: FakeProbe())
+    monkeypatch.setattr(cli.process_probe, "PsProcessController", lambda *_a, **_k: FakeController())
+    monkeypatch.setattr(cli.session_state, "read_all", lambda: {})
+
+    captured = _web_captured(monkeypatch, tmp_path)
+    claude_pids_calls.clear()
+    payload = captured["provider"]()
+    assert [c["conflict"] for c in payload["sessions"]] == [True, True]
+    assert len(claude_pids_calls) == 1
+
+
 # --------------------------------------------------------------------------
 # Dashboard reauth (spec 2026-08-21) — POST /api/reauth + /api/reauth-code
 # provider closures inside `_cmd_web`, and the non-blocking flow through

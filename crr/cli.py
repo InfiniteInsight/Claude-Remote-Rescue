@@ -5643,6 +5643,8 @@ def _cmd_web(args: argparse.Namespace) -> int:
             _post_reauth_recovery(store, archive, boot, probe, controller, flags,
                                    config, sd, tmux_spawner)
 
+        _owners = probe.claude_pids(
+            [e["pid"] for e in entries if e.get("claude") is not None])
         payload = status.assemble_sessions(
             entries,
             boot,
@@ -5654,8 +5656,10 @@ def _cmd_web(args: argparse.Namespace) -> int:
             attached_tmux_sessions=_attached_tmux_sessions(config),
             # Likewise re-asked each poll, and likewise ONE probe pair for
             # the whole page rather than one per card (see its docstring).
-            reachability_by_sid=_reachability_by_sid(entries, probe, config),
+            reachability_by_sid=_reachability_by_sid(
+                entries, probe, config, owners=_owners),
             running_sids=controller.resume_session_ids(),
+            claude_owners=_owners,
             context_tight_fraction=config.get("context_tight_fraction"),
             context_compact_fraction=config.get("context_compact_fraction"),
             autokick_config_default=config.get("remote_control_autokick"),
