@@ -150,16 +150,38 @@ def wt_command(
     distro: str | None = None,
 ) -> list[str]:
     """Build the ``wt.exe new-tab`` command that runs ``argv`` inside WSL."""
-    cmd = [wt_path() or "wt.exe", "new-tab"]
+    return [wt_path() or "wt.exe", *_wt_new_tab_args(argv, cwd, profile, distro)]
+
+
+def _wt_escape(value: str) -> str:
+    """Escape Windows Terminal's subcommand separator (#203).
+
+    WT splits its command line at every ``;``, even inside a quoted
+    argument, unless it is written ``\\;``. Un-tmux of a fish session passes
+    ``status job-control full; claude --resume <sid>`` (FISH_OWN_JOB_GROUP),
+    and WT tried to launch ``" claude --resume <sid>"`` as a program
+    (0x80070002, file not found).
+    """
+    return value.replace(";", "\\;")
+
+
+def _wt_new_tab_args(
+    argv: Sequence[str], cwd: str | None, profile: str, distro: str | None,
+) -> list[str]:
+    """``new-tab`` and everything after it, for the two tiers that go through
+    Windows Terminal; each argument is escaped, so none can start a second WT
+    command. The console tier does not use this: it never reaches WT, and
+    wsl.exe would hand fish a literal backslash."""
+    args = ["new-tab"]
     if profile:
-        cmd += ["-p", profile]
+        args += ["-p", profile]
     if cwd:
-        cmd += ["-d", cwd]  # wt's starting directory
-    cmd += ["wsl.exe"]
+        args += ["-d", cwd]  # wt's starting directory
+    args += ["wsl.exe"]
     if distro:
-        cmd += ["--distribution", distro]
-    cmd += ["-e", *argv]
-    return cmd
+        args += ["--distribution", distro]
+    args += ["-e", *argv]
+    return [args[0], *(_wt_escape(a) for a in args[1:])]
 
 
 # The App User Model ID keyed off the package FAMILY name. Hand-verified on
@@ -222,15 +244,7 @@ def aumid_command(
     distro: str | None = None,
 ) -> list[str]:
     """Tier 2: open a real Windows Terminal tab without the wt.exe alias."""
-    inner: list[str] = ["new-tab"]
-    if profile:
-        inner += ["-p", profile]
-    if cwd:
-        inner += ["-d", cwd]
-    inner += ["wsl.exe"]
-    if distro:
-        inner += ["--distribution", distro]
-    inner += ["-e", *argv]
+    inner = _wt_new_tab_args(argv, cwd, profile, distro)
     return [
         "powershell.exe", "-NoProfile", "-Command",
         f"{_ERROR_ACTION_STOP}Start-Process '{AUMID}' -ArgumentList {_arg_list(inner)}",
