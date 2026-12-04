@@ -194,6 +194,15 @@ No tag or release has been cut yet. This section describes everything on
 
 ### Fixed
 
+- Un-tmux of a fish session opened Windows Terminal with `error 2147942402
+  (0x80070002) when launching " claude --resume <sid>"` (#203). Since #178,
+  fish sessions resume with `status job-control full; claude --resume <sid>`,
+  and Windows Terminal splits its command line at every `;`, even inside a
+  quoted argument, so it tried to run the second half as a program. Both
+  tiers that go through Windows Terminal (wt.exe and the AUMID launch) now
+  escape `;` as `\;` in every argument; the console tier, which never reaches
+  Windows Terminal, is unchanged. Verified on a real host through the AUMID
+  tier: a `touch a; touch b` tab created both files.
 - `crr tunnel status` and `crr qr` no longer call the tailnet dashboard live
   when `tailscale serve` holds only another app's handler (#199). On
   2026-12-01 serve held just an unrelated `:3080` handler, crr's

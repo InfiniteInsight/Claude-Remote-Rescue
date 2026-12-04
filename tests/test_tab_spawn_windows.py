@@ -38,6 +38,38 @@ def test_wt_command_threads_profile_startdir_and_distro(monkeypatch):
     ]
 
 
+# #203: Windows Terminal splits its command line at every ';', even inside a
+# quoted argument, unless it is escaped as '\;'. Un-tmux of a fish session
+# passes `status job-control full; claude --resume <sid>`, and WT tried to
+# launch `" claude --resume <sid>"` as a program (0x80070002).
+_FISH_RESUME = ["fish", "-i", "-C", "status job-control full; claude --resume abc"]
+
+
+def test_wt_command_escapes_semicolons_for_windows_terminal(monkeypatch):
+    monkeypatch.setattr(tsw, "wt_path", lambda: "wt.exe")
+    cmd = tsw.wt_command(_FISH_RESUME, cwd="/home/u/a;b", profile="p;q")
+    assert cmd == [
+        "wt.exe", "new-tab", "-p", "p\\;q", "-d", "/home/u/a\\;b",
+        "wsl.exe", "-e", "fish", "-i", "-C",
+        "status job-control full\\; claude --resume abc",
+    ]
+
+
+def test_aumid_command_escapes_semicolons_for_windows_terminal():
+    joined = " ".join(tsw.aumid_command(_FISH_RESUME, cwd="/home/u/a;b"))
+    assert "status job-control full\\; claude --resume abc" in joined
+    assert "'-d','/home/u/a\\;b'" in joined
+    assert "full; claude" not in joined
+
+
+def test_console_command_leaves_semicolons_alone():
+    # Tier 3 never goes through Windows Terminal: wsl.exe hands the argv to
+    # fish, which would see a literal backslash if this escaped.
+    joined = " ".join(tsw.console_command(_FISH_RESUME))
+    assert "status job-control full; claude --resume abc" in joined
+    assert "\\;" not in joined
+
+
 def test_spawner_open_tab_runs_the_built_command(monkeypatch):
     monkeypatch.setattr(tsw, "wt_path", lambda: "wt.exe")
     calls = []
