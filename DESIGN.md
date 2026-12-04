@@ -316,6 +316,16 @@ reads the caller's PATH, the very PATH in question). It reaches tmux as
 the client's own PATH, because `new-session -e PATH=...` loses to the
 client's PATH for the first pane (measured, tmux 3.4).
 
+**[lesson: the rest of the PATH]** (#205) The unit's PATH holds only the
+dirs crr itself needs, so revived sessions lost the owner's other tools
+(`gh` in `/snap/bin`, `~/.bun/bin`, ...). The shim's `claude` wrapper calls
+`crr claude-launch`/`claude-resume` from the fully started shell, so those
+record its PATH (`interactive_path.json`, best effort). A revival's PATH is
+the unit's PATH, unchanged and first, then each recorded dir it lacks
+(`crr.core.revive_path.compose_revive_path`). A lookup takes the first
+match, so nothing appended can shadow the `claude` the unit resolved. Never
+put a captured dir ahead of the unit's.
+
 ### Tab spawn adapter
 
 Auto-detected, config-overridable:

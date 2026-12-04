@@ -22,7 +22,7 @@ import pytest
 
 from conftest import set_home, simulate_wsl_uid  # tests/ is on sys.path (no __init__.py)
 from crr import cli
-from crr.adapters import boot_identity, process_probe, session_state, state_dir, systemd
+from crr.adapters import boot_identity, interactive_path, process_probe, session_state, state_dir, systemd
 from crr.core import config as cfg
 from crr.core import contracts
 from crr.core import dashboard_auth
@@ -9866,6 +9866,198 @@ def test_every_tmux_adapter_in_cli_is_built_by_the_helper():
     # A site that builds RealTmux directly would spawn under its caller's PATH.
     source = Path(cli.__file__).read_text(encoding="utf-8")
     assert source.count("tmux.RealTmux(") == 1
+
+
+# --- revivals get the owner's interactive PATH too (#205) --------------------
+# The unit's PATH (#189) holds only crr's dir, the dirs of tmux/ps/claude and
+# the system dirs, so a revived session could not find gh (/snap/bin), bun,
+# deno, npm-global tools... The shim's claude wrapper calls claude-launch /
+# claude-resume from the fully started shell; that is where the PATH is
+# recorded. A revival appends what the unit lacks, after the unit's own dirs.
+
+_PATH_205_SID = "eeeeeeee-5555-4555-8555-555555555555"
+
+
+def test_claude_launch_records_the_callers_path(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setenv("PATH", "/home/u/.local/bin:/snap/bin:.:/usr/bin")
+    _seed(JournalStore(tmp_path), 4242)
+    rc = cli.main(["claude-launch", "--pid", "4242", "--session-id", _PATH_205_SID])
+    assert rc == 0
+    assert capsys.readouterr().out == f"{_PATH_205_SID}\n"   # still only the sid
+    assert interactive_path.read(tmp_path) == ["/home/u/.local/bin", "/snap/bin", "/usr/bin"]
+
+
+def test_claude_resume_records_the_callers_path(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
+    set_home(monkeypatch, str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", "/home/u/.local/bin:/snap/bin")
+    _seed(JournalStore(tmp_path / "state"), 4242, cwd="/home/u/proj")
+    rc = cli.main(["claude-resume", "--pid", "4242", "--cwd", "/home/u/proj",
+                   "--session-id", _PATH_205_SID])
+    assert rc == 0
+    assert capsys.readouterr().out == ""
+    assert interactive_path.read(tmp_path / "state") == ["/home/u/.local/bin", "/snap/bin"]
+
+
+def test_claude_resume_records_the_path_even_when_it_journals_nothing(tmp_path, monkeypatch):
+    # The PATH belongs to the host, not to a conversation: an untracked
+    # launch (no sid, no transcript) still ran from a started shell.
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
+    set_home(monkeypatch, str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", "/snap/bin")
+    assert cli.main(["claude-resume", "--pid", "4242", "--cwd", "/home/u/proj"]) == 0
+    assert interactive_path.read(tmp_path / "state") == ["/snap/bin"]
+
+
+@pytest.mark.parametrize("error", [OSError(28, "No space left on device"),
+                                   ValueError("bad"), RuntimeError("anything")])
+@pytest.mark.parametrize("argv, out", [
+    (["claude-launch", "--pid", "4242", "--session-id", _PATH_205_SID], f"{_PATH_205_SID}\n"),
+    (["claude-resume", "--pid", "4242", "--cwd", "/home/u/proj",
+      "--session-id", _PATH_205_SID], ""),
+])
+def test_a_failed_path_capture_changes_nothing_about_the_launch(
+        tmp_path, monkeypatch, capsys, argv, out, error):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    set_home(monkeypatch, str(tmp_path / "home"))
+    store = JournalStore(tmp_path)
+    _seed(store, 4242, cwd="/home/u/proj")
+
+    def boom(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(cli.interactive_path, "record", boom)
+    rc = cli.main(argv)
+    cap = capsys.readouterr()
+    assert rc == 0
+    assert cap.out == out
+    assert cap.err == ""
+    assert store.read(4242)["claude"]["session_id"] == _PATH_205_SID   # journaled anyway
+
+
+@pytest.mark.parametrize("system, adapter", [("Linux", "systemd"), ("Darwin", "launchd")])
+def test_real_tmux_appends_the_captured_path_after_the_units(tmp_path, monkeypatch, system, adapter):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: system)
+    monkeypatch.setattr(getattr(cli, adapter), "installed_revive_path",
+                        lambda home: "/svc/bin:/usr/bin")
+    interactive_path.record(tmp_path, "/snap/bin:/usr/bin:/home/u/.bun/bin", "2026-12-04T10:00:00+00:00")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": "/svc/bin:/usr/bin:/snap/bin:/home/u/.bun/bin"}]
+
+
+@pytest.mark.parametrize("system", ["Linux", "Darwin", "Windows"])
+def test_real_tmux_ignores_a_capture_without_an_installed_watchdog(tmp_path, monkeypatch, system):
+    # No unit, no resolved claude to keep first: today's behaviour, the
+    # caller's PATH, untouched by whatever was captured.
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: system)
+    interactive_path.record(tmp_path, "/snap/bin", "2026-12-04T10:00:00+00:00")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": None}]
+
+
+@pytest.mark.parametrize("content", ["{not json", '{"v": 99, "path": ["/snap/bin"], "captured_at": "t"}'])
+def test_real_tmux_runs_the_unit_path_alone_when_the_capture_is_unusable(tmp_path, monkeypatch, content):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.systemd, "installed_revive_path", lambda home: "/svc/bin:/usr/bin")
+    (tmp_path / "interactive_path.json").write_text(content, encoding="utf-8")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": "/svc/bin:/usr/bin"}]
+
+
+def _stub_exe(path, body):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+_CAPTURED_ONLY_TOOL = "crr-test-205-captured-only"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_after_a_capture_a_revival_still_resolves_the_units_claude(tmp_path, monkeypatch, capsys):
+    # The #189 guarantee across the whole #205 path: capture in the shim's
+    # call, compose in _real_tmux. The captured PATH has the Windows npm
+    # shim (and another Linux claude) BEFORE the unit's claude.
+    unit_claude_dir = tmp_path / "home" / ".local" / "bin"
+    windows_npm = tmp_path / "mnt" / "c" / "Users" / "u" / "AppData" / "Roaming" / "npm"
+    npm_global = tmp_path / "home" / ".npm-global" / "bin"
+    snap = tmp_path / "snap" / "bin"
+    unit_claude = _stub_exe(unit_claude_dir / "claude", "exit 0")
+    _stub_exe(windows_npm / "claude", "exit 1")
+    _stub_exe(npm_global / "claude", "exit 1")
+    # A name no runner has (GitHub's Ubuntu images ship /usr/bin/gh, which
+    # the unit's /usr/bin rightly finds first).
+    gh = _stub_exe(snap / _CAPTURED_ONLY_TOOL, "exit 0")
+    unit = f"{unit_claude_dir}:/usr/bin:/bin"
+
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.systemd, "installed_revive_path", lambda home: unit)
+    monkeypatch.setenv("PATH", f"{windows_npm}:{npm_global}:{unit_claude_dir}:{snap}:/usr/bin:/bin")
+    assert cli.main(["claude-launch", "--pid", "4242"]) == 0   # unregistered: still captures
+    capsys.readouterr()
+
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    spawn_path = built[0]["spawn_path"]
+
+    assert spawn_path.startswith(unit + ":")
+    assert shutil.which("claude", path=spawn_path) == unit_claude
+    assert shutil.which(_CAPTURED_ONLY_TOOL, path=spawn_path) == gh
+
+
+@pytest.mark.skipif(platform.system() != "Linux" or shutil.which("tmux") is None,
+                    reason="needs a real tmux on Linux")
+def test_a_revived_pane_runs_the_units_claude_and_finds_captured_tools(tmp_path, monkeypatch, capsys):
+    # The same guarantee through a real, scratch tmux server (never the
+    # user's: TMUX_TMPDIR is a temp dir and TMUX is unset). The caller is the
+    # 2026-11-12 one: a PATH that finds the Windows shim first.
+    import time
+
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path / "tmux"))
+    monkeypatch.delenv("TMUX", raising=False)
+    (tmp_path / "tmux").mkdir()
+    ran = tmp_path / "ran.txt"
+    unit_claude_dir = tmp_path / "home" / ".local" / "bin"
+    windows_npm = tmp_path / "mnt" / "c" / "Users" / "u" / "AppData" / "Roaming" / "npm"
+    snap = tmp_path / "snap" / "bin"
+    _stub_exe(unit_claude_dir / "claude", f'echo "unit $(command -v {_CAPTURED_ONLY_TOOL})" >> "{ran}"\nexec sleep 30')
+    _stub_exe(windows_npm / "claude", f'echo windows >> "{ran}"\nexit 1')
+    # A name no runner has (GitHub's Ubuntu images ship /usr/bin/gh, which
+    # the unit's /usr/bin rightly finds first).
+    gh = _stub_exe(snap / _CAPTURED_ONLY_TOOL, "exit 0")
+    base = os.environ["PATH"]
+
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.systemd, "installed_revive_path",
+                        lambda home: f"{unit_claude_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{windows_npm}:{snap}:{unit_claude_dir}:{base}")
+    assert cli.main(["claude-launch", "--pid", "4242"]) == 0
+    capsys.readouterr()
+
+    monkeypatch.setenv("PATH", f"{windows_npm}:{base}")   # the login-time caller
+    try:
+        cli._real_tmux(cli._load_config()).new_detached_session(
+            "crr-path-205", str(tmp_path), ["claude", "--resume", _PATH_205_SID])
+        deadline = time.monotonic() + 5
+        while not (ran.exists() and ran.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ran.read_text().split() == ["unit", gh]
+    finally:
+        subprocess.run(["tmux", "kill-server"], capture_output=True)
 
 
 # --- _tab_spawner_with_reason (#195) ----------------------------------------

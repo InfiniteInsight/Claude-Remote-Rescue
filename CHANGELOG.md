@@ -194,6 +194,23 @@ No tag or release has been cut yet. This section describes everything on
 
 ### Fixed
 
+- Revived sessions find the tools on your shell's PATH again (#205). Since
+  #189 a revival ran with only the PATH baked into the watchdog unit (crr's
+  dir, the dirs of tmux, ps and claude, the system dirs). On 2026-12-04 a
+  revived session could not find `gh` in `/snap/bin`, and the revived PATH
+  also lacked `~/.bun/bin`, `/usr/local/cuda/bin`, `~/.deno/bin`,
+  `~/.npm-global/bin`, the Android SDK and `~/tools/flutter/bin` dirs,
+  `~/.opencode/bin` and `~/.lmstudio/bin`. The shim's `claude` wrapper
+  calls `crr claude-launch` or `crr claude-resume` from your fully started
+  shell, and crr now records that shell's PATH there, in
+  `interactive_path.json` in the state dir (store v1: absolute dirs only,
+  last writer wins). The write is best effort: a failure never changes the
+  launch. A revival now runs with the unit's PATH first, unchanged, then each
+  recorded dir it lacks. The Linux `claude` the unit resolved therefore still
+  comes first, and nothing appended, a Windows npm `claude` included, can
+  shadow it. With nothing recorded yet, a record crr cannot read, or no
+  installed unit, revivals run as before. Recording starts with the next
+  `claude` you launch from a shell.
 - Un-tmux of a fish session opened Windows Terminal with `error 2147942402
   (0x80070002) when launching " claude --resume <sid>"` (#203). Since #178,
   fish sessions resume with `status job-control full; claude --resume <sid>`,

@@ -199,6 +199,13 @@ CONFIG_OVERRIDES_STORE_VERSION = 1
 # fail OPEN on a version they don't know. Brand new: no prior shape.
 HOLDER_HOLD_STORE_VERSION = 1
 HOLDER_HOLD_MODES = ("pause", "stop", "until-reboot")
+# v1: interactive_path.json (#205) — the PATH of the shell that last
+# launched claude through the shim, `{"v", "path": [absolute dirs],
+# "captured_at": iso}`. Revivals append its dirs after the installed unit's
+# PATH (crr.core.revive_path). Read back by every revival, by whichever crr
+# is installed then, so a shape this build does not know is refused whole
+# and the revival runs on the unit's PATH alone. Brand new: no prior shape.
+INTERACTIVE_PATH_STORE_VERSION = 1
 
 
 def store_version_ok(raw: Any, current: int) -> bool:
