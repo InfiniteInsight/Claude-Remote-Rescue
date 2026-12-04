@@ -9981,6 +9981,9 @@ def _stub_exe(path, body):
     return str(path)
 
 
+_CAPTURED_ONLY_TOOL = "crr-test-205-captured-only"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
 def test_after_a_capture_a_revival_still_resolves_the_units_claude(tmp_path, monkeypatch, capsys):
     # The #189 guarantee across the whole #205 path: capture in the shim's
@@ -9993,7 +9996,9 @@ def test_after_a_capture_a_revival_still_resolves_the_units_claude(tmp_path, mon
     unit_claude = _stub_exe(unit_claude_dir / "claude", "exit 0")
     _stub_exe(windows_npm / "claude", "exit 1")
     _stub_exe(npm_global / "claude", "exit 1")
-    gh = _stub_exe(snap / "gh", "exit 0")
+    # A name no runner has (GitHub's Ubuntu images ship /usr/bin/gh, which
+    # the unit's /usr/bin rightly finds first).
+    gh = _stub_exe(snap / _CAPTURED_ONLY_TOOL, "exit 0")
     unit = f"{unit_claude_dir}:/usr/bin:/bin"
 
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
@@ -10010,7 +10015,7 @@ def test_after_a_capture_a_revival_still_resolves_the_units_claude(tmp_path, mon
 
     assert spawn_path.startswith(unit + ":")
     assert shutil.which("claude", path=spawn_path) == unit_claude
-    assert shutil.which("gh", path=spawn_path) == gh
+    assert shutil.which(_CAPTURED_ONLY_TOOL, path=spawn_path) == gh
 
 
 @pytest.mark.skipif(platform.system() != "Linux" or shutil.which("tmux") is None,
@@ -10028,9 +10033,11 @@ def test_a_revived_pane_runs_the_units_claude_and_finds_captured_tools(tmp_path,
     unit_claude_dir = tmp_path / "home" / ".local" / "bin"
     windows_npm = tmp_path / "mnt" / "c" / "Users" / "u" / "AppData" / "Roaming" / "npm"
     snap = tmp_path / "snap" / "bin"
-    _stub_exe(unit_claude_dir / "claude", f'echo "unit $(command -v gh)" >> "{ran}"\nexec sleep 30')
+    _stub_exe(unit_claude_dir / "claude", f'echo "unit $(command -v {_CAPTURED_ONLY_TOOL})" >> "{ran}"\nexec sleep 30')
     _stub_exe(windows_npm / "claude", f'echo windows >> "{ran}"\nexit 1')
-    gh = _stub_exe(snap / "gh", "exit 0")
+    # A name no runner has (GitHub's Ubuntu images ship /usr/bin/gh, which
+    # the unit's /usr/bin rightly finds first).
+    gh = _stub_exe(snap / _CAPTURED_ONLY_TOOL, "exit 0")
     base = os.environ["PATH"]
 
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
