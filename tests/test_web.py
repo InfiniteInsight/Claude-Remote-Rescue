@@ -2263,8 +2263,8 @@ const btnTexts = actions.children.filter((c) => c.tag === "button").map((c) => c
 console.log(JSON.stringify(btnTexts));
 """
     f = tmp_path / "render_conflict.js"
-    f.write_text(harness)
-    res = subprocess.run(["node", str(f)], capture_output=True, text=True)
+    f.write_text(harness, encoding="utf-8")  # the page has non-cp1252 text (⚠); Windows CI
+    res = subprocess.run(["node", str(f)], capture_output=True, text=True, encoding="utf-8")
     assert res.returncode == 0, f"renderCard threw:\n{res.stderr}"
     assert json.loads(res.stdout.strip()) == ["End this one", "Search"]
 
