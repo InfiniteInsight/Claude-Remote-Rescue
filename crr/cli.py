@@ -50,6 +50,7 @@ from crr.adapters import diagnostics_macos
 from crr.adapters import boot_linux, boot_macos, boot_windows
 from crr.adapters import launchd, process_probe, session_state, state_dir, systemd, tab_spawn, tailscale, tmux, transcript_source
 from crr.adapters import diagnostics_windows, host, scheduled_task, tab_spawn_linux, tab_spawn_windows
+from crr.adapters import interactive_path
 from crr.adapters import (power_hold_linux, power_hold_macos,
                           power_hold_windows, power_source, power_state)
 from crr.adapters import harden_windows
@@ -61,7 +62,7 @@ from crr.core import deploy
 from crr.core import harden
 from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
-from crr.core import terminal_reopen
+from crr.core import revive_path, terminal_reopen
 from crr.core import service as service_core
 from crr.core.service import UnitState
 from crr.core import diagnostics as diag_core
@@ -370,6 +371,17 @@ def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
     `crr systemd --install` (or `crr launchd --install`) resolved. With no
     unit installed, or on another platform, the caller's PATH is used as
     before.
+
+    The unit's PATH holds only crr's dir, the dirs of tmux/ps/claude and the
+    system dirs, so the owner's other tools (gh in /snap/bin, ~/.bun/bin,
+    ~/.npm-global/bin...) were missing in revived sessions (#205). The extra
+    dirs come from `interactive_path.json` in the state dir: the PATH of the
+    shell that last ran `claude` through the shim, recorded by
+    `crr claude-launch` / `crr claude-resume` (`_record_interactive_path`).
+    `revive_path.compose_revive_path` appends the dirs the unit's PATH lacks
+    AFTER it, so the unit's `claude` still comes first and no captured dir,
+    a Windows one included, can shadow it. No unit, no capture, or one this
+    build cannot read: the unit's PATH alone, or the caller's, as before.
     """
     system = platform.system()
     if system == "Linux":
@@ -378,6 +390,9 @@ def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
         spawn_path = launchd.installed_revive_path(Path.home())
     else:
         spawn_path = None
+    if spawn_path is not None:
+        spawn_path = revive_path.compose_revive_path(
+            spawn_path, interactive_path.read(state_dir.state_dir()))
     return tmux.RealTmux(config.get("interop_timeout_seconds"), spawn_path=spawn_path)
 
 
@@ -2841,7 +2856,27 @@ def _attach_claude_session(
         store.write(entry)
 
 
+def _record_interactive_path() -> None:
+    """Record this process's PATH as the interactive shell's (#205).
+
+    claude-launch and claude-resume run from the shim's `claude` wrapper in a
+    fully started interactive shell, with that shell's PATH; `_real_tmux`
+    appends its dirs to a revival's PATH. Login-time startup, where
+    `register` and `rescue-check` run, is too early: ~/.local/bin and the
+    rest are not on PATH yet.
+
+    Strictly best-effort: nothing raised here may change the launch's exit
+    status or output, so every Exception is swallowed. The cost is one small
+    file write in front of claude.
+    """
+    try:
+        interactive_path.record(state_dir.state_dir(), os.environ.get("PATH"), _now())
+    except Exception:
+        pass
+
+
 def _cmd_claude_launch(args: argparse.Namespace) -> int:
+    _record_interactive_path()
     # A wrapper-supplied or freshly generated sid is `injected` — certain,
     # never `guessed`. Print it (for the shim to pass to claude) even if the
     # shell was never registered, so claude still launches identifiably.
@@ -2861,6 +2896,7 @@ def _cmd_claude_launch(args: argparse.Namespace) -> int:
 
 
 def _cmd_claude_resume(args: argparse.Namespace) -> int:
+    _record_interactive_path()
     # Resume / continue / picker launches carry no injected sid, so derive one
     # (audit P3): an explicit --resume <sid> is certain (verified if its
     # transcript exists), a --continue/picker launch is the newest transcript

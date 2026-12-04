@@ -88,6 +88,13 @@ def test_config_overrides_store_ledger_has_no_holes():
                        contracts.CONFIG_OVERRIDES_STORE_VERSION)
 
 
+def test_interactive_path_store_ledger_has_no_holes():
+    # interactive_path.json (#205) is read back by every revival, by
+    # whichever crr is installed then.
+    _assert_contiguous(_SRC / "contracts.py", "INTERACTIVE_PATH_STORE_VERSION",
+                       contracts.INTERACTIVE_PATH_STORE_VERSION)
+
+
 def test_config_contract_ledger_has_no_holes():
     _assert_contiguous(_SRC / "contracts.py", "CONFIG_CONTRACT_VERSION",
                        contracts.CONFIG_CONTRACT_VERSION)
