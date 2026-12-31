@@ -65,6 +65,7 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
             settings_provider=None, settings_writer=None, qr_svg_provider=None,
             machines_provider=None, reauth_provider=None, reauth_code_provider=None,
             tunnel_provider=None, tunnel_writer=None, tunnel_action_provider=None,
+            dirs_provider=None, new_session_provider=None,
             query="", auth_enabled=False, auth_check=None, setup_mode=False,
             login_provider=None,
             logout_provider=None, dashboard_auth_provider=None, bootstrap_state=None):
@@ -90,6 +91,8 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
         tunnel_provider_fn=tunnel_provider,
         tunnel_writer=tunnel_writer,
         tunnel_action_provider=tunnel_action_provider,
+        dirs_provider=dirs_provider,
+        new_session_provider=new_session_provider,
         query=query,
         allowed_hosts=ALLOWED,
         allowed_suffixes=SUFFIXES,
@@ -1151,9 +1154,11 @@ def test_page_offers_take_over_on_an_adopted_running_session():
     assert "if (run) { run(b); }" in page
 
 
-def test_page_version_is_80():
-    """v80: a "running elsewhere" badge, Take over on an adopted card, and a
-    confirm on Reopen for those cards (#158, #159).
+def test_page_version_is_82():
+    """v82: a "+ New session" header button and its folder picker, which
+    browses /api/dirs and posts the chosen folder to /api/new-session.
+    (v80: a "running elsewhere" badge, Take over on an adopted card, and a
+    confirm on Reopen for those cards (#158, #159).)
     (v79: Discoverable and Adopt copy stop promising a second copy from
     adopting a running session (#153). The watchdog leaves those alone now,
     and only Reopen would start one.)
@@ -1260,7 +1265,7 @@ def test_page_version_is_80():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 81
+    assert web.PAGE_VERSION == 82
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
@@ -3023,3 +3028,198 @@ def test_expired_auth_badge_names_its_source():
     assert "var source = data.auth_source;" in page
     assert "source === 'cli_probe'" in page
     assert "no expiry time to show" in page
+
+
+# --------------------------------------------------------------------------
+# New session — GET /api/dirs (the folder picker's listing) and
+# POST /api/new-session (start claude in the chosen folder).
+# --------------------------------------------------------------------------
+
+def _dirs_body(path="/home/u"):
+    return {"contract": contracts.DIRS_CONTRACT_VERSION, "path": path, "parent": "/home",
+            "home": "/home/u", "entries": [{"name": "p", "path": path + "/p"}],
+            "hidden": False, "truncated": False, "trusted": None, "suggested": []}
+
+
+def test_dirs_route_passes_path_and_hidden_to_the_provider():
+    seen = []
+
+    def provider(path, hidden):
+        seen.append((path, hidden))
+        return _dirs_body()
+
+    r = _handle("GET", "/api/dirs", dirs_provider=provider,
+                query="path=%2Fhome%2Fu%2Fmy%20proj&hidden=1")
+    assert r.status == 200
+    assert r.headers["Cache-Control"] == "no-store"
+    assert seen == [("/home/u/my proj", True)]
+    contracts.validate_dirs_payload(json.loads(r.body))
+
+
+def test_dirs_route_defaults_to_no_path_and_hidden_off():
+    seen = []
+    _handle("GET", "/api/dirs", dirs_provider=lambda p, h: seen.append((p, h)) or _dirs_body())
+    assert seen == [("", False)]
+
+
+@pytest.mark.parametrize("status, message", [
+    (400, "folder must be an absolute path"),
+    (404, "not a directory"),
+    (403, "cannot read that directory"),
+])
+def test_dirs_route_turns_a_path_error_into_its_status(status, message):
+    from crr.core import new_session
+
+    def provider(_path, _hidden):
+        raise new_session.PathError(status, message)
+
+    r = _handle("GET", "/api/dirs", dirs_provider=provider, query="path=x")
+    assert r.status == status
+    assert r.body.decode() == message
+
+
+def test_dirs_route_without_a_provider_is_404():
+    # Wired to None when `new_session = false`: the listing does not exist.
+    assert _handle("GET", "/api/dirs").status == 404
+
+
+def test_dirs_route_is_behind_the_host_allowlist_and_the_login_gate():
+    assert _handle("GET", "/api/dirs", host="evil.com",
+                   dirs_provider=lambda p, h: _dirs_body()).status == 403
+    r = _handle("GET", "/api/dirs", dirs_provider=lambda p, h: _dirs_body(),
+                auth_enabled=True, auth_check=lambda _c: False)
+    assert r.status == 401
+    r = _handle("GET", "/api/dirs", dirs_provider=lambda p, h: _dirs_body(), setup_mode=True)
+    assert r.status == 401
+
+
+def _new_session_post(body, provider=None, ctype="application/json", **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/new-session", body=raw, headers=headers,
+                   new_session_provider=provider, **kw)
+
+
+def test_new_session_post_starts_in_the_given_folder():
+    seen = []
+
+    def provider(cwd):
+        seen.append(cwd)
+        return True, "started a new session in /home/u/p", False
+
+    r = _new_session_post({"cwd": "/home/u/p"}, provider)
+    assert r.status == 200
+    assert seen == ["/home/u/p"]
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is True and body["degraded"] is False
+
+
+def test_new_session_post_reports_a_degraded_start_as_success():
+    # Started, but waiting at the trust prompt: still 200, so the page stays
+    # on its success path and only the notice styling changes.
+    r = _new_session_post({"cwd": "/home/u/p"}, lambda cwd: (True, "started, but…", True))
+    assert r.status == 200
+    assert json.loads(r.body)["degraded"] is True
+
+
+def test_new_session_post_reports_a_refusal_as_409():
+    r = _new_session_post({"cwd": "/nope"}, lambda cwd: (False, "not a directory", False))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is False and body["message"] == "not a directory"
+
+
+def test_new_session_post_requires_a_json_content_type():
+    # The CSRF gate every POST here has: a cross-site form cannot send JSON.
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _new_session_post({"cwd": "/home/u"}, lambda cwd: called.append(cwd), ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"cwd": ""},
+    {"cwd": 5},
+    {"cwd": None},
+    {"cwd": ["/home/u"]},
+    {"cwd": "/home/u", "skip_permissions": True},   # no extra switches ride along
+    {"cwd": "/home/u", "argv": ["sh"]},
+])
+def test_new_session_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _new_session_post(body, lambda cwd: called.append(cwd) or (True, "x", False))
+    assert r.status == 400
+    assert called == []
+
+
+def test_new_session_post_without_a_provider_is_503():
+    assert _new_session_post({"cwd": "/home/u"}).status == 503
+
+
+def test_new_session_post_is_behind_the_host_allowlist_and_the_login_gate():
+    called = []
+    provider = lambda cwd: called.append(cwd) or (True, "x", False)  # noqa: E731
+    assert _new_session_post({"cwd": "/home/u"}, provider, host="evil.com").status == 403
+    r = _new_session_post({"cwd": "/home/u"}, provider,
+                          auth_enabled=True, auth_check=lambda _c: False)
+    assert r.status == 401
+    assert _new_session_post({"cwd": "/home/u"}, provider, setup_mode=True).status == 401
+    assert called == []
+
+
+def test_page_has_a_new_session_button_in_the_header_beside_settings():
+    page = web.render_page()
+    header = page[page.index("<header>"):page.index("</header>")]
+    assert 'id="new-session-btn"' in header
+    # Before the gear, so the two sit together at the far right.
+    assert header.index('id="new-session-btn"') < header.index('id="admin-btn"')
+    # The header wraps: at phone width with the login badge showing, an
+    # unwrapped row pushed both buttons off the right edge.
+    style = page[page.index("<style>"):page.index("</style>")]
+    header_css = style[style.index("  header {"):style.index("}", style.index("  header {"))]
+    assert "flex-wrap: wrap" in header_css
+
+
+def _new_session_script(page):
+    start = page.index("// --- New session: the folder picker")
+    return page[start:page.index("pollSessions();\npollVersion();", start)]
+
+
+def test_page_has_a_folder_picker_wired_to_both_new_session_endpoints():
+    page = web.render_page()
+    for needle in ('id="ns-modal"', 'id="ns-path"', 'id="ns-up"', 'id="ns-home"',
+                   'id="ns-go"', 'id="ns-list"', 'id="ns-hidden"', 'id="ns-recent"',
+                   'id="ns-warn"', 'id="ns-error"', 'id="ns-start"'):
+        assert needle in page, needle
+    script = _new_session_script(page)
+    assert '"/api/dirs?path="' in script and "encodeURIComponent" in script
+    assert '"/api/new-session"' in script
+    # The folder is the only thing the page sends: no flags ride along.
+    assert "JSON.stringify({ cwd: cwd })" in script
+    assert '"Content-Type": "application/json"' in script
+
+
+def test_folder_picker_renders_untrusted_names_as_text_only():
+    # Directory names come off the host's filesystem and can contain
+    # anything, markup included: textContent only, like cwd on a card.
+    script = _new_session_script(web.render_page())
+    assert "innerHTML" not in script and "insertAdjacentHTML" not in script
+    assert "row.textContent = entry.name" in script
+    assert "chip.textContent" in script
+
+
+def test_folder_picker_never_reads_a_capped_listing_as_the_whole_folder():
+    script = _new_session_script(web.render_page())
+    assert "data.truncated" in script and "type a path to reach the rest" in script
+
+
+def test_folder_picker_warns_only_on_a_confirmed_untrusted_folder():
+    # trusted is tri-state: null (unknown) must not draw the warning.
+    script = _new_session_script(web.render_page())
+    assert "nsState.trusted === false" in script

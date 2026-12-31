@@ -393,6 +393,53 @@ class AuthStatusSource(Protocol):
         ...
 
 
+class DirListing(NamedTuple):
+    """What a DirectoryBrowser learned about one directory.
+
+    ``state`` keeps the three outcomes apart (F16 discipline): ``"ok"``
+    (``names`` holds its subdirectories), ``"missing"`` (nothing there, or
+    not a directory) and ``"denied"`` (it exists but could not be read).
+    ``names`` is empty unless ``state`` is ``"ok"``.
+    """
+
+    state: str  # "ok" | "missing" | "denied"
+    names: tuple[str, ...]
+
+
+class DirectoryBrowser(Protocol):
+    """The filesystem read behind the dashboard's folder picker (the "New
+    session" flow). Directories only: it exists to choose a working
+    directory, never to open a file. Implementations never raise."""
+
+    def is_dir(self, path: str) -> bool | None:
+        """True (a directory), False (CONFIRMED not one, or absent), or
+        None when that could not be determined. None must not be read as
+        either answer: a session is started in this path."""
+        ...
+
+    def subdirs(self, path: str) -> DirListing:
+        """The names of ``path``'s subdirectories, unsorted, hidden ones
+        included. A symlink to a directory counts as one."""
+        ...
+
+
+class FolderTrust(Protocol):
+    """Has Claude Code's folder-trust dialog been accepted for a directory?
+
+    Claude Code shows that dialog first in an interactive session started
+    in a folder it has not been trusted in. A session crr starts unattended
+    has nobody at the pane to answer it, so the picker says so beforehand.
+    """
+
+    def trusted(self, path: str) -> bool | None:
+        """True (Claude Code records the dialog as accepted for exactly this
+        path), False (its record is readable and neither this path nor any
+        parent is accepted), or None (unreadable, or only a parent is
+        accepted — whether that covers a subfolder is not documented).
+        Never raises."""
+        ...
+
+
 @runtime_checkable
 class PowerSource(Protocol):
     """Is this machine on mains power?

@@ -10177,3 +10177,229 @@ def test_untrack_and_untmux_refusal_names_the_reason(tmp_path, monkeypatch, caps
     rc = cli.main([command, "42"])
     assert rc == 1
     assert "no terminal tab spawner available on this host: R-EASON" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# New session — the dashboard's folder picker (`/api/dirs`,
+# `/api/new-session`) and `crr new`, through the REAL provider closures
+# `_cmd_web` builds. tmux is faked; the filesystem is a real tmp_path, which
+# is why these are POSIX-only (the web surface takes absolute POSIX paths).
+# --------------------------------------------------------------------------
+
+_posix_paths = pytest.mark.skipif(os.name == "nt", reason="absolute POSIX paths")
+
+
+class FakeNewSessionTmux(FakeReauthTmux):
+    """A tmux whose sessions exist once spawned — or die at once."""
+
+    def __init__(self, *, dies_at_once=False, pane_pid=4242, **kw):
+        super().__init__(**kw)
+        self._live = set()
+        self._dies_at_once = dies_at_once
+        self._pane_pid = pane_pid
+
+    def list_sessions(self):
+        return set(self._live)
+
+    def new_detached_session(self, name, cwd, argv):
+        super().new_detached_session(name, cwd, argv)
+        if not self._dies_at_once:
+            self._live.add(name)
+
+    def session_pid(self, name):
+        return self._pane_pid if name in self._live or self._dies_at_once else None
+
+
+def _new_session_web(monkeypatch, tmp_path, fake_tmux=None, overrides=None):
+    home = tmp_path / "home"
+    (home / "projects" / "crr").mkdir(parents=True)
+    (home / ".cache").mkdir()
+    set_home(monkeypatch, str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sd = tmp_path / "state"
+    sd.mkdir()
+    if overrides:
+        monkeypatch.setattr(cli, "_load_config", lambda: cfg.Config(overrides))
+    sleeps = []
+    monkeypatch.setattr(cli.time, "sleep", sleeps.append)
+    monkeypatch.setattr(cli, "_resolve_service_bin", lambda _explicit: "/opt/crr/bin/crr")
+    fake = fake_tmux or FakeNewSessionTmux()
+    captured = _web_captured(monkeypatch, sd, fake_tmux=fake)
+    return captured, fake, home, sd, sleeps
+
+
+@_posix_paths
+def test_web_dirs_provider_lists_home_and_validates_against_the_contract(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["path"] == str(home) and out["home"] == str(home)
+    assert [e["name"] for e in out["entries"]] == ["projects"]      # .cache hidden
+    shown = captured["dirs_provider"](str(home), True)
+    assert [e["name"] for e in shown["entries"]] == [".cache", "projects"]
+    # No .claude.json on this fake home: trust is unknown, not "untrusted".
+    assert out["trusted"] is None
+
+
+@_posix_paths
+def test_web_dirs_provider_reads_claude_codes_trust_record(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+    (home / ".claude.json").write_text(json.dumps(
+        {"projects": {proj: {"hasTrustDialogAccepted": True}}}))
+    assert captured["dirs_provider"](proj, False)["trusted"] is True
+    assert captured["dirs_provider"](str(home / "projects"), False)["trusted"] is False
+
+
+@_posix_paths
+def test_web_dirs_provider_suggests_folders_conversations_ran_in(tmp_path, monkeypatch):
+    captured, _fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+    sid = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    claude = {"session_id": sid, "sid_source": "injected",
+              "started": "2026-12-30T00:00:00+00:00", "skip_permissions": False}
+    store = JournalStore(sd)
+    store.write(new_entry(pid=11, cwd=proj, host="tab", shell="zsh", boot_id="b",
+                          now="2026-12-30T00:00:00+00:00", claude=claude))
+    # A folder that no longer exists is not offered.
+    store.write(new_entry(pid=12, cwd=str(home / "deleted"), host="tab", shell="zsh",
+                          boot_id="b", now="2026-12-31T00:00:00+00:00",
+                          claude={**claude, "session_id": "11111111-2222-4333-8444-555555555555"}))
+    assert captured["dirs_provider"]("", False)["suggested"] == [proj]
+
+
+@_posix_paths
+def test_web_dirs_provider_raises_path_errors_the_route_can_map(tmp_path, monkeypatch):
+    from crr.core import new_session
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    with pytest.raises(new_session.PathError) as exc:
+        captured["dirs_provider"](str(home / "nope"), False)
+    assert exc.value.status == 404
+    with pytest.raises(new_session.PathError) as exc:
+        captured["dirs_provider"]("relative", False)
+    assert exc.value.status == 400
+
+
+@_posix_paths
+def test_web_new_session_starts_claude_in_the_folder_and_journals_it(tmp_path, monkeypatch):
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+    ok, message, degraded = captured["new_session_provider"](proj)
+    assert ok, message
+    (name, cwd, argv), = fake.new_session_calls
+    assert cwd == proj and name.startswith("crr-")
+    sid = name[len("crr-"):]
+    assert contracts.valid_session_id(sid)
+    assert argv[:2] == ["sh", "-c"] and "/opt/crr/bin/crr deregister" in argv[2]
+    assert argv[4:] == ["--session-id", sid, "--remote-control", "crr"]
+    entry = JournalStore(sd).read(4242)
+    assert entry["cwd"] == proj and entry["tmux_session"] == name
+    assert entry["claude"]["session_id"] == sid
+    assert entry["claude"]["sid_source"] == "injected"
+    assert f"tmux attach -t {name}" in message
+    # The settle wait is the configured prior, not a bare literal.
+    assert sleeps == [cfg.DEFAULTS["new_session_settle_seconds"]]
+    # .claude.json is absent here, so no trust claim is made either way.
+    assert degraded is False
+
+
+@_posix_paths
+def test_web_new_session_appears_on_the_dashboard_as_a_tracked_session(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    ok, _message, _degraded = captured["new_session_provider"](str(home / "projects" / "crr"))
+    assert ok
+    payload = captured["provider"]()
+    contracts.validate_sessions_payload(payload)
+    (card,) = payload["sessions"]
+    assert card["cwd"] == str(home / "projects" / "crr")
+    assert card["sid_source"] == "injected"
+
+
+@_posix_paths
+def test_web_new_session_in_an_untrusted_folder_is_degraded_not_failed(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    (home / ".claude.json").write_text(json.dumps({"projects": {}}))
+    ok, message, degraded = captured["new_session_provider"](str(home / "projects" / "crr"))
+    assert ok and degraded
+    assert "trust" in message.lower()
+    assert len(fake.new_session_calls) == 1     # it still started
+    # crr reports the trust state; it never writes Claude Code's record.
+    assert json.loads((home / ".claude.json").read_text()) == {"projects": {}}
+
+
+@_posix_paths
+def test_web_new_session_withdraws_a_session_that_exited_at_once(tmp_path, monkeypatch):
+    fake = FakeNewSessionTmux(dies_at_once=True)
+    captured, _fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path, fake_tmux=fake)
+    ok, message, _degraded = captured["new_session_provider"](str(home / "projects" / "crr"))
+    assert not ok
+    assert "exited" in message and "PATH" in message
+    assert JournalStore(sd).scan().entries == []
+
+
+@_posix_paths
+def test_web_new_session_refuses_a_folder_that_is_not_there(tmp_path, monkeypatch):
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    ok, message, _degraded = captured["new_session_provider"](str(home / "nope"))
+    assert not ok and "not a directory" in message
+    assert fake.new_session_calls == [] and sleeps == []
+    assert JournalStore(sd).scan().entries == []
+
+
+@_posix_paths
+def test_web_new_session_can_be_switched_off_in_config(tmp_path, monkeypatch):
+    captured, _fake, _home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session": False})
+    assert captured["dirs_provider"] is None
+    assert captured["new_session_provider"] is None
+
+
+@_posix_paths
+def test_web_new_session_settle_zero_skips_the_wait_and_the_check(tmp_path, monkeypatch):
+    fake = FakeNewSessionTmux(dies_at_once=True)
+    captured, _fake, home, sd, sleeps = _new_session_web(
+        monkeypatch, tmp_path, fake_tmux=fake,
+        overrides={"new_session_settle_seconds": 0.0})
+    ok, _message, _degraded = captured["new_session_provider"](str(home / "projects" / "crr"))
+    assert ok and sleeps == []
+    assert len(JournalStore(sd).scan().entries) == 1
+
+
+@_posix_paths
+def test_cmd_new_starts_in_the_given_folder(tmp_path, monkeypatch, capsys):
+    from crr.adapters import tmux
+    home = tmp_path / "home"
+    (home / "projects" / "crr").mkdir(parents=True)
+    set_home(monkeypatch, str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sd = tmp_path / "state"
+    sd.mkdir()
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    fake = FakeNewSessionTmux()
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: fake)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cli, "_resolve_service_bin", lambda _explicit: "/opt/crr/bin/crr")
+    proj = str(home / "projects" / "crr")
+    assert cli.main(["new", proj]) == 0
+    assert fake.new_session_calls[0][1] == proj
+    assert "started a new session" in capsys.readouterr().out
+    # No DIR means the current directory.
+    monkeypatch.chdir(home / "projects")
+    assert cli.main(["new"]) == 0
+    assert fake.new_session_calls[1][1] == str(home / "projects")
+
+
+@_posix_paths
+def test_cmd_new_reports_a_refusal_on_stderr_with_exit_2(tmp_path, monkeypatch, capsys):
+    from crr.adapters import tmux
+    set_home(monkeypatch, str(tmp_path))
+    sd = tmp_path / "state"
+    sd.mkdir()
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    fake = FakeNewSessionTmux()
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: fake)
+    assert cli.main(["new", str(tmp_path / "nope")]) == 2
+    assert "not a directory" in capsys.readouterr().err
+    fake.available_ = False
+    assert cli.main(["new", str(tmp_path)]) == 2
+    assert "tmux is required" in capsys.readouterr().err

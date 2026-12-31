@@ -30,6 +30,7 @@ from urllib.parse import parse_qs
 from crr.core import config as cfg
 from crr.core import contracts
 from crr.core import dashboard_auth
+from crr.core import new_session
 from crr.core import pwa
 
 # Bump this whenever crr/core/page.html changes: the served page compares it
@@ -42,7 +43,7 @@ from crr.core import pwa
 # moves without it. Two branches also collided on this number twice in two
 # days; git caught both because it is one line, but a page change that simply
 # forgets to bump merges clean, which is what the guard is for.
-PAGE_VERSION = 81  # v81: renderCard attaches actions and returns the card on s.conflict (#163); v80: a "running elsewhere" badge, Take over on an adopted card, and a confirm on Reopen for those cards (#158, #159); v79: Discoverable and Adopt copy no longer promise a second copy from adopting a running session (#153) — the watchdog leaves those alone now, and only Reopen would start one; v78: "Host crash loop" view (#147) — sessions the host-death cap parked, each with a Restore button (sid-op restore-host-crash-loop), in the shared Discoverable/untracked modal; v77: final-review fixes — [hidden] elements actually hide now (a page-wide CSS reset; #key-compact/#key-full's own display:flex was silently overriding the browser's [hidden] rule, so the v76 toggle never worked), Settings modal scrolls when the QR box is open, aria-expanded on the key-legend toggle, adddev-box alignment inside Devices; v76: #key legend starts as a compact row (5 state dots + 3 group pills), expands to the full legend on click (user feedback 2026-09-19); v75: Add a device + Tailnet Members moved into a new Settings "Devices" section (were buried in the "Other views" toolbar); v74: Settings moved to a header gear icon (was buried in the "Other views" toolbar); excluded-directories rows wrap instead of overflowing on narrow screens (user feedback 2026-09-18); v73: explanation toasts (badge long-press, #key legend tap) are sticky, not auto-dismissed — 3s wasn't enough to read a full sentence; v72: session-card status badges long-press to reveal an explanation, via the same showNotice toast the #key legend already uses on tap; v71: auth badge no longer treats "unknown" as healthy — visible muted badge + Reauth button, and the expired badge names its source
+PAGE_VERSION = 82  # v82: "+ New session" in the header opens a folder picker (GET /api/dirs: subfolders only, Up/Home, a typed path, recent folders, Show hidden, a warning for a folder Claude Code has not been trusted in) and Start session here (POST /api/new-session) starts a fresh claude there in tmux; the header now wraps, so its buttons stay on screen at phone width when the login badge is showing; v81: renderCard attaches actions and returns the card on s.conflict (#163); v80: a "running elsewhere" badge, Take over on an adopted card, and a confirm on Reopen for those cards (#158, #159); v79: Discoverable and Adopt copy no longer promise a second copy from adopting a running session (#153) — the watchdog leaves those alone now, and only Reopen would start one; v78: "Host crash loop" view (#147) — sessions the host-death cap parked, each with a Restore button (sid-op restore-host-crash-loop), in the shared Discoverable/untracked modal; v77: final-review fixes — [hidden] elements actually hide now (a page-wide CSS reset; #key-compact/#key-full's own display:flex was silently overriding the browser's [hidden] rule, so the v76 toggle never worked), Settings modal scrolls when the QR box is open, aria-expanded on the key-legend toggle, adddev-box alignment inside Devices; v76: #key legend starts as a compact row (5 state dots + 3 group pills), expands to the full legend on click (user feedback 2026-09-19); v75: Add a device + Tailnet Members moved into a new Settings "Devices" section (were buried in the "Other views" toolbar); v74: Settings moved to a header gear icon (was buried in the "Other views" toolbar); excluded-directories rows wrap instead of overflowing on narrow screens (user feedback 2026-09-18); v73: explanation toasts (badge long-press, #key legend tap) are sticky, not auto-dismissed — 3s wasn't enough to read a full sentence; v72: session-card status badges long-press to reveal an explanation, via the same showNotice toast the #key legend already uses on tap; v71: auth badge no longer treats "unknown" as healthy — visible muted badge + Reauth button, and the expired badge names its source
 _VERSION_PLACEHOLDER = "@PAGE_VERSION@"
 _POLL_PLACEHOLDER = "@POLL_MS@"
 _VERSION_MS_PLACEHOLDER = "@VERSION_MS@"
@@ -311,6 +312,8 @@ def handle_request(
     tunnel_provider_fn: Callable[[], dict[str, Any]] | None = None,
     tunnel_writer: Callable[[Any], dict[str, Any]] | None = None,
     tunnel_action_provider: Callable[[str], dict[str, Any]] | None = None,
+    dirs_provider: Callable[[str, bool], dict[str, Any]] | None = None,
+    new_session_provider: Callable[[str], tuple[bool, str, bool]] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode: bool = False,
@@ -514,6 +517,24 @@ def handle_request(
             if machines_provider is None:
                 return _plain(404, "not found")
             return _json(200, machines_provider())
+        if path == "/api/dirs":
+            # The "New session" folder picker's listing (crr.core.new_session).
+            # Lazy: a filesystem read, fetched only while the picker is open,
+            # never on the poll path. No provider means the surface is off
+            # (`new_session = false`) and the listing does not exist — 404,
+            # like every other unwired panel. A missing `path` is the
+            # provider's cue to start from the home directory; a bad one is
+            # the provider's PathError, whose status and message are safe to
+            # return as they are (never an OS error string).
+            if dirs_provider is None:
+                return _plain(404, "not found")
+            params = parse_qs(query)
+            raw_path = params.get("path", [""])[0]
+            show_hidden = params.get("hidden", [""])[0] == "1"
+            try:
+                return _json(200, dirs_provider(raw_path, show_hidden))
+            except new_session.PathError as exc:
+                return _plain(exc.status, str(exc))
         if path == "/manifest.webmanifest":
             # Web app manifest: install prompt metadata (name, icons,
             # standalone display). Pure/static — no provider needed.
@@ -674,6 +695,32 @@ def handle_request(
             if sid_action_provider is None:
                 return _plain(503, "actions unavailable")
             ok, message, degraded = sid_action_provider(op, sid)
+            return _json(200 if ok else 409, _action_result(ok, message, degraded))
+
+        if path == "/api/new-session":
+            # Start a fresh claude in a chosen folder. Same CSRF posture as
+            # /api/action (host allowlist already ran; JSON content-type
+            # gate; no CORS headers are ever emitted). The body is EXACTLY
+            # {"cwd": "<path>"}: the folder is the only thing a caller
+            # chooses. The command line, the session id and every flag are
+            # crr's, so nothing here can carry an argv or switch a permission
+            # mode. The provider owns path validation and reports a refusal
+            # as ok=False (409), in the same stamped envelope the two action
+            # endpoints return.
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            cwd = data.get("cwd") if isinstance(data, dict) else None
+            if not isinstance(data, dict) or set(data) != {"cwd"} \
+                    or not isinstance(cwd, str) or not cwd:
+                return _plain(400, 'expected {"cwd": "<absolute path>"}')
+            if new_session_provider is None:
+                return _plain(503, "new sessions unavailable")
+            ok, message, degraded = new_session_provider(cwd)
             return _json(200 if ok else 409, _action_result(ok, message, degraded))
 
         if path == "/api/reauth":

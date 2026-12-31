@@ -215,6 +215,39 @@ Semantics as proven in ccresume; failure statuses must propagate to the
 web layer (**[lesson]** a
 swallowed exit code turned hard failures into green checkmarks).
 
+### New session (the one operation that is not a rescue)
+
+Everything above acts on a conversation that already exists. `new_session`
+(`crr/core/new_session.py`) starts one: the dashboard's folder picker or
+`crr new [DIR]` names a folder, and crr runs
+`claude --session-id <uuid> --remote-control <folder name>` in a detached
+tmux session named `crr-<uuid>`, wrapped in the same exit hook a revival
+uses. crr chooses the session id, so the entry is journaled with
+`sid_source = "injected"` under the pane's live pid and every operation
+above applies to it unchanged; when that pid slot is taken, the entry goes
+under the adopted placeholder and the watchdog re-keys it.
+
+- **The picker is a directory lister, nothing more.** `GET /api/dirs`
+  returns directory names for one absolute path (`DirectoryBrowser` port,
+  `os.scandir` adapter): no files, no sizes, no symlink targets, capped,
+  with the "was cut" fact carried as `truncated`.
+- **Refusals come before the spawn.** A relative or over-long path, a
+  folder that is not an enterable directory, a folder whose state could
+  not be read, an unreadable tmux, or a session id already journaled each
+  refuse without starting anything (F16: "could not tell" is never read as
+  "fine").
+- **Folder trust is read, never written.** The `FolderTrust` port answers
+  True / False / None from Claude Code's own record. False is shown as a
+  warning in the picker and as a degraded success after the start; crr
+  does not pre-accept the folder and does not type into the pane.
+- **A start is confirmed.** After `new_session_settle_seconds` crr asks
+  tmux again; a session that is confirmed gone is unjournaled and reported
+  as a failure. An unreadable tmux leaves the entry alone.
+
+Deliberately absent: starting `claude` with permission-skipping flags,
+cloning a repository, creating folders, and opening a terminal tab (the
+session is for the phone; `crr untrack` re-homes it into a tab later).
+
 ### Restore-prompt UX (Phase 3)
 
 `crr.core.rescue` names the prompt's candidate set precisely: prior-boot

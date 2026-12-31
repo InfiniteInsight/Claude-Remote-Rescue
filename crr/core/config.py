@@ -133,7 +133,11 @@ from crr.core import contracts
 # into the root units by `crr wsl-repair --install`) and
 # wsl_repair_stat_timeout_seconds / wsl_repair_command_timeout_seconds (the
 # root program's own waits; it reads no config, so tests pin its constants)
-CONFIG_DEFAULTS_VERSION = 31
+# v32: added new_session / new_session_dir_cap / new_session_suggest_cap /
+# new_session_settle_seconds (the dashboard's "New session" folder picker and
+# `crr new` — start a fresh claude in a chosen directory; see
+# crr.core.new_session)
+CONFIG_DEFAULTS_VERSION = 32
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -294,6 +298,26 @@ DEFAULTS: dict[str, Any] = {
     "takeover_idle_seconds": 20.0,       # transcript quiet + clean tail this long
     "takeover_max_wait_seconds": 180.0,  # give up (refuse, never kill) after this
     "takeover_poll_seconds": 2.0,        # wait-loop poll cadence
+    # "New session" (crr.core.new_session): pick a folder from the dashboard
+    # and start a fresh claude in it, in detached tmux. `new_session` is the
+    # switch for the WEB surface only (the folder listing and the start
+    # endpoint); `crr new` on the host itself is not gated by it. False
+    # removes both endpoints, so the dashboard can neither list directories
+    # nor start anything new.
+    "new_session": True,
+    # Subdirectories returned per listing. A node_modules-sized directory is
+    # thousands of names nobody picks from on a phone; the payload says
+    # `truncated` when this cut it short, and a typed path still reaches the
+    # rest.
+    "new_session_dir_cap": 500,
+    # How many "recent folders" the picker offers: the working directories of
+    # journaled and archived conversations, newest first.
+    "new_session_suggest_cap": 8,
+    # How long to wait after spawning before checking the tmux session is
+    # still there. A `claude` missing from the service's PATH exits at once;
+    # one second catches that without making every start feel slow. 0 skips
+    # the check.
+    "new_session_settle_seconds": 1.0,
     # Dropped-Remote-Control watchdog (spec 2026-08-09, Phases 1-3). Detects
     # a session whose mobile Remote Control link has gone down, by reading
     # Claude Code's OWN per-process `bridgeSessionId` state file — see
@@ -470,6 +494,10 @@ APPLY_RULES: dict[str, str] = {
     "recall_scan_byte_budget": "restart-web",
     "takeover_idle_seconds": "restart-web",
     "takeover_poll_seconds": "restart-web",
+    "new_session": "restart-web",
+    "new_session_dir_cap": "restart-web",
+    "new_session_suggest_cap": "restart-web",
+    "new_session_settle_seconds": "restart-web",
     "remote_control_watch": "restart-web",
     "launcher_tag": "restart-web",
     "reauth_success_display_ms": "restart-web",

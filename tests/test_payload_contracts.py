@@ -252,3 +252,52 @@ def test_live_endpoints_satisfy_their_contracts(tmp_path, monkeypatch):
     assert tunnel_action_provider is not None, \
         "tunnel_action_provider was not wired into the handler"
     assert callable(tunnel_action_provider)
+
+
+# --------------------------------------------------------------------------
+# /api/dirs — the "New session" folder picker's listing.
+# --------------------------------------------------------------------------
+
+def _dirs_payload(**over):
+    base = {"contract": contracts.DIRS_CONTRACT_VERSION, "path": "/home/u",
+            "parent": "/home", "home": "/home/u",
+            "entries": [{"name": "p", "path": "/home/u/p"}],
+            "hidden": False, "truncated": False, "trusted": None, "suggested": ["/home/u/p"]}
+    base.update(over)
+    return base
+
+
+def test_dirs_payload_roundtrips():
+    assert contracts.DIRS_CONTRACT_VERSION == 1
+    contracts.validate_dirs_payload(_dirs_payload())
+    # The filesystem root has no parent; trust is tri-state.
+    contracts.validate_dirs_payload(_dirs_payload(path="/", parent=None))
+    for trusted in (True, False, None):
+        contracts.validate_dirs_payload(_dirs_payload(trusted=trusted))
+
+
+@pytest.mark.parametrize("over", [
+    {"contract": 99},
+    {"path": None},
+    {"parent": 5},
+    {"truncated": "no"},
+    {"hidden": 0},
+    {"trusted": "yes"},
+    {"entries": [{"name": "p"}]},
+    {"entries": [{"name": "p", "path": "/home/u/p", "is_dir": True}]},
+    {"entries": [{"name": 1, "path": "/home/u/p"}]},
+    {"suggested": [1]},
+    {"suggested": "/home/u"},
+])
+def test_dirs_payload_rejects_a_wrong_shape(over):
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_dirs_payload(_dirs_payload(**over))
+
+
+def test_dirs_payload_rejects_a_missing_or_extra_key():
+    short = _dirs_payload()
+    del short["truncated"]
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_dirs_payload(short)
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_dirs_payload({**_dirs_payload(), "extra": 1})

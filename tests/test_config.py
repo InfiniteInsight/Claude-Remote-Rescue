@@ -117,7 +117,9 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # v31 (2026-12-01): wsl_repair_interval_seconds / wsl_repair_run_timeout_seconds
     # (baked into the crr-wsl-repair units) and wsl_repair_stat_timeout_seconds /
     # wsl_repair_command_timeout_seconds (baked into the root program's source) (#196).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 31
+    # v32 (2026-12-31): new_session / new_session_dir_cap / new_session_suggest_cap /
+    # new_session_settle_seconds (the dashboard's "New session" folder picker).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 32
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
     assert cfg.APPLY_RULES["logs_default_lines"] == "live"
@@ -541,3 +543,15 @@ def test_check_value_refuses_a_list_with_a_non_string():
         cfg.Config(overlay={"discover_exclude_dirs": [1]})
     cfg.check_value("host_allowlist_extras", ["a", "b"])   # must not raise
     cfg.check_value("host_allowlist_extras", [])
+
+
+def test_new_session_defaults_and_how_they_apply():
+    # The web surface is on by default; one key turns both endpoints off.
+    assert cfg.DEFAULTS["new_session"] is True
+    assert cfg.DEFAULTS["new_session_dir_cap"] == 500
+    assert cfg.DEFAULTS["new_session_suggest_cap"] == 8
+    assert cfg.DEFAULTS["new_session_settle_seconds"] == 1.0
+    for key in ("new_session", "new_session_dir_cap", "new_session_suggest_cap",
+                "new_session_settle_seconds"):
+        # `crr web` reads them from the config it loads once.
+        assert cfg.APPLY_RULES[key] == "restart-web"

@@ -22,6 +22,10 @@
     padding: 12px 16px; border-bottom: 1px solid #262b36;
     display: flex; align-items: baseline; gap: 12px; position: sticky; top: 0;
     background: #0f1115;
+    /* Wraps: with the login badge showing, a phone-width header has no room
+       for the buttons on one line, and an unwrapped row pushed them off the
+       right edge where they could not be tapped. */
+    flex-wrap: wrap; row-gap: 8px;
   }
   header h1 { font-size: 16px; margin: 0; font-weight: 600; }
   header .meta { color: #8a93a2; font-size: 12px; }
@@ -273,7 +277,7 @@
     background: #161a22; font-size: 12px;
   }
   #diag-panel h3 { margin: 8px 0 4px; font-size: 12px; color: #8a93a2; font-weight: 600; }
-  #diag-panel .ev, #disc-list .ev, #recall-panel .ev {
+  #diag-panel .ev, #disc-list .ev, #recall-panel .ev, #ns-list .ev {
     font-family: ui-monospace, monospace; color: #cdd3dd; margin: 3px 0; word-break: break-word;
   }
   #adddev-box {
@@ -407,6 +411,69 @@
   .dup-members { margin: 6px 0 0 16px; border-left: 2px solid #1e232c; padding-left: 10px; }
   .dup-member { display: flex; align-items: center; gap: 10px; padding: 3px 0; }
   #diag-panel .verdict { color: #f0d886; margin: 6px 0; line-height: 1.4; border-left: 3px solid #6b5d2f; padding-left: 8px; }
+  /* New session: the folder picker (crr.core.new_session). Its own ids —
+     the two older modals share #disc-box, which is why neither can be
+     restyled alone. */
+  .new-btn {
+    margin-left: auto; align-self: center; flex-shrink: 0; white-space: nowrap;
+    font: inherit; font-size: 13px; line-height: 1; padding: 6px 10px;
+    border-radius: 6px; border: 1px solid #2c5a3a; background: #14301f;
+    color: #7fe0a0; cursor: pointer;
+  }
+  .new-btn:hover { background: #1a3d28; }
+  /* The gear used to own the push-right margin; the New button sits before
+     it now and carries it, so the two stay together at the far right. */
+  .new-btn + .icon-btn { margin-left: 0; }
+  #ns-modal {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 100;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  #ns-modal.open { display: flex; }
+  #ns-box {
+    background: #12161d; border: 1px solid #2f3745; border-radius: 12px;
+    width: min(760px, 100%); max-height: min(85vh, 900px); display: flex; flex-direction: column;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+  }
+  #ns-head { padding: 12px 16px; border-bottom: 1px solid #262b36; display: flex; gap: 10px; align-items: center; }
+  #ns-head h2 { font-size: 14px; margin: 0; font-weight: 600; flex: 1; }
+  #ns-close { font-size: 16px; line-height: 1; padding: 4px 10px; }
+  #ns-note { padding: 8px 16px 0; margin: 0; }
+  #ns-recent { padding: 8px 16px 0; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  #ns-recent .tools-label { font-size: 12px; color: #6b7280; margin-right: 2px; }
+  .ns-chip {
+    font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px;
+    border: 1px solid #2f3745; background: #1c222c; color: #cdd3dd; cursor: pointer;
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  #ns-pathbar { padding: 10px 16px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #ns-path {
+    flex: 1 1 200px; min-width: 0; font: inherit; font-family: ui-monospace, monospace; font-size: 13px;
+    padding: 6px 10px; border-radius: 6px; border: 1px solid #2f3745; background: #1c222c; color: #cdd3dd;
+  }
+  #ns-error { padding: 8px 16px 0; margin: 0; color: #f08b8b; font-size: 12px; }
+  #ns-warn { padding: 8px 16px 0; margin: 0; color: #e0a53b; font-size: 12px; line-height: 1.4; }
+  #ns-list { overflow-y: auto; padding: 6px 16px; flex: 1; min-height: 120px; }
+  #ns-list .ev { font-size: 12px; color: #8a93a2; padding: 8px 4px; }
+  .ns-row {
+    display: block; width: 100%; text-align: left; font: inherit;
+    font-family: ui-monospace, monospace; font-size: 13px; padding: 9px 4px;
+    border: none; border-bottom: 1px solid #1e232c; border-radius: 0;
+    background: none; color: #cdd3dd; cursor: pointer; word-break: break-all;
+  }
+  .ns-row:last-child { border-bottom: none; }
+  .ns-row:hover { background: #171c25; }
+  .ns-row::before { content: "\25B8  "; color: #6b7280; }
+  #ns-foot {
+    padding: 10px 16px; border-top: 1px solid #262b36; display: flex; gap: 10px;
+    align-items: center; flex-wrap: wrap; font-size: 12px; color: #8a93a2;
+  }
+  #ns-foot label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+  #ns-count { flex: 1; min-width: 0; }
+  #ns-start {
+    font-size: 13px; padding: 8px 14px; border: 1px solid #2c5a3a;
+    background: #14301f; color: #7fe0a0; font-weight: 600;
+  }
+  #ns-start:hover { background: #1a3d28; }
 </style>
 </head>
 <body>
@@ -419,6 +486,9 @@
   <span id="authBadge"></span>
   <!-- (user feedback 2026-09-18) A persistent control, not one more item
        in the "Other views" toolbar — a bare gear glyph, top right. -->
+  <!-- Starts a conversation rather than rescuing one: pick a folder on this
+       machine, crr starts a fresh claude there (crr.core.new_session). -->
+  <button id="new-session-btn" type="button" class="new-btn" title="Start a new Claude Code session in a folder on this machine. It runs in tmux with Remote Control on, so you can drive it from the Claude app.">+ New session</button>
   <button id="admin-btn" type="button" class="icon-btn" aria-label="Settings" title="Settings: directories discovery should skip, and the dropped-Remote-Control auto-kick switch.">⚙</button>
 </header>
 <div id="key">
@@ -576,6 +646,30 @@
       <span id="disc-count"></span>
       <button id="disc-prev" type="button" title="Previous page">Prev</button>
       <button id="disc-next" type="button" title="Next page">Next</button>
+    </div>
+  </div>
+</div>
+<div id="ns-modal" role="dialog" aria-modal="true" aria-label="Start a new session">
+  <div id="ns-box">
+    <div id="ns-head">
+      <h2>Start a new session</h2>
+      <button id="ns-close" type="button" title="Close">&times;</button>
+    </div>
+    <div class="note" id="ns-note">Pick a folder on this machine. crr starts a new claude there in tmux, with Remote Control on, so it appears in the Claude app.</div>
+    <div id="ns-recent" hidden></div>
+    <div id="ns-pathbar">
+      <input id="ns-path" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="/absolute/path" aria-label="Folder path">
+      <button id="ns-go" type="button" title="Open the typed path">Go</button>
+      <button id="ns-up" type="button" title="Go to the parent folder">&uarr; Up</button>
+      <button id="ns-home" type="button" title="Go to your home folder">Home</button>
+    </div>
+    <div id="ns-error" role="alert" hidden></div>
+    <div id="ns-warn" hidden></div>
+    <div id="ns-list"></div>
+    <div id="ns-foot">
+      <label title="Also list folders whose name starts with a dot"><input type="checkbox" id="ns-hidden"> Show hidden</label>
+      <span id="ns-count"></span>
+      <button id="ns-start" type="button" title="Start a new claude in the folder shown in the path box">Start session here</button>
     </div>
   </div>
 </div>
@@ -2634,6 +2728,197 @@ sessionsEl.addEventListener("mouseleave", lpCancel);
 document.getElementById("filter").addEventListener("change", function () { filterKey = this.value; render(null); });
 document.getElementById("sort").addEventListener("change", function () { sortKey = this.value; render(null); });
 document.getElementById("group").addEventListener("change", function () { groupKey = this.value; render(null); });
+
+// --- New session: the folder picker ---------------------------------------
+// GET /api/dirs lists one folder's subfolders (never files); POST
+// /api/new-session starts a fresh claude in the chosen one. Folder names and
+// paths are untrusted text from the host's filesystem -> textContent only,
+// exactly like cwd/last_prompt on a card.
+// `seq` numbers the listing requests. A reply is used only if nothing newer
+// has happened since it was sent: a later tap, a keystroke in the path box, or
+// Start. Without it a slow listing (a phone on a weak link) could land after
+// the user typed a path and put the OLD folder back in the box — and Start
+// would then open a session somewhere they did not choose.
+var nsState = { path: "", parent: null, home: "", trusted: null, hidden: false, busy: false, seq: 0 };
+
+function nsError(text) {
+  var e = document.getElementById("ns-error");
+  e.textContent = text || "";
+  e.hidden = !text;
+}
+
+// The last two path components: enough to tell two "src" folders apart on a
+// chip without spending a phone's whole width on one path.
+function nsShort(path) {
+  var parts = path.split("/").filter(function (x) { return x; });
+  return parts.length ? parts.slice(-2).join("/") : "/";
+}
+
+function nsTrustNote() {
+  var warn = document.getElementById("ns-warn");
+  var typed = document.getElementById("ns-path").value.trim();
+  // The answer is for the listed folder only; say nothing about a path that
+  // has been typed but not opened yet.
+  var show = nsState.trusted === false && typed === nsState.path;
+  warn.hidden = !show;
+  warn.textContent = show
+    ? "Claude Code has not been trusted in this folder. A new session here stops at its folder-trust prompt, which has to be answered on this machine (crr shows the tmux command) before you can use it from your phone."
+    : "";
+}
+
+function nsRender(data) {
+  nsState.path = data.path;
+  nsState.parent = data.parent;
+  nsState.home = data.home;
+  nsState.trusted = data.trusted;
+  document.getElementById("ns-path").value = data.path;
+  document.getElementById("ns-up").disabled = data.parent === null;
+  nsError("");
+  nsTrustNote();
+
+  var recent = document.getElementById("ns-recent");
+  recent.textContent = "";
+  var suggested = data.suggested || [];
+  recent.hidden = !suggested.length;
+  if (suggested.length) {
+    var label = el("span", "tools-label");
+    label.textContent = "Recent";
+    recent.appendChild(label);
+    suggested.forEach(function (folder) {
+      var chip = el("button", "ns-chip");
+      chip.type = "button";
+      chip.textContent = nsShort(folder);
+      chip.title = folder;
+      chip.addEventListener("click", function () { nsLoad(folder); });
+      recent.appendChild(chip);
+    });
+  }
+
+  var list = document.getElementById("ns-list");
+  list.textContent = "";
+  var entries = data.entries || [];
+  if (!entries.length) {
+    var none = el("div", "ev");
+    none.textContent = data.hidden ? "no subfolders" : "no subfolders (hidden ones are not shown)";
+    list.appendChild(none);
+  }
+  entries.forEach(function (entry) {
+    var row = el("button", "ns-row");
+    row.type = "button";
+    row.textContent = entry.name;
+    row.addEventListener("click", function () { nsLoad(entry.path); });
+    list.appendChild(row);
+  });
+  list.scrollTop = 0;
+  // A capped listing must never read as the whole folder (the same
+  // no-silent-caps rule as recall and the discoverable list).
+  document.getElementById("ns-count").textContent = data.truncated
+    ? ("first " + entries.length + " subfolders shown — type a path to reach the rest")
+    : (entries.length + (entries.length === 1 ? " subfolder" : " subfolders"));
+}
+
+function nsLoad(path) {
+  var seq = ++nsState.seq;
+  var url = "/api/dirs?path=" + encodeURIComponent(path || "") + (nsState.hidden ? "&hidden=1" : "");
+  fetch(url)
+    .then(function (r) {
+      if (r.ok) return r.json();
+      return r.text().then(function (text) {
+        // 404 with no detail is the endpoint itself missing: the feature is
+        // switched off (new_session = false), not a bad path.
+        if (r.status === 404 && text === "not found") {
+          throw new Error("New sessions are turned off on this machine (new_session in config.toml).");
+        }
+        throw new Error((path || "that folder") + ": " + (text || ("error " + r.status)));
+      });
+    })
+    .then(function (data) { if (seq === nsState.seq) { nsRender(data); } })
+    .catch(function (err) {
+      if (seq !== nsState.seq) return;
+      // Keep the listing that is already there: a typo in the path box
+      // should not cost the user their place.
+      nsError(err && err.message ? err.message : "could not list that folder");
+    });
+}
+
+function openNewSession() {
+  nsError("");
+  document.getElementById("ns-modal").classList.add("open");
+  nsLoad(nsState.path);   // "" the first time -> the home folder
+}
+function closeNewSession() {
+  document.getElementById("ns-modal").classList.remove("open");
+}
+
+function nsStart() {
+  if (nsState.busy) return;
+  var cwd = document.getElementById("ns-path").value.trim();
+  if (!cwd) { nsError("Pick or type a folder first."); return; }
+  var btn = document.getElementById("ns-start");
+  nsState.seq++;   // a listing still in flight must not touch the picker now
+  nsState.busy = true;
+  btn.disabled = true;
+  btn.textContent = "Starting\u2026";
+  nsError("");
+  fetch("/api/new-session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cwd: cwd })
+  })
+    .then(function (r) {
+      return r.text().then(function (text) {
+        try { return JSON.parse(text); }
+        catch (e) { return { ok: false, message: text || ("error " + r.status) }; }
+      });
+    })
+    .then(function (j) {
+      if (!j.ok) {
+        // Shown in the picker, which stays open: the notice bar sits behind it.
+        nsError(j.message || "could not start a session");
+        return;
+      }
+      closeNewSession();
+      // Degraded = started, but waiting at a prompt nobody is there to
+      // answer. Sticky, because it carries the tmux command to copy.
+      showNotice(j.message || "started", j.degraded ? "warn" : "ok",
+                 j.degraded ? { sticky: true } : {});
+      pollSessions();
+    })
+    .catch(function () { nsError("request failed"); })
+    .finally(function () {
+      nsState.busy = false;
+      btn.disabled = false;
+      btn.textContent = "Start session here";
+    });
+}
+
+document.getElementById("new-session-btn").addEventListener("click", openNewSession);
+document.getElementById("ns-close").addEventListener("click", closeNewSession);
+document.getElementById("ns-modal").addEventListener("click", function (e) {
+  if (e.target === this) { closeNewSession(); }   // click the backdrop to dismiss
+});
+document.addEventListener("keydown", function (e) {
+  if (e.key === "Escape") { closeNewSession(); }
+});
+document.getElementById("ns-up").addEventListener("click", function () {
+  if (nsState.parent !== null) { nsLoad(nsState.parent); }
+});
+document.getElementById("ns-home").addEventListener("click", function () { nsLoad(""); });
+document.getElementById("ns-go").addEventListener("click", function () {
+  nsLoad(document.getElementById("ns-path").value.trim());
+});
+document.getElementById("ns-path").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") { e.preventDefault(); nsLoad(this.value.trim()); }
+});
+document.getElementById("ns-path").addEventListener("input", function () {
+  nsState.seq++;   // what the user is typing wins over a listing in flight
+  nsTrustNote();
+});
+document.getElementById("ns-hidden").addEventListener("change", function () {
+  nsState.hidden = this.checked;
+  nsLoad(nsState.path);
+});
+document.getElementById("ns-start").addEventListener("click", nsStart);
 
 pollSessions();
 pollVersion();

@@ -119,6 +119,40 @@ allowlist above is what keeps strangers off it in the first place.
   state, so a reboot-recycled pid can never cause an unrelated process to be
   signalled.
 
+## New session: what the folder picker adds
+
+The **+ New session** button (and `crr new`) is the one place the dashboard
+does more than act on sessions it already tracks. Inside the boundary above
+it adds two capabilities, both limited to what the user running the
+dashboard service can already do in a shell:
+
+- **Listing directory names.** `GET /api/dirs?path=<absolute path>` returns
+  the names of the sub-directories of one folder. It returns no files, no
+  file contents, no sizes and no symlink targets, and a folder the service
+  user cannot read answers a plain `403` with no operating-system detail.
+  It is not confined to your home directory, because projects live in other
+  places (`/srv`, `/mnt/c/...`).
+- **Starting `claude` in a chosen folder.** `POST /api/new-session` takes
+  exactly one field, `cwd`. The command line is fixed by crr
+  (`claude --session-id <uuid> --remote-control <name>`, as an argv list);
+  the request cannot add flags, set a prompt, or choose a program. The
+  Remote Control name is derived from the folder's last path component.
+  crr never passes a permission-skipping flag here.
+
+Both requests go through the Host allowlist and the dashboard login like
+every other route, and the POST needs the JSON content type. Folder and
+directory names reach the page through `textContent` only.
+
+**Folder trust stays with Claude Code.** A project folder can carry its own
+Claude Code settings and hooks, which is why Claude Code asks before it
+trusts a new one. crr reads the trust record read-only to warn you, and
+never writes it and never answers the prompt, so starting a session from
+your phone cannot by itself make an untrusted folder trusted.
+
+If you do not want this surface, set `new_session = false` in
+`config.toml` and restart the dashboard: `/api/dirs` then answers `404` and
+`/api/new-session` `503`.
+
 ## What crr does *not* do
 
 - It does not open any inbound port beyond the loopback dashboard.

@@ -11,6 +11,39 @@ No tag or release has been cut yet. This section describes everything on
 
 ### Added
 
+- **Start a new session in a folder you pick, from the dashboard or the
+  command line.** A **+ New session** button in the dashboard header opens a
+  folder picker: it lists the host's directories (`GET /api/dirs`, a new
+  versioned payload, `DIRS_CONTRACT_VERSION = 1`), takes a typed path, and
+  offers the folders of recent sessions. **Start session here** posts the
+  folder to `POST /api/new-session`, which starts
+  `claude --session-id <new uuid> --remote-control <folder name>` in a
+  detached tmux session (`crr-<session id>`) and journals it, so the card,
+  Kick/Close/Untrack and the watchdog all work on it as they do on a revived
+  session. `crr new [DIR]` does the same from a shell. Until now crr could
+  only bring back conversations that already existed. Details:
+  - The listing has directories only, never files, hides dot-directories
+    unless asked, and is capped at `new_session_dir_cap` (500) with a
+    "showing the first N" note when it cuts.
+  - Claude Code's folder-trust prompt is never answered or pre-accepted by
+    crr. crr reads Claude Code's own record (`~/.claude.json`, or
+    `$CLAUDE_CONFIG_DIR/.claude.json`) read-only: the picker warns when the
+    folder has no trust record, and a session started there is reported as
+    started-with-a-warning, with the `tmux attach` command to answer the
+    prompt on the host.
+  - A session whose tmux pane is gone `new_session_settle_seconds` (1.0)
+    after the start is reported as a failure and its journal entry is
+    removed, so a missing `claude` on the service's PATH does not show up
+    as a success.
+  - `new_session = false` turns the button's endpoints off (`/api/dirs`
+    answers 404, `/api/new-session` 503). Config defaults v32 adds
+    `new_session`, `new_session_dir_cap`, `new_session_suggest_cap` (8) and
+    `new_session_settle_seconds`; all four apply on a dashboard restart.
+    Page v82.
+  - Not verified against a real Claude Code session in this change: the
+    end-to-end run used a stand-in `claude` script. What Claude Code does
+    at the trust prompt under `--remote-control` is not documented, so the
+    warning is worded for the case where it waits.
 - `crr wsl-repair [--install | --uninstall | --print-script]` (#196): a root
   systemd timer for WSL distros running systemd. At boot, every
   `wsl_repair_interval_seconds` (300) and whenever systemd remounts

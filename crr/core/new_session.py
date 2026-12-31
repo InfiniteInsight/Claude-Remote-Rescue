@@ -1,0 +1,350 @@
+"""New session — pick a folder, start a fresh claude in it.
+
+Everything else in crr is about conversations that already exist: revive
+them, reopen them, adopt them. This is the one place a conversation is
+*started*, so that a phone on the tailnet can open a new session in any
+project folder and then drive it through Claude Code's own Remote Control.
+
+Two halves:
+
+- ``browse`` — the directory listing behind the dashboard's folder picker.
+  Directories only (it chooses a working directory, it never opens a file),
+  capped with an honest ``truncated`` flag, and with its three failures kept
+  apart: not an absolute path (400), not a directory (404), unreadable
+  (403, without the OS error text).
+- ``start`` — ``claude --session-id <uuid> --remote-control <name>`` in a
+  detached tmux session, wrapped in the same exit hook a revival gets and
+  journaled under its live pane pid. From there it is an ordinary
+  tmux-parked session: the card, Kick, Close, Reopen, the watchdog and the
+  login restore all treat it exactly like a revived one.
+
+Pure core: the filesystem and Claude Code's trust record arrive through the
+``DirectoryBrowser`` and ``FolderTrust`` ports, the session id and the clock
+are passed in, and paths are handled with ``posixpath`` — crr's session
+hosts are POSIX (Linux, WSL, macOS), and a path must mean the same thing in
+a test on any platform.
+
+A session crr starts has nobody sitting at its pane. Two things follow, and
+both are reported rather than hidden:
+
+- a folder Claude Code has not been trusted in gets its trust prompt first.
+  crr never answers that prompt and never edits Claude Code's trust record:
+  whether a folder is trusted is the user's decision. ``start`` still
+  succeeds (the session is up and attachable) but is marked ``degraded``
+  with the attach command, and ``browse`` carries the trust state so the
+  picker can warn before the tap.
+- a ``claude`` that exits at once (missing from the service's PATH) would
+  otherwise leave a card for a conversation that never existed.
+  ``confirm_started`` withdraws it and says why.
+"""
+
+from __future__ import annotations
+
+import posixpath
+from datetime import datetime
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
+
+from crr.core import contracts
+from crr.core.classifier import is_stale_shell
+from crr.core.discovery import ADOPTED_BOOT_ID, adopted_pid
+from crr.core.journal import JournalStore, new_entry
+from crr.core.ports import BootIdentity, DirectoryBrowser, FolderTrust, TmuxSpawner
+from crr.core.reviver import exit_hook_argv, remote_control_flag_argv, remote_control_name
+
+# Linux's PATH_MAX. Not a judgment call: nothing longer can name a directory,
+# so a longer string is rejected before it reaches the filesystem at all.
+_PATH_MAX = 4096
+
+
+class PathError(ValueError):
+    """A folder the picker or ``start`` cannot use. ``status`` is the HTTP
+    status the web layer answers with; ``str()`` is safe to show (it never
+    carries an OS error string)."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def normalize_dir(path: Any) -> str:
+    """Return ``path`` as a clean absolute POSIX path, or raise ``PathError``.
+
+    Absolute only: no ``~`` expansion and nothing relative to wherever the
+    service happens to run. ``..`` and doubled or trailing slashes are
+    collapsed textually (``posixpath.normpath``), so the path that is listed,
+    journaled and handed to tmux is one canonical string. Symlinks are NOT
+    resolved — the folder the user picked is the folder claude starts in,
+    which is also what names its transcript directory.
+    """
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise PathError(400, "folder must be an absolute path")
+    if "\x00" in path or len(path) > _PATH_MAX:
+        raise PathError(400, "folder is not a usable path")
+    clean = posixpath.normpath(path)
+    # normpath keeps a leading "//" (POSIX leaves it implementation-defined).
+    return "/" + clean.lstrip("/")
+
+
+def _is_component(name: Any) -> bool:
+    return (isinstance(name, str) and name not in ("", ".", "..")
+            and "/" not in name and "\x00" not in name)
+
+
+def browse(
+    browser: DirectoryBrowser,
+    path: str | None,
+    *,
+    home: str,
+    show_hidden: bool,
+    cap: int,
+    trust: FolderTrust | None = None,
+    suggested: Sequence[str] = (),
+) -> dict[str, Any]:
+    """The ``/api/dirs`` body for ``path`` (``home`` when none is given).
+
+    ``entries`` holds subdirectories only, sorted case-insensitively, each
+    with the full path the picker navigates to. Dot-directories are left out
+    unless ``show_hidden``. More than ``cap`` of them is cut to the first
+    ``cap`` in sort order with ``truncated`` set — a typed path still reaches
+    the rest. ``trusted`` is the tri-state folder-trust answer for ``path``
+    itself (None when there is no source, or the source cannot say).
+    """
+    target = normalize_dir(path if path else home)
+    listing = browser.subdirs(target)
+    if listing.state == "missing":
+        raise PathError(404, "not a directory")
+    if listing.state != "ok":
+        raise PathError(403, "cannot read that directory")
+    names = [n for n in listing.names
+             if _is_component(n) and (show_hidden or not n.startswith("."))]
+    names.sort(key=lambda n: (n.lower(), n))
+    truncated = len(names) > cap
+    payload = {
+        "contract": contracts.DIRS_CONTRACT_VERSION,
+        "path": target,
+        "parent": None if target == "/" else posixpath.dirname(target),
+        "home": home,
+        "entries": [{"name": n, "path": posixpath.join(target, n)} for n in names[:cap]],
+        "hidden": bool(show_hidden),
+        "truncated": truncated,
+        "trusted": trust.trusted(target) if trust is not None else None,
+        "suggested": list(suggested),
+    }
+    contracts.validate_dirs_payload(payload)
+    return payload
+
+
+def _epoch(stamp: Any) -> float:
+    """Epoch seconds of an ISO timestamp; unparseable sorts last, never as
+    "now" (the same rule as ``discovery._recency_key``)."""
+    try:
+        return datetime.fromisoformat(stamp).timestamp()
+    except (TypeError, ValueError):
+        return float("-inf")
+
+
+def suggested_dirs(
+    entries: Iterable[Mapping[str, Any]],
+    archive_records: Iterable[Mapping[str, Any]],
+    *,
+    cap: int,
+    keep: Callable[[str], bool] | None = None,
+) -> list[str]:
+    """The picker's "recent folders": where conversations ran, newest first.
+
+    Drawn from what crr already holds — the working directories of journaled
+    conversations (by ``updated``) and archived ones (by ``archived_at``) —
+    so the list follows the user across devices instead of living in one
+    browser. A shell with no conversation contributes nothing. ``keep``
+    filters each candidate (the composition root passes "is still a
+    directory"); it is asked only until ``cap`` survivors are found.
+    """
+    stamped: list[tuple[float, str]] = []
+    for entry in entries:
+        if entry.get("claude") is not None and isinstance(entry.get("cwd"), str):
+            stamped.append((_epoch(entry.get("updated")), entry["cwd"]))
+    for record in archive_records:
+        entry = record.get("entry") or {}
+        if entry.get("claude") is not None and isinstance(entry.get("cwd"), str):
+            stamped.append((_epoch(record.get("archived_at")), entry["cwd"]))
+    stamped.sort(key=lambda pair: pair[0], reverse=True)
+    out: list[str] = []
+    seen: set[str] = set()
+    for _when, cwd in stamped:
+        if len(out) >= cap:
+            break
+        if cwd in seen:
+            continue
+        seen.add(cwd)
+        if keep is None or keep(cwd):
+            out.append(cwd)
+    return out
+
+
+def launch_argv(sid: str, cwd: str, *, remote_control: bool) -> list[str]:
+    """Word-form argv for a FRESH claude: the same line the shims build.
+
+    ``--session-id`` makes the conversation identifiable from its first
+    moment (``sid_source="injected"`` — crr generated it, so it is certain),
+    and ``--remote-control`` always carries an explicit name
+    (``reviver.remote_control_flag_argv`` explains why a bare flag is
+    unsafe). No ``--dangerously-skip-permissions``: a new session starts
+    with the permission prompts on, and they surface over Remote Control.
+    """
+    argv = ["claude", "--session-id", sid]
+    if remote_control:
+        argv += remote_control_flag_argv(cwd)
+    return argv
+
+
+class StartResult(NamedTuple):
+    ok: bool
+    message: str
+    # Started, but not everything the tap was for: claude is up and
+    # attachable, yet waiting where nobody can answer it (the trust prompt).
+    degraded: bool = False
+    session_id: str | None = None
+    tmux_session: str | None = None
+    cwd: str | None = None
+
+
+def _refused(message: str) -> StartResult:
+    return StartResult(False, message)
+
+
+def start(
+    store: JournalStore,
+    tmux: TmuxSpawner,
+    boot: BootIdentity,
+    browser: DirectoryBrowser,
+    *,
+    cwd: Any,
+    sid: str,
+    now: str,
+    shell: str,
+    remote_control: bool,
+    crr_bin: str | None = None,
+    trust: FolderTrust | None = None,
+) -> StartResult:
+    """Start a fresh claude in ``cwd`` in detached tmux, and journal it.
+
+    Every refusal happens BEFORE the spawn, so a failed start leaves nothing
+    behind: a folder that is not (or cannot be confirmed to be) a directory,
+    an unknown tmux state (F16 — never act on "can't tell"), a session id
+    already journaled or already live in tmux.
+
+    After the spawn the conversation is journaled under the pane's live pid
+    with the current boot id — the shape ``reviver._rekey_onto_live_pid``
+    gives a revival, so the card reads live and the pid-keyed ops reach it.
+    If tmux cannot name that pid, or its journal slot belongs to something
+    else, the entry takes a placeholder slot instead (never a guessed pid):
+    it carries the session name, so the watchdog's next pass re-keys it.
+
+    The caller holds ``mutation_lock`` and should follow a success with
+    ``confirm_started`` once the pane has had a moment to fail.
+    """
+    if not contracts.valid_session_id(sid):
+        return _refused("new session: invalid session id")
+    try:
+        folder = normalize_dir(cwd)
+    except PathError as exc:
+        return _refused(f"new session: {exc}")
+    is_dir = browser.is_dir(folder)
+    if is_dir is False:
+        return _refused(f"new session: {folder} is not a directory")
+    if is_dir is None:
+        # tmux starts the pane somewhere ELSE when -c names a directory it
+        # cannot enter, and that wrong cwd would be the one journaled.
+        return _refused(f"new session: cannot confirm {folder} is a directory")
+    live = tmux.list_sessions()
+    if live is None:
+        return _refused("new session: cannot determine tmux state — is tmux responding?")
+    name = f"crr-{sid}"
+    if name in live:
+        return _refused(f"new session: tmux session {name} already exists")
+    if any((e.get("claude") or {}).get("session_id") == sid for e in store.scan().entries):
+        return _refused(f"new session: {sid[:8]} is already tracked")
+
+    placeholder = adopted_pid(sid)
+    try:
+        store.read(placeholder)
+    except KeyError:
+        pass  # free, as expected for a session id minted a moment ago
+    except (contracts.ContractError, OSError):
+        return _refused(f"new session: journal slot {placeholder} is unreadable, refusing to guess")
+    else:
+        return _refused(f"new session: journal slot {placeholder} is taken, refusing to overwrite")
+
+    argv = launch_argv(sid, folder, remote_control=remote_control)
+    if crr_bin:
+        # A clean /exit deregisters itself, exactly as for a revival.
+        argv = exit_hook_argv(argv, crr_bin)
+    try:
+        tmux.new_detached_session(name, folder, argv)
+    except Exception as exc:  # the adapter raises on a failed tmux call
+        return _refused(f"new session: could not start tmux session: {exc}")
+
+    claude = {"session_id": sid, "sid_source": "injected", "started": now,
+              "skip_permissions": False}
+    current_boot = boot.current()
+    pid, boot_id = placeholder, ADOPTED_BOOT_ID
+    live_pid = tmux.session_pid(name)
+    if live_pid is not None:
+        try:
+            existing = store.read(live_pid)
+        except KeyError:
+            existing = None
+            takeable = True
+        except (contracts.ContractError, OSError):
+            takeable = False  # unreadable slot: don't guess whose it is
+        else:
+            takeable = is_stale_shell(existing, current_boot)
+        if takeable:
+            pid, boot_id = live_pid, current_boot
+    store.write(new_entry(
+        pid=pid, cwd=folder, host="tmux", shell=shell, boot_id=boot_id, now=now,
+        tmux_session=name, claude=claude,
+    ))
+
+    attach = f"tmux attach -t {name}"
+    if trust is not None and trust.trusted(folder) is False:
+        return StartResult(
+            True,
+            f"started a new session in {folder}, but Claude Code has not been trusted "
+            "in this folder: it shows its folder-trust prompt first and nobody is at "
+            f"the pane to answer it. Answer it on the host with {attach}",
+            degraded=True, session_id=sid, tmux_session=name, cwd=folder,
+        )
+    rc = f' (Remote Control name "{remote_control_name(folder)}")' if remote_control else ""
+    return StartResult(
+        True,
+        f"started a new session in {folder}{rc} — attach on the host with {attach}",
+        session_id=sid, tmux_session=name, cwd=folder,
+    )
+
+
+def confirm_started(store: JournalStore, tmux: TmuxSpawner, result: StartResult) -> StartResult:
+    """Withdraw a session that exited the moment it started.
+
+    Called a beat after a successful ``start``. If tmux CONFIRMS the session
+    is gone, its journal entry is removed and the result becomes a failure
+    that names the usual cause. Nothing is archived: no conversation was
+    ever written, so there is nothing to preserve, and leaving the entry
+    would only have the watchdog archive it ``unresumable`` later with no
+    explanation. An unknown tmux state changes nothing (F16), and only the
+    entry carrying this session id is ever removed.
+    """
+    if not result.ok or result.tmux_session is None:
+        return result
+    live = tmux.list_sessions()
+    if live is None or result.tmux_session in live:
+        return result
+    for entry in store.scan().entries:
+        if (entry.get("claude") or {}).get("session_id") == result.session_id:
+            store.remove(entry["pid"])
+    return StartResult(
+        False,
+        f"new session: claude exited as soon as it started in {result.cwd} — "
+        "`claude` may be missing from the PATH crr's service runs with "
+        "(`crr doctor` checks it)",
+    )

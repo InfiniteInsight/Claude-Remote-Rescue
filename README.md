@@ -78,6 +78,26 @@ still-live `claude` at a safe turn boundary, then adopt it — the phone-side of
 earlier conversation from transcripts without re-injecting it into a live
 session.
 
+**+ New session** (header button) starts a conversation that does not exist
+yet: browse the host's folders from your phone (or type a path, or tap a
+folder you used recently), pick one, and crr starts `claude` there in a
+detached tmux session with Remote Control on (unless you set
+`remote_control = false`), named after the folder. The
+session gets a card like any other, and you pick it up in the Claude app
+under that name. Two things to know:
+
+- **Folder trust.** Claude Code asks "do you trust this folder?" the first
+  time it runs somewhere, and crr never answers that for you. The picker
+  warns when the chosen folder has no trust record, and a session started
+  there waits at that prompt until you answer it on the host
+  (`tmux attach -t crr-<session id>`; the notice gives the exact command).
+  Folders you have already used with Claude Code are not affected.
+- **What it exposes.** Anyone who can use the dashboard can list the
+  directory names the service user can read and start `claude` in any of
+  them. Set `new_session = false` in `config.toml` to turn both endpoints
+  off (the picker then says new sessions are off on this machine). See
+  [SECURITY.md](SECURITY.md).
+
 ![Discoverable sessions, each with Adopt and Take over](docs/screenshots/discovery.png)
 
 **Discovery** surfaces `claude` transcripts on disk that crr never tracked.
@@ -227,6 +247,7 @@ the Tailscale API**, so both are done by hand:
 | `crr reopen --sid ID` / `crr reopen --host-crash-loop` | Restore a session the reviver parked as `host-crash-loop` (its host kept going down shortly after each revival, so it stopped reviving it) — host-death and strike counters reset. `--sid` restores one and reopens it now; `--host-crash-loop` restores all of them and the watchdog revives them on its next pass. Strike give-ups (`gave-up`) are not eligible |
 | `crr dismiss --pid N` | Clean up a crashed session without reviving (archives it) |
 | `crr remove --pid N` | Delist a session, touch nothing else |
+| `crr new [DIR]` | Start a **new** Claude session in `DIR` (default: the current directory) in detached tmux with Remote Control on, and journal it so the dashboard and watchdog treat it like any other session. The command-line form of the dashboard's **+ New session**. Refuses a folder that is not an enterable directory; says so when Claude Code has no trust record for the folder, because the session then waits at its folder-trust prompt (`tmux attach` to answer it) |
 | `crr kick <pid>` | Restart claude in place on the same conversation |
 | `crr close <pid>` | End a live session (remote exit); no revival |
 | `crr untrack <pid>` (alias `crr detmux <pid>`) | Stop tracking a session — re-home a revived tmux session into a visible tab, archive it, and delist it (dashboard button: `Untrack` — the tab still runs tmux underneath) |

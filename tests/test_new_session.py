@@ -1,0 +1,517 @@
+"""New-session tests (core/new_session): pick a folder, start claude in it.
+
+Two halves, both driven by fakes so nothing here touches a real filesystem
+or a real tmux:
+
+- ``browse`` — the directory listing behind the dashboard's folder picker
+  (``GET /api/dirs``). Directories only, an honest ``truncated`` flag, and
+  the three failures kept apart (bad path / not a directory / unreadable).
+- ``start`` — a brand-new ``claude --session-id <uuid>`` in a detached tmux
+  session, journaled under its live pane pid so every existing card op
+  (Kick, Close, Reopen) works on it exactly as on a revived session.
+
+Paths are POSIX strings on every platform: crr's session hosts are POSIX
+(Linux, WSL, macOS), and the core uses ``posixpath`` so these tests mean the
+same thing on the Windows CI runner.
+"""
+
+import pytest
+
+from crr.core import contracts, new_session
+from crr.core.archive import ArchiveStore
+from crr.core.classifier import LIVE, classify
+from crr.core.journal import JournalStore, new_entry
+from crr.core.ports import DirListing
+
+_NOW = "2026-12-31T00:00:00+00:00"
+_SID = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+_NAME = f"crr-{_SID}"
+
+
+class FakeBrowser:
+    """A directory tree as ``{path: [child names]}``; ``denied`` paths exist
+    but cannot be read, ``unknown`` paths cannot even be stat'ed."""
+
+    def __init__(self, tree, denied=(), unknown=()):
+        self._tree = {k: list(v) for k, v in tree.items()}
+        self._denied = set(denied)
+        self._unknown = set(unknown)
+
+    def is_dir(self, path):
+        if path in self._unknown:
+            return None
+        return path in self._tree or path in self._denied
+
+    def subdirs(self, path):
+        if path in self._denied:
+            return DirListing("denied", ())
+        if path not in self._tree:
+            return DirListing("missing", ())
+        return DirListing("ok", tuple(self._tree[path]))
+
+
+class FakeTrust:
+    def __init__(self, answers):
+        self._answers = dict(answers)
+
+    def trusted(self, path):
+        return self._answers.get(path)
+
+
+class FakeBoot:
+    def current(self):
+        return "current-boot"
+
+
+class FakeProbe:
+    def is_alive(self, pid):
+        return True
+
+    def has_controlling_tty(self, pid):
+        return True
+
+
+class FakeTmux:
+    def __init__(self, live=(), fail_spawn=False, session_pids=None):
+        self._live = None if live is None else set(live)
+        self.created = []
+        self._fail_spawn = fail_spawn
+        self._session_pids = dict(session_pids or {})
+
+    def list_sessions(self):
+        return None if self._live is None else set(self._live)
+
+    def new_detached_session(self, name, cwd, argv):
+        if self._live is None:
+            raise AssertionError("must not spawn while tmux liveness is unknown")
+        if self._fail_spawn:
+            raise RuntimeError("tmux new-session boom")
+        self.created.append((name, cwd, list(argv)))
+        self._live.add(name)
+
+    def session_pid(self, name):
+        return self._session_pids.get(name)
+
+    def die(self, name):
+        self._live.discard(name)
+
+
+_TREE = {
+    "/": ["home", "srv"],
+    "/home": ["u"],
+    "/home/u": ["projects", ".config", "Zeta", "alpha"],
+    "/home/u/projects": ["crr", "site"],
+    "/home/u/projects/crr": [],
+    "/home/u/projects/site": [],
+    "/home/u/.config": [],
+    "/home/u/Zeta": [],
+    "/home/u/alpha": [],
+    "/srv": [],
+}
+
+
+def _browse(path, **kw):
+    kw.setdefault("home", "/home/u")
+    kw.setdefault("show_hidden", False)
+    kw.setdefault("cap", 500)
+    return new_session.browse(FakeBrowser(_TREE, denied={"/root"}), path, **kw)
+
+
+# --- normalize_dir ---------------------------------------------------------
+
+@pytest.mark.parametrize("raw, want", [
+    ("/home/u", "/home/u"),
+    ("/home/u/", "/home/u"),
+    ("/home/u/projects/../alpha", "/home/u/alpha"),
+    ("//home//u", "/home/u"),
+    ("/", "/"),
+])
+def test_normalize_dir_cleans_an_absolute_path(raw, want):
+    assert new_session.normalize_dir(raw) == want
+
+
+@pytest.mark.parametrize("raw", ["relative/dir", "", "~", "~/projects", "C:\\Users\\u",
+                                 "/has\x00nul", 42, None, ["/home"]])
+def test_normalize_dir_rejects_anything_but_an_absolute_path(raw):
+    with pytest.raises(new_session.PathError) as exc:
+        new_session.normalize_dir(raw)
+    assert exc.value.status == 400
+
+
+def test_normalize_dir_rejects_an_absurdly_long_path():
+    with pytest.raises(new_session.PathError):
+        new_session.normalize_dir("/" + "a" * 5000)
+
+
+# --- browse ----------------------------------------------------------------
+
+def test_browse_lists_subdirectories_sorted_case_insensitively():
+    out = _browse("/home/u")
+    assert out["path"] == "/home/u"
+    assert out["parent"] == "/home"
+    assert [e["name"] for e in out["entries"]] == ["alpha", "projects", "Zeta"]
+    assert out["entries"][1] == {"name": "projects", "path": "/home/u/projects"}
+    assert out["truncated"] is False
+    contracts.validate_dirs_payload(out)
+
+
+def test_browse_hides_dot_directories_unless_asked():
+    assert ".config" not in [e["name"] for e in _browse("/home/u")["entries"]]
+    shown = _browse("/home/u", show_hidden=True)
+    assert ".config" in [e["name"] for e in shown["entries"]]
+    assert shown["hidden"] is True and _browse("/home/u")["hidden"] is False
+
+
+def test_browse_defaults_to_home_when_no_path_is_given():
+    assert _browse("")["path"] == "/home/u"
+    assert _browse(None)["path"] == "/home/u"
+
+
+def test_browse_root_has_no_parent_and_joins_children_without_a_double_slash():
+    out = _browse("/")
+    assert out["parent"] is None
+    assert out["entries"][0] == {"name": "home", "path": "/home"}
+
+
+def test_browse_reports_the_home_directory_for_a_shortcut():
+    assert _browse("/srv")["home"] == "/home/u"
+
+
+def test_browse_caps_the_listing_and_says_so():
+    tree = {"/big": [f"d{i:03d}" for i in range(30)]}
+    out = new_session.browse(FakeBrowser(tree), "/big", home="/big",
+                             show_hidden=False, cap=10)
+    assert len(out["entries"]) == 10
+    assert out["truncated"] is True
+    # The cap keeps the FIRST names in sort order, not an arbitrary ten.
+    assert out["entries"][0]["name"] == "d000" and out["entries"][-1]["name"] == "d009"
+
+
+def test_browse_rejects_a_relative_path_as_400():
+    with pytest.raises(new_session.PathError) as exc:
+        _browse("projects/crr")
+    assert exc.value.status == 400
+
+
+def test_browse_reports_a_missing_path_as_404():
+    with pytest.raises(new_session.PathError) as exc:
+        _browse("/no/such/dir")
+    assert exc.value.status == 404
+
+
+def test_browse_reports_an_unreadable_directory_as_403_without_os_detail():
+    with pytest.raises(new_session.PathError) as exc:
+        _browse("/root")
+    assert exc.value.status == 403
+    assert "errno" not in str(exc.value).lower()
+
+
+def test_browse_carries_the_folder_trust_answer_tri_state():
+    for answer in (True, False, None):
+        out = _browse("/home/u", trust=FakeTrust({"/home/u": answer}))
+        assert out["trusted"] is answer
+    # No trust source wired at all is "unknown", never a fabricated yes/no.
+    assert _browse("/home/u")["trusted"] is None
+
+
+def test_browse_passes_suggestions_through():
+    out = _browse("/home/u", suggested=["/home/u/projects/crr"])
+    assert out["suggested"] == ["/home/u/projects/crr"]
+    contracts.validate_dirs_payload(out)
+
+
+def test_browse_drops_names_that_could_not_be_a_single_path_component():
+    # An adapter bug or a hostile filesystem must not smuggle a separator
+    # into a "name" the page will send back as a path.
+    tree = {"/x": ["ok", "a/b", "", "..", "."]}
+    out = new_session.browse(FakeBrowser(tree), "/x", home="/x", show_hidden=True, cap=50)
+    assert [e["name"] for e in out["entries"]] == ["ok"]
+
+
+# --- suggested_dirs --------------------------------------------------------
+
+def _claude(sid=_SID):
+    return {"session_id": sid, "sid_source": "injected", "started": _NOW,
+            "skip_permissions": False}
+
+
+def _entry(pid, cwd, updated, claude=True):
+    e = new_entry(pid=pid, cwd=cwd, host="tmux", shell="zsh", boot_id="b",
+                  now=updated, claude=_claude() if claude else None)
+    return e
+
+
+def test_suggested_dirs_are_recent_first_deduplicated_and_capped():
+    entries = [
+        _entry(1, "/p/old", "2026-12-01T00:00:00+00:00"),
+        _entry(2, "/p/new", "2026-12-30T00:00:00+00:00"),
+        _entry(3, "/p/old", "2026-12-20T00:00:00+00:00"),
+        _entry(4, "/p/mid", "2026-12-10T00:00:00Z"),
+    ]
+    assert new_session.suggested_dirs(entries, [], cap=5) == ["/p/new", "/p/old", "/p/mid"]
+    assert new_session.suggested_dirs(entries, [], cap=2) == ["/p/new", "/p/old"]
+
+
+def test_suggested_dirs_include_archived_conversations_and_skip_plain_shells():
+    entries = [_entry(1, "/p/shell-only", "2026-12-30T00:00:00+00:00", claude=False)]
+    records = [{"v": 1, "reason": "closed", "archived_at": "2026-12-29T00:00:00+00:00",
+                "entry": _entry(9, "/p/archived", "2026-11-01T00:00:00+00:00")}]
+    assert new_session.suggested_dirs(entries, records, cap=5) == ["/p/archived"]
+
+
+def test_suggested_dirs_filter_through_the_keep_predicate():
+    entries = [_entry(1, "/p/gone", "2026-12-30T00:00:00+00:00"),
+               _entry(2, "/p/here", "2026-12-01T00:00:00+00:00")]
+    out = new_session.suggested_dirs(entries, [], cap=5, keep=lambda p: p == "/p/here")
+    assert out == ["/p/here"]
+
+
+def test_suggested_dirs_sort_an_unparseable_timestamp_last_never_first():
+    entries = [_entry(1, "/p/dated", "2026-12-01T00:00:00+00:00")]
+    junk = dict(_entry(2, "/p/junk", "2026-12-30T00:00:00+00:00"), updated="not-a-date")
+    assert new_session.suggested_dirs([junk, *entries], [], cap=5) == ["/p/dated", "/p/junk"]
+
+
+# --- launch_argv -----------------------------------------------------------
+
+def test_launch_argv_injects_the_session_id_and_a_named_remote_control_flag():
+    argv = new_session.launch_argv(_SID, "/home/u/projects/crr", remote_control=True)
+    assert argv == ["claude", "--session-id", _SID, "--remote-control", "crr"]
+
+
+def test_launch_argv_without_remote_control():
+    assert new_session.launch_argv(_SID, "/p", remote_control=False) == [
+        "claude", "--session-id", _SID]
+
+
+# --- start -----------------------------------------------------------------
+
+def _start(tmp_path, tmux, *, cwd="/home/u/projects/crr", browser=None, **kw):
+    store = JournalStore(tmp_path)
+    kw.setdefault("remote_control", True)
+    kw.setdefault("crr_bin", "/opt/crr/bin/crr")
+    res = new_session.start(
+        store, tmux, FakeBoot(), browser or FakeBrowser(_TREE),
+        cwd=cwd, sid=_SID, now=_NOW, shell="zsh", **kw)
+    return store, res
+
+
+def test_start_spawns_claude_in_the_chosen_folder_under_the_exit_hook(tmp_path):
+    tmux = FakeTmux(session_pids={_NAME: 4242})
+    _store, res = _start(tmp_path, tmux)
+    assert res.ok, res.message
+    (name, cwd, argv), = tmux.created
+    assert name == _NAME and cwd == "/home/u/projects/crr"
+    # Word-form, exit-hook wrapped: claude's own args ride through "$@".
+    assert argv[:2] == ["sh", "-c"]
+    assert "deregister --pid $$ --reason closed" in argv[2]
+    assert argv[4:] == ["--session-id", _SID, "--remote-control", "crr"]
+    assert res.session_id == _SID and res.tmux_session == _NAME
+
+
+def test_start_journals_the_session_under_its_live_pane_pid(tmp_path):
+    tmux = FakeTmux(session_pids={_NAME: 4242})
+    store, res = _start(tmp_path, tmux)
+    entry = store.read(4242)
+    assert entry["cwd"] == "/home/u/projects/crr"
+    assert entry["host"] == "tmux" and entry["tmux_session"] == _NAME
+    assert entry["boot_id"] == "current-boot"
+    assert entry["claude"] == {"session_id": _SID, "sid_source": "injected",
+                               "started": _NOW, "skip_permissions": False}
+    contracts.validate_journal_entry(entry)
+    # Journaled on a real pid of this boot, so the card reads live and the
+    # pid-keyed ops (Kick, Close) can reach it.
+    assert classify(entry, FakeBoot(), FakeProbe()) == LIVE
+    assert len(store.scan().entries) == 1
+
+
+def test_start_without_a_known_pane_pid_still_journals_the_conversation(tmp_path):
+    # tmux could not say which pid runs the pane. Never guess one: the entry
+    # takes a placeholder slot, and the watchdog re-keys it on its next pass
+    # (reviver._rekey_onto_live_pid) because the session name is recorded.
+    tmux = FakeTmux(session_pids={})
+    store, res = _start(tmp_path, tmux)
+    assert res.ok
+    (entry,) = store.scan().entries
+    assert entry["tmux_session"] == _NAME
+    assert entry["claude"]["session_id"] == _SID
+    assert entry["pid"] >= 100_000_000
+
+
+def test_start_message_names_the_folder_and_carries_the_attach_command(tmp_path):
+    _store, res = _start(tmp_path, FakeTmux(session_pids={_NAME: 7}))
+    assert "/home/u/projects/crr" in res.message
+    assert f"tmux attach -t {_NAME}" in res.message
+    assert res.degraded is False
+
+
+def test_start_normalizes_the_folder_before_using_it(tmp_path):
+    tmux = FakeTmux(session_pids={_NAME: 7})
+    store, res = _start(tmp_path, tmux, cwd="/home/u/projects/site/../crr/")
+    assert res.ok
+    assert tmux.created[0][1] == "/home/u/projects/crr"
+    assert store.read(7)["cwd"] == "/home/u/projects/crr"
+
+
+@pytest.mark.parametrize("cwd", ["relative", "", "/no/such/dir"])
+def test_start_refuses_a_bad_folder_before_any_spawn(tmp_path, cwd):
+    tmux = FakeTmux()
+    store, res = _start(tmp_path, tmux, cwd=cwd)
+    assert not res.ok
+    assert tmux.created == [] and store.scan().entries == []
+
+
+def test_start_refuses_when_the_folder_cannot_be_checked(tmp_path):
+    # Unknown is not "exists": tmux falls back to another directory when -c
+    # names one it cannot enter, and that wrong cwd would be journaled.
+    tmux = FakeTmux()
+    browser = FakeBrowser(_TREE, unknown={"/mnt/flaky"})
+    _store, res = _start(tmp_path, tmux, cwd="/mnt/flaky", browser=browser)
+    assert not res.ok and tmux.created == []
+
+
+def test_start_refuses_when_tmux_liveness_is_unknown(tmp_path):
+    tmux = FakeTmux(live=None)
+    store, res = _start(tmp_path, tmux)
+    assert not res.ok and "tmux" in res.message
+    assert store.scan().entries == []
+
+
+def test_start_refuses_an_invalid_session_id(tmp_path):
+    store = JournalStore(tmp_path)
+    tmux = FakeTmux()
+    res = new_session.start(store, tmux, FakeBoot(), FakeBrowser(_TREE),
+                            cwd="/home/u", sid="not-a-uuid", now=_NOW, shell="zsh",
+                            remote_control=True, crr_bin=None)
+    assert not res.ok and tmux.created == []
+
+
+def test_start_refuses_a_session_id_that_is_already_journaled(tmp_path):
+    store = JournalStore(tmp_path)
+    store.write(new_entry(pid=5, cwd="/p", host="tab", shell="zsh", boot_id="b",
+                          now=_NOW, claude=_claude()))
+    tmux = FakeTmux()
+    res = new_session.start(store, tmux, FakeBoot(), FakeBrowser(_TREE),
+                            cwd="/home/u", sid=_SID, now=_NOW, shell="zsh",
+                            remote_control=True, crr_bin=None)
+    assert not res.ok and tmux.created == []
+
+
+def test_start_refuses_when_its_tmux_session_name_is_already_live(tmp_path):
+    tmux = FakeTmux(live={_NAME})
+    store, res = _start(tmp_path, tmux)
+    assert not res.ok and tmux.created == []
+    assert store.scan().entries == []
+
+
+def test_start_reports_a_failed_spawn_and_journals_nothing(tmp_path):
+    tmux = FakeTmux(fail_spawn=True)
+    store, res = _start(tmp_path, tmux)
+    assert not res.ok and "boom" in res.message
+    assert store.scan().entries == []
+
+
+def test_start_does_not_clobber_a_live_entry_already_on_the_pane_pid(tmp_path):
+    # The pane's pid slot holds another conversation from THIS boot. Refuse to
+    # overwrite it; the new session still gets journaled, in a placeholder slot.
+    store = JournalStore(tmp_path)
+    other = "11111111-2222-4333-8444-555555555555"
+    store.write(new_entry(pid=4242, cwd="/p", host="tab", shell="zsh",
+                          boot_id="current-boot", now=_NOW, claude=_claude(other)))
+    tmux = FakeTmux(session_pids={_NAME: 4242})
+    res = new_session.start(store, tmux, FakeBoot(), FakeBrowser(_TREE),
+                            cwd="/home/u", sid=_SID, now=_NOW, shell="zsh",
+                            remote_control=True, crr_bin=None)
+    assert res.ok
+    assert store.read(4242)["claude"]["session_id"] == other
+    sids = {e["claude"]["session_id"] for e in store.scan().entries}
+    assert sids == {other, _SID}
+
+
+def test_start_takes_over_a_stale_shell_slot_from_an_earlier_boot(tmp_path):
+    store = JournalStore(tmp_path)
+    store.write(new_entry(pid=4242, cwd="/old", host="tab", shell="zsh",
+                          boot_id="previous-boot", now=_NOW, claude=None))
+    tmux = FakeTmux(session_pids={_NAME: 4242})
+    res = new_session.start(store, tmux, FakeBoot(), FakeBrowser(_TREE),
+                            cwd="/home/u", sid=_SID, now=_NOW, shell="zsh",
+                            remote_control=True, crr_bin=None)
+    assert res.ok
+    assert store.read(4242)["claude"]["session_id"] == _SID
+
+
+def test_start_without_a_crr_binary_runs_claude_bare(tmp_path):
+    tmux = FakeTmux(session_pids={_NAME: 7})
+    _store, res = _start(tmp_path, tmux, crr_bin=None)
+    assert res.ok
+    assert tmux.created[0][2] == ["claude", "--session-id", _SID, "--remote-control", "crr"]
+
+
+def test_start_in_an_untrusted_folder_succeeds_but_says_claude_will_wait(tmp_path):
+    tmux = FakeTmux(session_pids={_NAME: 7})
+    _store, res = _start(tmp_path, tmux,
+                         trust=FakeTrust({"/home/u/projects/crr": False}))
+    assert res.ok and res.degraded is True
+    assert "trust" in res.message.lower()
+    assert f"tmux attach -t {_NAME}" in res.message
+
+
+@pytest.mark.parametrize("answer", [True, None])
+def test_start_makes_no_trust_claim_it_cannot_back(tmp_path, answer):
+    tmux = FakeTmux(session_pids={_NAME: 7})
+    _store, res = _start(tmp_path, tmux,
+                         trust=FakeTrust({"/home/u/projects/crr": answer}))
+    assert res.ok and res.degraded is False
+
+
+# --- confirm_started -------------------------------------------------------
+
+def test_confirm_started_keeps_a_session_that_is_still_up(tmp_path):
+    tmux = FakeTmux(session_pids={_NAME: 7})
+    store, res = _start(tmp_path, tmux)
+    out = new_session.confirm_started(store, tmux, res)
+    assert out is res
+    assert len(store.scan().entries) == 1
+
+
+def test_confirm_started_withdraws_a_session_that_died_at_once(tmp_path):
+    # claude missing from the service's PATH: the pane exits immediately. A
+    # card for a conversation that never existed would only be archived
+    # "unresumable" by the watchdog later — say so now instead.
+    tmux = FakeTmux(session_pids={_NAME: 7})
+    store, res = _start(tmp_path, tmux)
+    tmux.die(_NAME)
+    out = new_session.confirm_started(store, tmux, res)
+    assert not out.ok
+    assert "exited" in out.message and "PATH" in out.message
+    assert store.scan().entries == []
+    # Nothing to preserve: no conversation was ever written.
+    assert ArchiveStore(tmp_path).scan().records == []
+
+
+def test_confirm_started_makes_no_claim_when_tmux_cannot_say(tmp_path):
+    tmux = FakeTmux(session_pids={_NAME: 7})
+    store, res = _start(tmp_path, tmux)
+    tmux._live = None
+    assert new_session.confirm_started(store, tmux, res) is res
+    assert len(store.scan().entries) == 1
+
+
+def test_confirm_started_never_removes_another_conversations_entry(tmp_path):
+    # The dead pane's pid slot was re-used by a different conversation between
+    # the start and the check: leave it alone.
+    tmux = FakeTmux(session_pids={_NAME: 7})
+    store, res = _start(tmp_path, tmux)
+    other = "11111111-2222-4333-8444-555555555555"
+    store.write(new_entry(pid=7, cwd="/p", host="tab", shell="zsh",
+                          boot_id="current-boot", now=_NOW, claude=_claude(other)))
+    tmux.die(_NAME)
+    out = new_session.confirm_started(store, tmux, res)
+    assert not out.ok
+    assert store.read(7)["claude"]["session_id"] == other
+
+
+def test_confirm_started_passes_a_failed_start_through(tmp_path):
+    tmux = FakeTmux(fail_spawn=True)
+    store, res = _start(tmp_path, tmux)
+    assert new_session.confirm_started(store, tmux, res) is res

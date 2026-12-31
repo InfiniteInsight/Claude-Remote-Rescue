@@ -51,6 +51,7 @@ from crr.adapters import boot_linux, boot_macos, boot_windows
 from crr.adapters import launchd, process_probe, session_state, state_dir, systemd, tab_spawn, tailscale, tmux, transcript_source
 from crr.adapters import diagnostics_windows, host, scheduled_task, tab_spawn_linux, tab_spawn_windows
 from crr.adapters import interactive_path
+from crr.adapters import claude_trust, dir_browser
 from crr.adapters import (power_hold_linux, power_hold_macos,
                           power_hold_windows, power_source, power_state)
 from crr.adapters import harden_windows
@@ -63,6 +64,7 @@ from crr.core import harden
 from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
 from crr.core import revive_path, terminal_reopen
+from crr.core import new_session
 from crr.core import service as service_core
 from crr.core.service import UnitState
 from crr.core import diagnostics as diag_core
@@ -480,6 +482,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="restore EVERY session parked by a host crash loop (counters reset); "
              "the watchdog revives them on its next pass")
     reo.set_defaults(func=_cmd_reopen)
+
+    new = sub.add_parser(
+        "new",
+        help="start a NEW claude session in a folder, in detached tmux "
+             "(the dashboard's New session)",
+    )
+    new.add_argument(
+        "dir", nargs="?", default=None,
+        help="folder to start in (default: the current directory)")
+    new.set_defaults(func=_cmd_new)
 
     kick = sub.add_parser("kick", help="restart claude in place on the same conversation")
     kick.add_argument("pid", type=int)
@@ -4922,6 +4934,79 @@ def _rescue_check(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _folder_trust() -> claude_trust.ClaudeFolderTrust:
+    """Claude Code's folder-trust record for this user (read-only)."""
+    return claude_trust.ClaudeFolderTrust(claude_trust.default_path(Path.home()))
+
+
+def _new_session_dirs(config: cfg.Config, store: JournalStore, archive: ArchiveStore,
+                      path: str, show_hidden: bool) -> dict:
+    """The ``/api/dirs`` body: one directory's subfolders, plus the recent
+    folders conversations ran in. Raises ``new_session.PathError`` for a
+    path the picker cannot show (the web layer turns it into its status).
+    """
+    browser = dir_browser.OsDirectoryBrowser()
+    suggested = new_session.suggested_dirs(
+        store.scan().entries, archive.scan().records,
+        cap=config.get("new_session_suggest_cap"),
+        # A folder that has since gone would only 404 on tap.
+        keep=lambda folder: folder.startswith("/") and browser.is_dir(folder) is True,
+    )
+    return new_session.browse(
+        browser, path, home=str(Path.home()), show_hidden=show_hidden,
+        cap=config.get("new_session_dir_cap"), trust=_folder_trust(),
+        suggested=suggested,
+    )
+
+
+def _start_new_session(config: cfg.Config, sd: Path, cwd: str, *, boot,
+                       tmux_spawner) -> new_session.StartResult:
+    """Start a fresh claude in ``cwd`` — the one implementation behind the
+    dashboard's New session and ``crr new``.
+
+    Two short critical sections with the settle wait between them, never
+    one lock held across the sleep: the spawn and its journal write are
+    atomic against the revive timer, and so is the later withdrawal of a
+    session that exited at once, but the wait itself blocks nothing.
+    """
+    store = JournalStore(sd)
+    with mutation_lock(sd):
+        res = new_session.start(
+            store, tmux_spawner, boot, dir_browser.OsDirectoryBrowser(),
+            cwd=cwd, sid=str(uuid.uuid4()), now=_now(), shell=host.login_shell(),
+            remote_control=config.get("remote_control"),
+            crr_bin=_resolve_service_bin(None), trust=_folder_trust(),
+        )
+    settle = config.get("new_session_settle_seconds")
+    if res.ok and settle > 0:
+        time.sleep(settle)
+        with mutation_lock(sd):
+            res = new_session.confirm_started(store, tmux_spawner, res)
+    return res
+
+
+def _cmd_new(args: argparse.Namespace) -> int:
+    """``crr new [DIR]``: the CLI twin of the dashboard's New session."""
+    try:
+        boot = boot_identity.detect()
+    except NotImplementedError as exc:
+        print(f"crr new: {exc}", file=sys.stderr)
+        return 2
+    config = _load_config()
+    tmux_spawner = _real_tmux(config)
+    if not tmux_spawner.available():
+        print("crr new: tmux is required to start a session but was not found",
+              file=sys.stderr)
+        return 2
+    # A relative DIR means "relative to where I am", which only the CLI can
+    # know; the web surface accepts absolute paths only.
+    cwd = os.path.abspath(args.dir) if args.dir else os.getcwd()
+    res = _start_new_session(config, state_dir.state_dir(), cwd, boot=boot,
+                             tmux_spawner=tmux_spawner)
+    print(res.message, file=sys.stdout if res.ok else sys.stderr)
+    return 0 if res.ok else 2
+
+
 def make_web_handler(
     sessions_provider: Callable[[], dict],
     allowed_hosts: set[str] | Callable[[], set[str]],
@@ -4944,6 +5029,8 @@ def make_web_handler(
     tunnel_provider_fn: Callable[[], dict] | None = None,
     tunnel_writer: Callable[[object], dict] | None = None,
     tunnel_action_provider: Callable[[str], dict] | None = None,
+    dirs_provider: Callable[[str, bool], dict] | None = None,
+    new_session_provider: Callable[[str], tuple[bool, str, bool]] | None = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode_fn: Callable[[], bool] | None = None,
@@ -5019,6 +5106,8 @@ def make_web_handler(
                 tunnel_provider_fn=tunnel_provider_fn,
                 tunnel_writer=tunnel_writer,
                 tunnel_action_provider=tunnel_action_provider,
+                dirs_provider=dirs_provider,
+                new_session_provider=new_session_provider,
                 auth_enabled=auth_enabled and auth_check is not None,
                 auth_check=auth_check,
                 # web.handle_request's gate checks auth_enabled first (elif
@@ -5928,6 +6017,23 @@ def _cmd_web(args: argparse.Namespace) -> int:
         # an exception/4xx.
         return _tunnel_action(config, sd, action)
 
+    def dirs_provider(path: str, show_hidden: bool) -> dict:
+        # Lazy (only while the folder picker is open): one directory read,
+        # plus the journal and archive for the "recent folders" row.
+        return _new_session_dirs(config, store, archive, path, show_hidden)
+
+    def new_session_provider(cwd: str) -> tuple[bool, str, bool]:
+        # `_start_new_session` takes its own mutation_lock, twice, and sleeps
+        # between them — do NOT wrap it (the settle wait must not stall the
+        # revive timer or another handler thread).
+        res = _start_new_session(config, sd, cwd, boot=boot, tmux_spawner=tmux_spawner)
+        return res.ok, res.message, res.degraded
+
+    # `new_session = false` removes BOTH endpoints: with no provider the
+    # listing is a 404 and the start a 503, so the dashboard can neither
+    # read directory names nor start anything new.
+    new_session_on = config.get("new_session")
+
     def recall_provider(query: str, sid: str | None) -> dict:
         # Lazy GET (never the poll path): print-only transcript search, the
         # dashboard surface of `crr recall`. sid -> that one session; no sid ->
@@ -5982,6 +6088,8 @@ def _cmd_web(args: argparse.Namespace) -> int:
         tunnel_provider_fn=tunnel_settings_provider,
         tunnel_writer=tunnel_settings_writer,
         tunnel_action_provider=tunnel_action_provider,
+        dirs_provider=dirs_provider if new_session_on else None,
+        new_session_provider=new_session_provider if new_session_on else None,
         # Fail-closed on a corrupt store (spec 2026-08-26 revision): the
         # gate must activate even though `login_enabled()` itself stays
         # False on corrupt (see dashboard_auth.DashboardAuthStore._read).

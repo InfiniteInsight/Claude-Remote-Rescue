@@ -136,6 +136,12 @@ ACTION_CONTRACT_VERSION = 1
 # tailnet peers running crr, each row's reachability, and which one is this
 # machine. Brand new: no prior unversioned shape to backfill.
 MACHINES_CONTRACT_VERSION = 1
+# The "New session" folder picker's directory listing (`GET /api/dirs`).
+# v1: brand new, no prior shape. `truncated` and the nullable `trusted` are
+# part of the contract because both are "the server could not give you the
+# whole truth" answers a consumer must be able to see: a capped listing is
+# not the whole directory, and an unknown trust state is not "trusted".
+DIRS_CONTRACT_VERSION = 1
 # The Settings modal's tunnel-provider row (spec 2026-09-08, tunnel slice 2).
 # Brand new: no prior unversioned shape to backfill.
 # v2 adds override_tunnel_name/override_hostname (UX rework 2026-09-09): the
@@ -773,6 +779,11 @@ SETTINGS_PAYLOAD_KEYS = ("contract", "autokick", "resolved", "config_default", "
 ACTION_RESULT_KEYS = ("contract", "ok", "message", "degraded")
 MACHINE_ROW_KEYS = ("name", "url", "online", "is_self", "os")
 MACHINES_PAYLOAD_KEYS = ("contract", "machines")
+DIRS_PAYLOAD_KEYS = (
+    "contract", "path", "parent", "home", "entries", "hidden", "truncated",
+    "trusted", "suggested",
+)
+DIR_ENTRY_KEYS = ("name", "path")
 TUNNEL_PAYLOAD_KEYS = (
     "contract", "provider", "origin", "override", "config_default",
     "cloudflare_tunnel_name", "cloudflare_hostname",
@@ -1060,6 +1071,30 @@ def validate_machines_payload(payload: Any) -> None:
     for row in payload["machines"]:
         row = _require_mapping(row, "/api/machines row")
         _require_exact_keys(row, MACHINE_ROW_KEYS, "/api/machines row")
+
+
+def validate_dirs_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid /api/dirs body."""
+    payload = _require_mapping(payload, "/api/dirs payload")
+    _require_exact_keys(payload, DIRS_PAYLOAD_KEYS, "/api/dirs payload")
+    _require_contract(payload, DIRS_CONTRACT_VERSION, "/api/dirs")
+    _require_type(payload["path"], str, "/api/dirs 'path'")
+    if payload["parent"] is not None:
+        _require_type(payload["parent"], str, "/api/dirs 'parent'")
+    _require_type(payload["home"], str, "/api/dirs 'home'")
+    _require_type(payload["hidden"], bool, "/api/dirs 'hidden'")
+    _require_type(payload["truncated"], bool, "/api/dirs 'truncated'")
+    if payload["trusted"] is not None:
+        _require_type(payload["trusted"], bool, "/api/dirs 'trusted'")
+    _require_type(payload["entries"], list, "/api/dirs 'entries'")
+    for row in payload["entries"]:
+        row = _require_mapping(row, "/api/dirs entry")
+        _require_exact_keys(row, DIR_ENTRY_KEYS, "/api/dirs entry")
+        _require_type(row["name"], str, "/api/dirs entry 'name'")
+        _require_type(row["path"], str, "/api/dirs entry 'path'")
+    _require_type(payload["suggested"], list, "/api/dirs 'suggested'")
+    for item in payload["suggested"]:
+        _require_type(item, str, "/api/dirs 'suggested' item")
 
 
 # --------------------------------------------------------------------------
