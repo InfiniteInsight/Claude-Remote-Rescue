@@ -1154,9 +1154,12 @@ def test_page_offers_take_over_on_an_adopted_running_session():
     assert "if (run) { run(b); }" in page
 
 
-def test_page_version_is_83():
-    """v83: the folder picker's trust warning explains that a git repository
-    needs its own trust, even inside a folder that is already trusted.
+def test_page_version_is_84():
+    """v84: Disable login asks for the passphrase in an in-page dialog, not
+    window.prompt, which Electron does not implement: inside the tray app
+    the action silently did nothing (#186).
+    (v83: the folder picker's trust warning explains that a git repository
+    needs its own trust, even inside a folder that is already trusted.)
     (v82: a "+ New session" header button and its folder picker, which
     browses /api/dirs and posts the chosen folder to /api/new-session.)
     (v80: a "running elsewhere" badge, Take over on an adopted card, and a
@@ -1267,7 +1270,7 @@ def test_page_version_is_83():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 83
+    assert web.PAGE_VERSION == 84
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
@@ -3227,3 +3230,96 @@ def test_folder_picker_warns_only_on_a_confirmed_untrusted_folder():
     assert "nsState.trusted === false" in script
     # A clone under a trusted folder warns too; the text says why.
     assert "A git repository needs its own trust" in script
+
+
+# --------------------------------------------------------------------------
+# Disable login: an in-page passphrase dialog, not window.prompt() (#186)
+# --------------------------------------------------------------------------
+
+def _disable_login_script(page):
+    start = page.index("// --- Disable login: the passphrase dialog")
+    return page[start:page.index("function logoutDashboard()", start)]
+
+
+def test_page_never_calls_window_prompt():
+    # (#186) Electron implements no window.prompt(): it returns null and
+    # shows nothing, so inside the tray app an action built on it silently
+    # does nothing. The tray's dashboard view has no preload to patch it.
+    page = web.render_page()
+    assert re.search(r"\bprompt\s*\(", page) is None
+
+
+def test_page_disable_login_has_its_own_passphrase_dialog():
+    page = web.render_page()
+    assert ('<div id="login-disable-modal" role="dialog" aria-modal="true" '
+            'aria-label="Disable dashboard login">') in page
+    # A password field, so the passphrase is masked as it is in the other
+    # two login forms (window.prompt() showed it in clear).
+    assert re.search(r'<input[^>]*\bid="loginDisablePass"[^>]*>', page)
+    field = re.search(r'<input[^>]*\bid="loginDisablePass"[^>]*>', page).group(0)
+    assert 'type="password"' in field
+    assert 'autocomplete="current-password"' in field
+    for needle in ('id="login-disable-close"', 'id="login-disable-cancel"',
+                   'id="login-disable-submit"',
+                   'id="loginDisableError" role="alert"'):
+        assert needle in page, needle
+    # Opens like the other modals, and sits above Settings (z-index 100),
+    # which is where the Disable login button lives.
+    assert "#login-disable-modal.open { display: flex; }" in page
+    css = page[page.index("#login-disable-modal {"):]
+    assert "z-index: 110" in css[:css.index("}")]
+
+
+def test_page_disable_login_posts_the_passphrase_from_the_dialog():
+    script = _disable_login_script(web.render_page())
+    # The Settings button still calls disableLogin(); it opens the dialog
+    # and focuses the field instead of asking the browser for a prompt.
+    opener = script[script.index("function disableLogin()"):
+                    script.index("function closeDisableLogin()")]
+    assert 'classList.add("open")' in opener and ".focus()" in opener
+    assert "fetch(" not in opener
+    submit = script[script.index("function submitDisableLogin()"):]
+    assert "'/api/dashboard-auth'" in submit
+    assert "JSON.stringify({op: 'disable', current: pp})" in submit
+    assert "'Content-Type': 'application/json'" in submit
+
+
+def test_page_disable_login_reports_failure_inside_the_dialog():
+    # A wrong passphrase is answered where the user is looking, and the
+    # server's message is written as text, never as markup.
+    script = _disable_login_script(web.render_page())
+    assert "innerHTML" not in script and "insertAdjacentHTML" not in script
+    assert "err.textContent = text" in script
+    assert "alert(" not in script
+
+
+def test_page_disable_login_dialog_closes_without_keeping_the_passphrase():
+    script = _disable_login_script(web.render_page())
+    close = script[script.index("function closeDisableLogin()"):
+                   script.index("function submitDisableLogin()")]
+    assert 'classList.remove("open")' in close
+    assert 'getElementById("loginDisablePass").value = ""' in close
+    # Backdrop click and the two buttons dismiss it.
+    assert 'if (e.target === this) { closeDisableLogin(); }' in script
+    assert '"login-disable-close").addEventListener("click", closeDisableLogin)' in script
+    assert '"login-disable-cancel").addEventListener("click", closeDisableLogin)' in script
+
+
+def test_page_escape_closes_the_disable_dialog_and_leaves_settings_open():
+    # The dialog stacks on the Settings modal, whose own Escape handler is
+    # a bubble-phase listener on document. This one runs in the capture
+    # phase and stops the event, so one Escape closes one layer.
+    script = _disable_login_script(web.render_page())
+    handler = script[script.index('document.addEventListener("keydown"'):]
+    handler = handler[:handler.index("}, true);") + len("}, true);")]
+    assert 'e.key !== "Escape"' in handler
+    assert "e.stopPropagation()" in handler
+    assert "closeDisableLogin()" in handler
+
+
+def test_page_enter_in_the_passphrase_field_submits_the_dialog():
+    script = _disable_login_script(web.render_page())
+    assert re.search(
+        r'"loginDisablePass"\)\.addEventListener\("keydown", function \(e\) \{\s*'
+        r'if \(e\.key === "Enter"\) \{ e\.preventDefault\(\); submitDisableLogin\(\); \}',
+        script)

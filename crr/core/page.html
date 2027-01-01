@@ -474,6 +474,31 @@
     background: #14301f; color: #7fe0a0; font-weight: 600;
   }
   #ns-start:hover { background: #1a3d28; }
+  /* Disable login: the passphrase dialog (#186). It opens from a button
+     inside Settings, so it sits one layer above the other modals. */
+  #login-disable-modal {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 110;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  #login-disable-modal.open { display: flex; }
+  #login-disable-box {
+    background: #12161d; border: 1px solid #2f3745; border-radius: 12px;
+    width: min(420px, 100%); display: flex; flex-direction: column;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+  }
+  #login-disable-head { padding: 12px 16px; border-bottom: 1px solid #262b36; display: flex; gap: 10px; align-items: center; }
+  #login-disable-head h2 { font-size: 14px; margin: 0; font-weight: 600; flex: 1; }
+  #login-disable-close { font-size: 16px; line-height: 1; padding: 4px 10px; }
+  #login-disable-note { padding: 10px 16px 0; margin: 0; }
+  #login-disable-body { padding: 10px 16px 0; }
+  #login-disable-body label { display: block; font-size: 13px; margin: 0 0 4px; color: #8a93a2; }
+  #loginDisablePass {
+    width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; padding: 6px 10px;
+    border-radius: 6px; border: 1px solid #2f3745; background: #1c222c; color: #cdd3dd;
+  }
+  #loginDisableError { margin: 8px 0 0; color: #f08b8b; font-size: 12px; }
+  #login-disable-foot { padding: 12px 16px; display: flex; gap: 10px; justify-content: flex-end; }
+  #login-disable-submit { color: #e0a53b; }
 </style>
 </head>
 <body>
@@ -670,6 +695,24 @@
       <label title="Also list folders whose name starts with a dot"><input type="checkbox" id="ns-hidden"> Show hidden</label>
       <span id="ns-count"></span>
       <button id="ns-start" type="button" title="Start a new claude in the folder shown in the path box">Start session here</button>
+    </div>
+  </div>
+</div>
+<div id="login-disable-modal" role="dialog" aria-modal="true" aria-label="Disable dashboard login">
+  <div id="login-disable-box">
+    <div id="login-disable-head">
+      <h2>Disable dashboard login</h2>
+      <button id="login-disable-close" type="button" title="Close">&times;</button>
+    </div>
+    <div class="note" id="login-disable-note">With login off, anyone who can reach this dashboard can use it without a passphrase. Enter the current passphrase to confirm.</div>
+    <div id="login-disable-body">
+      <label for="loginDisablePass">Current passphrase</label>
+      <input type="password" id="loginDisablePass" autocomplete="current-password">
+      <p id="loginDisableError" role="alert" hidden></p>
+    </div>
+    <div id="login-disable-foot">
+      <button id="login-disable-cancel" type="button">Cancel</button>
+      <button id="login-disable-submit" type="button">Disable login</button>
     </div>
   </div>
 </div>
@@ -1732,20 +1775,97 @@ function submitChangePassphrase() {
   });
 }
 
+// --- Disable login: the passphrase dialog (#186) ---------------------------
+// This used to ask with window.prompt. Electron does not implement that
+// call: it returns null and shows nothing, so in the tray app, which embeds
+// this page with no preload, Disable login silently did nothing. The dialog
+// is part of the page, so it behaves the same in a browser, on the phone
+// and in the tray. The passphrase is a masked field now, and a failure is
+// reported in the dialog rather than in an alert box over it.
+var loginDisableState = { busy: false, opener: null };
+
+function loginDisableError(text) {
+  var err = document.getElementById("loginDisableError");
+  err.textContent = text;   // the server's message: text, never markup
+  err.hidden = !text;
+}
+
 function disableLogin() {
-  var pp = prompt('Enter current passphrase to disable login:');
-  if (!pp) return;
+  loginDisableState.opener = document.activeElement;
+  loginDisableError("");
+  var input = document.getElementById("loginDisablePass");
+  input.value = "";
+  document.getElementById("login-disable-modal").classList.add("open");
+  input.focus();
+}
+
+function closeDisableLogin() {
+  var modal = document.getElementById("login-disable-modal");
+  if (!modal.classList.contains("open")) return;
+  modal.classList.remove("open");
+  // Never leave the passphrase sitting in a hidden field.
+  document.getElementById("loginDisablePass").value = "";
+  loginDisableError("");
+  // Hand focus back to where it came from. The login section is redrawn on
+  // every poll, so the button that opened this may already be gone.
+  var opener = loginDisableState.opener;
+  loginDisableState.opener = null;
+  if (opener && document.contains(opener) && opener.focus) { opener.focus(); }
+}
+
+function submitDisableLogin() {
+  if (loginDisableState.busy) return;
+  var input = document.getElementById("loginDisablePass");
+  var pp = input.value;
+  if (!pp) {
+    loginDisableError("Enter the current passphrase.");
+    input.focus();
+    return;
+  }
+  var btn = document.getElementById("login-disable-submit");
+  loginDisableState.busy = true;
+  btn.disabled = true;
+  loginDisableError("");
   fetch('/api/dashboard-auth', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({op: 'disable', current: pp})
   }).then(function(r) { return r.json(); }).then(function(d) {
-    if (d.ok) pollSessions();
-    else alert(d.message || 'Failed');
+    if (d.ok) {
+      closeDisableLogin();
+      pollSessions();
+    } else {
+      loginDisableError(d.message || 'Failed');
+      input.focus();
+      input.select();
+    }
   }).catch(function() {
-    alert('Failed');
+    loginDisableError('Failed');
+  }).finally(function() {
+    loginDisableState.busy = false;
+    btn.disabled = false;
   });
 }
+
+document.getElementById("login-disable-close").addEventListener("click", closeDisableLogin);
+document.getElementById("login-disable-cancel").addEventListener("click", closeDisableLogin);
+document.getElementById("login-disable-submit").addEventListener("click", submitDisableLogin);
+document.getElementById("login-disable-modal").addEventListener("click", function (e) {
+  if (e.target === this) { closeDisableLogin(); }   // click the backdrop to dismiss
+});
+document.getElementById("loginDisablePass").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") { e.preventDefault(); submitDisableLogin(); }
+});
+// Escape closes this dialog only. It runs in the capture phase and stops the
+// event, because the Settings modal underneath closes on a bubble-phase
+// Escape listener on document: without this one keypress would close both.
+document.addEventListener("keydown", function (e) {
+  if (e.key !== "Escape") return;
+  if (!document.getElementById("login-disable-modal").classList.contains("open")) return;
+  e.stopPropagation();
+  closeDisableLogin();
+}, true);
+
 
 function logoutDashboard() {
   fetch('/api/logout', {

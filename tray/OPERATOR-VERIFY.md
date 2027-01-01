@@ -310,12 +310,16 @@ Run `wsl -l --running` from a Windows terminal.
 
 ## G. Known gaps (not failures)
 
-35. **Known gap, #186: "disable login" doesn't work in the tray.** The
-    dashboard's "disable login" control uses `window.prompt()`
-    (`crr/core/page.html`), which Electron doesn't implement, so it does
-    nothing in the Sessions tab. *Expected:* the button does nothing here and
-    works from a browser. Use the tray menu's Open dashboard in browser for it.
-    Marked as a known gap, tracked in #186.
+35. **Was a known gap, #186: "disable login" in the tray.** The dashboard's
+    "disable login" control used `window.prompt()`, which Electron doesn't
+    implement, so it did nothing in the Sessions tab. From dashboard page v84
+    it asks in a dialog that is part of the page. That was checked in a
+    browser with `prompt()` stubbed to return nothing, not yet in the tray
+    app. In the Sessions tab, with login enabled, open Settings (the gear)
+    and press Disable login. *Expected:* a "Disable dashboard login" dialog
+    with a passphrase field appears over Settings. A wrong passphrase shows
+    "current passphrase is incorrect" in the dialog. The right one closes it
+    and Settings reads "Login is not enabled".
 
 36. **Known gap: no custom executable icon.** `CRR.exe` in Explorer carries
     Electron's default icon. The tray icons (running, attention, stopped, WSL

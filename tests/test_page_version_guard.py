@@ -35,6 +35,7 @@ def _page_sha() -> str:
 # version -> sha256 of crr/core/page.html when that version shipped.
 # APPEND a new entry for every page change; never edit an existing one.
 PAGE_PINS: dict[int, str] = {
+    84: "984d3ccac14d2130afaa218fa8de595948fb1be3c770e9f69d9d3b0ef9e862b5",
     83: "878c6abcbc64f8327a958a410a11615c2afb9ee032b2b0c7e5b8c3a9bd5d4866",
     82: "3a6f55ee6538fc2cfb51f2415679cf92ab4df847755f55d23d204332b5e7c6f5",
     81: "362fc2f0b3d3ebb0a2086102df4f9f08a09ab7e64a2015d17820b41e4454cd6e",

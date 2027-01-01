@@ -306,6 +306,14 @@ No tag or release has been cut yet. This section describes everything on
   that it could not tell which port the dashboard is running on. The
   dashboard's own tunnel controls (Start, the status in Settings, the
   "Add a device" QR) use the port that dashboard process is serving on.
+- **Disable login works in the tray app (#186).** The dashboard asked for
+  the passphrase with `window.prompt()`, which Electron does not implement:
+  it returns nothing and shows no dialog, so in the tray app's Sessions tab
+  the button silently did nothing. The passphrase is now asked for in a
+  dialog that is part of the page, in a masked field, and a wrong
+  passphrase is reported in that dialog. Escape, Cancel or a click outside
+  closes it and leaves Settings open. The page no longer calls `prompt()`,
+  `confirm()` or `alert()` anywhere (page v84).
 - Revived sessions find the tools on your shell's PATH again (#205). Since
   #189 a revival ran with only the PATH baked into the watchdog unit (crr's
   dir, the dirs of tmux, ps and claude, the system dirs). On 2026-12-04 a
