@@ -533,6 +533,47 @@ a phone, a panel on a desktop, with a Chat tab and a Terminal tab.
 - **Tray sample settings file refreshed** to the current 103 settings so
   the tray tests exercise every one.
 
+## D24. Ctrl+D and similar ends stay closed: an opt-in Claude Code hook (#170)
+
+Until now only a typed `/exit` told crr "I meant to close this". A
+session ended with Ctrl+D or a double Ctrl+C in an untracked tab revived
+once. Claude Code has a `SessionEnd` hook that reports why a session
+ended; crr can now use it.
+
+- **It is opt-in, and it edits a file you own.** `crr hooks --install`
+  adds one entry to `~/.claude/settings.json`. Nothing else in crr writes
+  that file or installs the hook. `crr hooks` shows the state and the
+  exact entry; `crr hooks --uninstall` removes only crr's entry. The
+  install prints the entry first, keeps a one-time backup beside the file
+  (`settings.json.crr-backup`), and refuses to write if the file is not a
+  JSON object, is read-only, or has hooks in a shape it does not know. I
+  read this code before pushing.
+- **Which endings count as deliberate?** Options were
+  `prompt_input_exit` only; that plus `logout`; or those plus `other`.
+  Picked `prompt_input_exit` only ("User exited while prompt input was
+  visible", from Claude Code's hooks documentation). `other` cannot be
+  told apart from a kill, so it still revives.
+- **Window close is not solved, and may not be solvable this way.** The
+  documentation does not say whether the hook runs when a window is
+  closed or the process is killed, or which reason it would report. If
+  it reports `other` or runs no hook, the session revives as before.
+  crr's hook log (`session_end_hook.log` in the state dir) records the
+  reason for every end, so after you close a window once you can see
+  what your Claude Code reported. **This is the one thing I need from a
+  real machine to finish #170.**
+- **Also unknown:** whether Ctrl+D and a double Ctrl+C really report
+  `prompt_input_exit`. That is inferred from the documentation's wording.
+  Nothing here has run against a real Claude Code.
+- **No matcher on the hook**, so the log captures every reason. The cost
+  is a short crr run (about 130 ms measured here) on `/clear` and
+  `/resume` too.
+- **An end during crr's own Kick is not recorded,** because the
+  documentation does not say what a terminated process reports.
+- **New settings (config v41):** `session_end_keep_days` (30) and
+  `session_end_log_max_bytes` (65536; 0 keeps no log).
+- **Wording change:** `crr revive` now says "closed after /exit or an end
+  at the prompt".
+
 ---
 
 ## Issues that look done (for the owner to close)
