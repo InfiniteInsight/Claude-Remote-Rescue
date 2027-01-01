@@ -5,6 +5,8 @@ testable without a platform. `withheld` exists because "crr is not holding
 anything" is useless to a user without the reason.
 """
 
+import pytest
+
 from crr.core.power import (Decision, POWER_SNAPSHOT_VERSION, Report,
                             UNREADABLE, decide, interpret, snapshot, unmet)
 
@@ -222,6 +224,17 @@ def test_interpret_rejects_a_wrong_snapshot_version():
     # from the constant so the next bump cannot re-break it.)
     data = snapshot(frozenset({"sleep"}), "crr: 1 Claude session live", 4242, 1000.0, want=frozenset({"sleep"}))
     data["v"] = POWER_SNAPSHOT_VERSION + 1
+    r = interpret(data, now=1005.0, pid_alive=True, max_age_seconds=90)
+    assert r.unknown is not None
+    assert "version" in r.unknown
+
+
+@pytest.mark.parametrize("version", [float(POWER_SNAPSHOT_VERSION), str(POWER_SNAPSHOT_VERSION), True])
+def test_interpret_rejects_a_version_that_is_not_the_integer(version):
+    # `2.0 == 2` in Python: a bare `!=` trusted a float where a version
+    # number belongs. Same strictness as every other store (`exact_version`).
+    data = snapshot(frozenset({"sleep"}), "crr: 1 Claude session live", 4242, 1000.0, want=frozenset({"sleep"}))
+    data["v"] = version
     r = interpret(data, now=1005.0, pid_alive=True, max_age_seconds=90)
     assert r.unknown is not None
     assert "version" in r.unknown

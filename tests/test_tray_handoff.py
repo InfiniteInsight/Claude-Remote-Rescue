@@ -52,6 +52,8 @@ def test_the_queue_document_is_versioned_and_round_trips():
 @pytest.mark.parametrize("raw", [
     None, [], "x", {},
     {"v": 99, "requests": []},                      # a version from the future
+    {"v": 1.0, "requests": []},                     # not an integer (1.0 == 1 in Python)
+    {"v": True, "requests": []},                    # nor is a bool (True == 1)
     {"requests": []},                               # unstamped: no legacy shape exists
     {"v": 1, "requests": {}},
     {"v": 1, "requests": [], "extra": 1},
@@ -102,6 +104,8 @@ def test_the_heartbeat_document():
 
 @pytest.mark.parametrize("raw", [
     None, "x", {}, {"v": 2, "app_version": "1", "pid": 1, "at": 1.0},
+    {"v": 1.0, "app_version": "1", "pid": 1, "at": 1.0},     # not an integer
+    {"v": True, "app_version": "1", "pid": 1, "at": 1.0},
     {"v": 1, "app_version": "", "pid": 1, "at": 1.0},
     {"v": 1, "app_version": "1", "pid": 0, "at": 1.0},
     {"v": 1, "app_version": "1", "pid": True, "at": 1.0},

@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from crr.core import contracts
+
 # C0 control range (0x00-0x1F) plus DEL (0x7F): newlines, carriage
 # returns, and the ESC (0x1B) that introduces every ANSI escape sequence
 # are all in here. Stripping ESC alone is enough to neutralize an escape
@@ -241,7 +243,7 @@ def _malformed(data: dict) -> str | None:
     ever reads is worse than no version field, because it LOOKS like
     protection.
     """
-    if data.get("v") != POWER_SNAPSHOT_VERSION:
+    if not contracts.exact_version(data.get("v"), POWER_SNAPSHOT_VERSION):
         return (f"the last report is snapshot version {data.get('v')!r}, "
                 f"expected {POWER_SNAPSHOT_VERSION}")
     held = data.get("held")

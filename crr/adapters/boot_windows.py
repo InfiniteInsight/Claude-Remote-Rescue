@@ -56,7 +56,10 @@ def holder_script(distro: str, linux_user: str) -> str:
         "try {\n"
         "    if (Test-Path -LiteralPath $hold) {\n"
         "        $h = Get-Content -Raw -LiteralPath $hold | ConvertFrom-Json\n"
-        "        if ($h.v -eq 1) {\n"
+        # An integer 1 only, as crr's validator and the tray app require:
+        # `$true -eq 1` and `'1' -eq 1` are both True in PowerShell. A JSON
+        # integer is an Int32 in Windows PowerShell 5.1 and an Int64 in 7.
+        "        if (($h.v -is [int] -or $h.v -is [long]) -and $h.v -eq 1) {\n"
         "            $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()\n"
         "            if ($h.mode -eq 'stop') { exit 0 }\n"
         "            if ($h.mode -eq 'pause' -and [int64]$h.until -gt $now) { exit 0 }\n"

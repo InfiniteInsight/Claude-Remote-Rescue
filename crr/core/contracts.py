@@ -346,6 +346,19 @@ def store_version_ok(raw: Any, current: int) -> bool:
         return False
     return version <= current
 
+
+def exact_version(value: Any, expected: int) -> bool:
+    """Is ``value`` the integer ``expected`` itself?
+
+    The one strict comparison for a store that reads exactly one version (no
+    legacy shape, nothing older accepted). A bare ``value != expected`` is
+    not it: in Python ``True == 1`` and ``1.0 == 1``, so a JSON ``true`` or
+    ``1.0`` passed for version 1 where the tray app's reader of the same
+    file refuses ``true``. Two readers of one file must agree.
+    """
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and value == expected)
+
 # --------------------------------------------------------------------------
 # Enumerations shared across contracts (single source of truth).
 # --------------------------------------------------------------------------
@@ -1508,7 +1521,7 @@ def validate_chat_payload(payload: Any) -> None:
 def validate_holder_hold(record: Any) -> None:
     """Raise ContractError unless ``record`` is a valid v1 hold flag."""
     record = _require_mapping(record, "holder hold")
-    if record.get("v") != HOLDER_HOLD_STORE_VERSION:
+    if not exact_version(record.get("v"), HOLDER_HOLD_STORE_VERSION):
         raise ContractError(f"holder hold 'v' must be {HOLDER_HOLD_STORE_VERSION}")
     _require_enum(record.get("mode"), HOLDER_HOLD_MODES, "holder hold 'mode'")
     extra = {"pause": ("until",), "stop": (), "until-reboot": ("boot",)}[record["mode"]]
@@ -1600,7 +1613,7 @@ def validate_tray_queue(document: Any) -> None:
     """Raise ContractError unless ``document`` is a valid tray_queue.json."""
     document = _require_mapping(document, "tray queue")
     _require_exact_keys(document, TRAY_QUEUE_KEYS, "tray queue")
-    if isinstance(document["v"], bool) or document["v"] != TRAY_QUEUE_STORE_VERSION:
+    if not exact_version(document["v"], TRAY_QUEUE_STORE_VERSION):
         raise ContractError(
             f"tray queue 'v' is {document['v']!r}, this build reads {TRAY_QUEUE_STORE_VERSION}")
     _require_type(document["requests"], list, "tray queue 'requests'")
@@ -1616,7 +1629,7 @@ def validate_tray_heartbeat(document: Any) -> None:
     """Raise ContractError unless ``document`` is a valid tray_heartbeat.json."""
     document = _require_mapping(document, "tray heartbeat")
     _require_exact_keys(document, TRAY_HEARTBEAT_KEYS, "tray heartbeat")
-    if isinstance(document["v"], bool) or document["v"] != TRAY_HEARTBEAT_STORE_VERSION:
+    if not exact_version(document["v"], TRAY_HEARTBEAT_STORE_VERSION):
         raise ContractError(
             f"tray heartbeat 'v' is {document['v']!r}, "
             f"this build reads {TRAY_HEARTBEAT_STORE_VERSION}")

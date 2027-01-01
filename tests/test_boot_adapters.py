@@ -93,6 +93,16 @@ def test_holder_script_checks_the_hold_flag_before_starting_wsl():
     assert "catch" in ps
 
 
+def test_holder_script_holds_only_on_an_integer_version():
+    # PowerShell's `$true -eq 1` and `'1' -eq 1` are both True, so a bare
+    # `-eq 1` held on a flag crr's own validator and the tray app refuse.
+    # ConvertFrom-Json gives an Int32 (Windows PowerShell 5.1) or an Int64
+    # (PowerShell 7) for a JSON integer, and neither for true, "1" or 1.0.
+    ps = boot_windows.holder_script("Ubuntu-24.04", "evan")
+    assert "if (($h.v -is [int] -or $h.v -is [long]) -and $h.v -eq 1) {" in ps
+    assert "if ($h.v -eq 1)" not in ps
+
+
 def test_holder_control_commands_target_the_holder_task():
     assert boot_windows.end_holder_command() == ["schtasks.exe", "/end", "/tn", WSL_BOOT_TASK]
     assert boot_windows.run_holder_command() == ["schtasks.exe", "/run", "/tn", WSL_BOOT_TASK]

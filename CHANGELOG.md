@@ -1098,6 +1098,18 @@ No tag or release has been cut yet. This section describes everything on
   an error: a previous boot with no shutdown, out-of-memory or watchdog line
   at all (a power loss, for one) listed `host_events` under `degraded`
   instead of showing none.
+- A stored file's version must be the integer itself. Four readers compared
+  the version with a bare `!=`, and in Python `True == 1` and `1.0 == 1`: the
+  WSL holder's hold flag (`holder-hold.json`) was accepted with `"v": true`
+  or `"v": 1.0`, where the tray app reading the same file refuses `true`;
+  `tray_queue.json` and `tray_heartbeat.json` were accepted with `"v": 1.0`;
+  and the keep-awake state file with `"v": 2.0`. All four now go through one
+  check, `contracts.exact_version`, and such a file reads as it does for any
+  other version this build does not know (no hold, no tray app, keep-awake
+  unknown). The generated holder launcher (`wsl-holder.ps1`) had the same gap
+  (`$true -eq 1` is True in PowerShell) and now holds only on an integer `1`;
+  that takes effect when the boot task is next installed. Nothing crr writes
+  was ever affected: it has always written the integer.
 
 ### Security
 
