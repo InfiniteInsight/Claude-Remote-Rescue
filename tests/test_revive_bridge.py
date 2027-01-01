@@ -168,6 +168,27 @@ def test_kick_dropped_bridges_suppressed_when_auth_expired(tmp_path, capsys):
     assert "suppressing" in err.lower()
 
 
+def test_auth_expired_suppression_says_nothing_when_the_watchdog_is_off(tmp_path, capsys):
+    """(#93) With `remote_control_watch` off this step kicks nothing, so
+    there are no auto-kicks to suppress. "suppressing auto-kicks" on every
+    timer tick was noise about an action that was never going to happen —
+    printed right after `crr revive`'s own "auth expired" line.
+    """
+    now = 1_700_000_000.0
+    creds_path = _creds_file(tmp_path, now, access_delta=-3600, refresh_delta=-7200)
+
+    store = JournalStore(tmp_path)
+    store.write(_entry())
+    recorder = _Recorder()
+
+    _run(store.scan().entries, settings.SettingsStore(tmp_path), tmp_path, recorder,
+         state=_state(None, status="idle"), now=now, credentials_path=creds_path,
+         config=cfg.Config({"remote_control_watch": False}))
+
+    assert recorder.calls == [], "the watchdog is off: nothing is kicked either way"
+    assert capsys.readouterr().err == ""
+
+
 def test_kick_dropped_bridges_proceeds_when_auth_valid(tmp_path):
     """Same LIVE/unreachable/eligible setup, but with valid credentials —
     the auth guard must not block a kick that would otherwise fire.

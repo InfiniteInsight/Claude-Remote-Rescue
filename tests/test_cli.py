@@ -9473,10 +9473,28 @@ class TestKickSuppressionUsesBothAuthSources:
         assert "auth expired" in err
         assert "suppressing auto-kicks" in err
 
+    def test_the_probe_is_not_spent_when_the_watchdog_is_off(self, tmp_path, capsys):
+        # (#93) Guard 0 exists to stop kicks. With `remote_control_watch`
+        # off there are none to stop, so the step must neither print the
+        # suppression line nor spawn `claude auth status` to decide whether
+        # to print it — on a keychain host that was one node start per
+        # watchdog tick, for nothing.
+        status = _StubAuthStatus(False)
+        cli._kick_dropped_bridges(
+            [], _FakeBoot(), None, cfg.Config({"remote_control_watch": False}),
+            cli.settings.SettingsStore(tmp_path),
+            JournalStore(tmp_path), tmp_path, None, cli.FlagStore(tmp_path),
+            clock=lambda: 1_700_000_000.0,
+            credentials_path=tmp_path / "absent.json",
+            auth_status_source=status,
+        )
+        assert status.calls == 0
+        assert capsys.readouterr().err == ""
+
     def test_not_suppressed_when_the_probe_says_signed_in(self, tmp_path, capsys):
         # No file and a healthy login: the guard must not fire. (The pass
-        # then stops at the `remote_control_watch` gate, which is off by
-        # default — what matters here is that guard 0 let it through.)
+        # then finds no entries to look at — what matters here is that
+        # guard 0 let it through.)
         cli._kick_dropped_bridges(
             [], _FakeBoot(), None, cfg.Config(), cli.settings.SettingsStore(tmp_path),
             JournalStore(tmp_path), tmp_path, None, cli.FlagStore(tmp_path),

@@ -3377,6 +3377,13 @@ def _kick_dropped_bridges(
          the pre-2026-09-17 file-only behaviour. ``credentials_path=None``
          (the default) skips this check entirely, matching every caller
          that predates this guard.
+
+         Asked only while ``remote_control_watch`` is on (#93). With the
+         watchdog off, guard 1 returns before anything could be kicked, so
+         there is nothing to suppress: the "suppressing auto-kicks" line
+         was noise on every timer tick, and resolving auth to decide
+         whether to print it cost a ``claude auth status`` start each time
+         on a host with no credentials file.
       1. ``remote_control_watch`` must be on — the whole step's gate.
       2. the session must classify LIVE — never CRASHED (that is the
          reviver's job, above), never GHOST (no controlling terminal to
@@ -3439,7 +3446,9 @@ def _kick_dropped_bridges(
     conversation. ``kicked_sids`` makes this pass kick each sid at most
     once per sweep.
     """
-    if credentials_path is not None:
+    watching = bool(config.get("remote_control_watch"))
+
+    if watching and credentials_path is not None:
         resolved = _resolve_auth_at(
             credentials_path, now=clock(), status_source=auth_status_source,
         )
@@ -3449,7 +3458,7 @@ def _kick_dropped_bridges(
                   file=sys.stderr)
             return
 
-    if not config.get("remote_control_watch"):
+    if not watching:
         return
 
     # Fail CLOSED on an unreadable settings file. A corrupt store reads as

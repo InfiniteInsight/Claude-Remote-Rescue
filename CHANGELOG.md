@@ -306,6 +306,13 @@ No tag or release has been cut yet. This section describes everything on
   that it could not tell which port the dashboard is running on. The
   dashboard's own tunnel controls (Start, the status in Settings, the
   "Add a device" QR) use the port that dashboard process is serving on.
+- `crr revive` no longer prints "auth expired — suppressing auto-kicks" on
+  every watchdog pass when `remote_control_watch` is off (#93). With the
+  watchdog off nothing is auto-kicked, so there was nothing to suppress. The
+  step also no longer checks the login state in that case, which on a host
+  without a credentials file meant a second `claude auth status` start on
+  every pass. `crr revive`'s own "auth expired — skipping revival pass" line
+  is unchanged.
 - **A reauth nobody finishes is given up, so the next one can start
   (#94).** Starting a reauth from the dashboard and walking away left it
   "in progress" for as long as `crr web` ran: every later attempt answered
