@@ -292,6 +292,68 @@ Deliberately absent: starting `claude` with permission-skipping flags,
 cloning a repository, creating folders, and opening a terminal tab (the
 session is for the phone; `crr untrack` re-homes it into a tab later).
 
+### Session view and input (Terminal and Chat)
+
+The dashboard can show a tmux-held session and type into it. Two reads and
+one write, all lazy (never on the sessions poll) and all keyed by the
+journal entry's pid:
+
+- **Terminal** (`crr/core/pane.py`, `PaneIO` port, tmux adapter).
+  `GET /api/pane?pid=N` is `tmux capture-pane` for the entry's pane: the
+  visible screen joined with `session_pane_scrollback_lines` of history,
+  tail-capped at `session_pane_max_chars`, with the pane's size.
+- **Chat** (`crr/core/chat.py`, `ChatSource` port, transcript adapter).
+  `GET /api/chat?pid=N` pages the session's transcript as messages:
+  prompts (the last-prompt skip-list decides what a prompt is), assistant
+  text, and one-line tool markers. There is no second message store and no
+  second parser.
+- **Input** (`pane.send`). `POST /api/pane-input` types text and/or presses
+  one allowlisted key. The Chat composer is this same call (text, then
+  Enter); the reply arrives through the transcript.
+
+Rules this part holds to:
+
+- **The target is derived, never supplied.** `pane.resolve` reads the
+  journal entry, takes the `tmux_session` crr wrote, requires it to be one
+  crr names for a conversation, and requires tmux to list it. Each answer
+  is tri-state: `ok`, `not-in-tmux`, `gone`, or `unknown` (the journal or
+  tmux could not be read). Only `ok` is read or typed into (F16). The
+  adapter addresses the session as `=NAME:`, tmux's exact match, because a
+  bare name is a prefix match.
+- **Text never travels in argv.** It goes to `tmux load-buffer -` on stdin
+  into a one-use named buffer and is pasted with `paste-buffer -d`, raw for
+  one line and as one bracketed paste for several, so a newline inside a
+  message is not a submit. Keys go through `send-keys` with a name crr
+  mapped from a closed list.
+- **Typing needs the login, checked twice.** `handle_request` refuses
+  `/api/pane-input` unless this request passed the cookie check of an
+  enabled login; `pane.send` then reads the login store itself
+  (`passphrase_login_active`: the flag and a usable passphrase record) and
+  the `session_input` switch before anything else. Undecided, opted out
+  and corrupt are all "not enabled".
+- **The chat cursor is an offset with a guard.** A cursor is
+  `<byte offset>.<guard>`; the offset is always a line boundary and the
+  guard hashes the session id, the offset and the bytes just before it.
+  Transcripts are append-only, so a cursor stays valid across appends and
+  each message is returned once; only whole lines are consumed, so a line
+  Claude Code is still writing waits for the next read. A cursor that no
+  longer fits (the file was cut or rewritten, or the pid now holds another
+  conversation) is never read from: the answer is the newest page with
+  `reset`. A transcript that could not be read is `unknown`, which returns
+  nothing and resets nothing.
+- **Versioned payloads.** `/api/pane` is `PANE_CONTRACT_VERSION`,
+  `/api/chat` is `CHAT_CONTRACT_VERSION`, and the input answers with the
+  action envelope. Both reads carry `input` (`allowed`, `login-required`,
+  `disabled`) and its reason so the page can explain a disabled composer
+  without a failed request.
+
+Known limits. tmux does not report whether the program in a pane asked for
+bracketed paste; when it did not, tmux pastes a multi-line message with
+bare carriage returns and each line is submitted on its own. A pane the
+user has put in tmux copy mode on the host takes keys itself. The pause
+between a message and its Enter (`session_input_key_delay_seconds`) is a
+prior, not a measurement against Claude Code.
+
 ### Restore-prompt UX (Phase 3)
 
 `crr.core.rescue` names the prompt's candidate set precisely: prior-boot

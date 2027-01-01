@@ -276,6 +276,53 @@ No tag or release has been cut yet. This section describes everything on
   upgrade that changed the config defaults, until you reinstall. The plist
   comment is checked by `plutil` on macOS CI; neither the plist in a real
   launchd nor the Scheduled Task step has been run on a real machine yet.
+- **See a tmux-held session and type into it from the dashboard service
+  (backend; the page's Terminal and Chat views are built on it).** Three
+  endpoints, all keyed by the card's pid and never on the sessions poll:
+  - `GET /api/pane?pid=N` (pane contract v1): the text on the session's
+    tmux pane plus `session_pane_scrollback_lines` (200) of scrollback,
+    capped at `session_pane_max_chars` (20000) with `truncated`, and the
+    pane's size. `state` is `ok`, `not-in-tmux`, `gone` or `unknown`.
+  - `GET /api/chat?pid=N[&after=<cursor>|&before=<cursor>]` (chat contract
+    v1): the conversation from the session's transcript, as `user` and
+    `assistant` messages and one-line `tool` markers, at most
+    `session_chat_page_messages` (50) per answer and
+    `session_chat_message_max_chars` (8000) per message. `after` returns
+    only what was written since; a cursor that no longer fits the file
+    (rewritten, cut, another conversation) gets the newest page with
+    `reset` instead of a wrong read. It works for sessions outside tmux
+    too.
+  - `POST /api/pane-input` with `{"pid": N, "text": "...", "key": "Enter"}`
+    (either or both; optional `"sid"`): types the text literally, then
+    presses the key. Keys are a fixed list: Enter, Escape, Tab, Shift-Tab,
+    Up, Down, Left, Right, Backspace, Ctrl-C.
+  - **Typing requires the dashboard login to be enabled and the request to
+    be signed in.** An open dashboard ("Continue without login", or login
+    disabled) can read and cannot type; the answer says so (`403`, and
+    `input: "login-required"` on both reads).
+  - The request never names a tmux session. crr types only into the
+    session its own journal holds for that pid, only when that name is one
+    crr created for a conversation and tmux confirms it is running, and
+    not at all when tmux cannot be asked. Text goes to tmux on standard
+    input, so words like `Enter` or `C-c` are typed as words; control
+    characters other than newline and tab, and text over
+    `session_input_max_chars` (10000), are refused. A message with line
+    breaks is sent as one bracketed paste.
+  - Each accepted input writes one line to the dashboard's service log
+    with the time, pid, short session id and the text's length or the
+    key's name, never the text.
+  - `session_input = false` turns typing off; `session_view = false` turns
+    all three endpoints off. Config defaults v37 adds those two and
+    `session_input_max_chars`, `session_input_key_delay_seconds` (0.3),
+    `session_pane_scrollback_lines`, `session_pane_max_chars`,
+    `session_view_poll_seconds` (2, handed to the page),
+    `session_chat_page_messages`, `session_chat_message_max_chars` and
+    `session_chat_tool_summary_chars` (160); all apply on a dashboard
+    restart.
+  - Verified against real tmux 3.4 with a stand-in program that records
+    the bytes it receives. Not verified against a real Claude Code session:
+    how Claude Code's input box treats a paste followed by Enter after
+    `session_input_key_delay_seconds`, and a multi-line paste, is untested.
 
 ### Changed
 

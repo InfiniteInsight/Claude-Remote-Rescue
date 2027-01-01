@@ -153,14 +153,93 @@ If you do not want this surface, set `new_session = false` in
 `config.toml` and restart the dashboard: `/api/dirs` then answers `404` and
 `/api/new-session` `503`.
 
+## Terminal and Chat: what seeing and typing into a session adds
+
+Three endpoints let the dashboard show a tmux-held session and type into
+it. Two of them read; one writes. The write is the largest capability the
+dashboard has: it puts keystrokes into a running `claude`, which can run
+commands as you. It is the one place where reaching the dashboard is **not**
+enough.
+
+- **Reading the terminal.** `GET /api/pane?pid=N` returns the text
+  currently on the session's tmux pane plus the last
+  `session_pane_scrollback_lines` (200) of scrollback, capped at
+  `session_pane_max_chars`. Whatever is on that screen is in the answer,
+  including anything a command printed.
+- **Reading the conversation.** `GET /api/chat?pid=N` returns the prompts
+  you typed, Claude's replies, and a one-line marker for each tool call
+  (the tool's name and what it was asked to do, for example the command
+  line or the file path). Tool output, file contents being written, and
+  thinking are not returned. It reads the transcript Claude Code already
+  keeps under `~/.claude/projects`.
+- **Typing.** `POST /api/pane-input` types text into the session's pane
+  and/or presses one key from a fixed list (Enter, Escape, Tab, Shift-Tab,
+  the four arrows, Backspace, Ctrl-C).
+
+The two reads go through the Host allowlist and the dashboard login like
+every other route. That means on a dashboard you opened **without** a
+login, anyone who can reach it can read your sessions' terminals and
+conversations, which is more than the last-prompt line the cards already
+show. Set `session_view = false` if that is not what you want.
+
+**Typing requires the dashboard login.** `POST /api/pane-input` is refused
+unless a passphrase is set and the request carries that login's session
+cookie. "Continue without login" does not count, and neither does a
+dashboard whose setup choice has not been made: an open dashboard can
+look, and cannot type. The check is made twice, in the request handler
+(the request must have passed the cookie check) and again against the
+login store just before typing, and it is re-read on every request, so
+disabling the login turns typing off immediately. The passphrase, not the
+tailnet, is what stands between a device on your tailnet and a shell.
+
+What else limits the typing endpoint:
+
+- **The request cannot choose where the keys go.** It names a session by
+  the pid of its card and nothing else. The tmux target is the session
+  name crr itself wrote in its journal for that pid; it must be one crr
+  created for a conversation (`crr-<session id>`), and tmux must confirm
+  it is running, matched exactly (a name that merely starts the same is
+  not a match). If tmux cannot be asked, nothing is typed. The sign-in
+  pane (`crr-reauth`) and every tmux session crr did not create are out of
+  reach. The body may also carry the session id the page believes it is
+  typing into; a mismatch refuses the request, so a view left open cannot
+  type into a different conversation that later took the same slot.
+- **Text is typed, never interpreted.** It reaches tmux on standard input
+  as a paste buffer, not as command-line arguments, so no text can be read
+  as a tmux key name (`Enter`, `C-c`), a flag or a command. Control
+  characters other than newline and tab are refused, which includes ESC
+  and every terminal escape sequence. Text longer than
+  `session_input_max_chars` (10000) is refused.
+- **Keys are an allowlist.** The request gives a name from the fixed list;
+  crr sends its own mapped tmux key. tmux's own key syntax is not
+  accepted.
+- **Same CSRF posture as every POST**: Host allowlist, JSON content type,
+  no CORS headers.
+- **A log line per input.** Each accepted input writes one line to the
+  dashboard service's log (`crr logs --service web`): the time, the pid,
+  the first eight characters of the session id, and the length of the text
+  or the name of the key. The text itself is never logged.
+
+What this does not protect against: someone who knows the passphrase, or
+who holds a device that is already signed in, can type anything into a
+session, including approving a permission prompt or asking Claude to run a
+command. Treat the passphrase as you would a shell login. crr does not
+inspect or filter what is typed.
+
+To turn it off: `session_input = false` removes typing and keeps the two
+reads; `session_view = false` removes all three endpoints (the reads then
+answer `404` and the input `503`). Both apply on a dashboard restart.
+
 ## What crr does *not* do
 
 - It does not open any inbound port beyond the loopback dashboard.
 - It does not phone home, and has **zero runtime dependencies** (stdlib-only
   server, dependency-free shell shims) — the supply-chain surface is the
   Python standard library.
-- It does not read or transmit your conversation content anywhere; the
-  last-prompt line is rendered locally into your own dashboard only.
+- It does not send your conversation content to any third party. It does
+  serve it to whoever can use your own dashboard: the last-prompt line on
+  each card, and (unless `session_view = false`) a session's conversation
+  and terminal text, as described above.
 
 ## Reporting a vulnerability
 

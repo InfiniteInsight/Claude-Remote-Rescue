@@ -100,6 +100,25 @@ under that name. Two things to know:
   off (the picker then says new sessions are off on this machine). See
   [SECURITY.md](SECURITY.md).
 
+**Terminal and Chat** (dashboard service endpoints; the page's views are
+built on them). For a session crr holds in tmux, the dashboard service can
+return the text on its terminal (`GET /api/pane`), return its conversation
+as messages with tool calls reduced to one-line markers (`GET /api/chat`),
+and type into it (`POST /api/pane-input`: a message, and keys such as
+Enter, Escape, the arrows and Ctrl-C). Two things to know:
+
+- **Typing needs the dashboard login.** A dashboard you opened with
+  "Continue without login" can read a session and cannot type into one.
+  Set a passphrase in Settings and sign in first. Typing into a session is
+  the same as sitting at its terminal, so this is the one feature where
+  being on your tailnet is not enough.
+- **What it exposes, and the switches.** Anyone who can use the dashboard
+  can read the terminal text and the conversation of your tmux-held
+  sessions. `session_input = false` turns typing off; `session_view =
+  false` turns all three endpoints off. A session that is not held in tmux
+  (one running in a terminal tab) has a conversation to read and no pane
+  to show or type into. See [SECURITY.md](SECURITY.md).
+
 ![Discoverable sessions, each with Adopt and Take over](docs/screenshots/discovery.png)
 
 **Discovery** surfaces `claude` transcripts on disk that crr never tracked.
