@@ -20,6 +20,15 @@ Work described here is on branch `claude/crr-expired-login-mobile-r23of2`.
   reviewed, reverted or cherry-picked issue by issue.
 - **To reverse:** ask for a pull request, or for the commits to be split
   onto branches.
+- **Update, after the owner replied** ("You may interact with GitHub as you
+  need ... make as many [branches] as you need"): still one integration
+  branch with one commit per issue, but now with **one draft pull request**
+  from it to `main`. Reason: the pull request runs CI on every push,
+  including the macOS runner this session has no other way to reach. One
+  pull request, not one per issue, because parallel per-issue pull requests
+  would all conflict on the same two lines (`PAGE_VERSION` and
+  `CONFIG_DEFAULTS_VERSION`). I will not merge it; that stays with the
+  owner.
 
 ## D2. Closing and commenting on GitHub issues
 
@@ -32,6 +41,12 @@ Work described here is on branch `claude/crr-expired-login-mobile-r23of2`.
   at the end of this file.
 - **To reverse:** say so and I will close the listed issues with a comment
   pointing at the commit.
+- **Update, after the owner replied** (GitHub interaction allowed): the
+  pull request body carries `Closes #N` for each issue it fixes, so merging
+  it closes them. An issue that turns out to be fixed on `main` already is
+  closed now, with one comment naming the test that proves it. New issues
+  are filed only where the repo's own rules need one: a feature with no
+  issue, and each debt the pull request leaves behind.
 
 ## D3. Typing into a session from the dashboard
 
@@ -45,6 +60,8 @@ Work described here is on branch `claude/crr-expired-login-mobile-r23of2`.
   host, so a second factor beyond "is on the tailnet" is warranted. The
   login is currently optional.
 - **To reverse:** one config default.
+- **Confirmed by the owner:** "To chat you should definitely have password
+  login enabled."
 
 ## D4. Order of work, and what is left out
 
