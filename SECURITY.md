@@ -205,6 +205,22 @@ dashboard service can already do in a shell:
   not need the dashboard login: with the login switched off, anyone who can
   reach the dashboard can create empty folders wherever the service user
   can write.
+- **Remembering pinned folders.** `POST /api/pins` takes exactly `op`
+  (`pin` or `unpin`) and `path`, one folder per request, and keeps an
+  ordered list of absolute paths in `pinned_folders.json` in crr's state
+  directory. `GET /api/dirs` returns the list as `pinned`.
+  - The only file it writes is that one, in crr's own state directory. A
+    pin is a remembered path: pinning creates, opens and changes nothing
+    at the path itself.
+  - `pin` refuses anything that is not an absolute path to a directory the
+    service user can enter, and stops at `new_session_pin_cap` (20) pins,
+    so the file cannot be grown without limit.
+  - A pinned folder that has since been deleted stays in the list, marked
+    as missing, until you unpin it. What the list reveals is therefore
+    whether each pinned path is a directory, which the listing above
+    already answers for any path.
+  - A file crr cannot read (damaged, or written by a later version) is
+    reported as unreadable and is never overwritten.
 
 All of these requests go through the Host allowlist and the dashboard login
 like every other route, and each POST needs the JSON content type. Folder and
@@ -218,7 +234,7 @@ your phone cannot by itself make an untrusted folder trusted.
 
 If you do not want this surface, set `new_session = false` in
 `config.toml` and restart the dashboard: `/api/dirs` then answers `404` and
-`/api/new-session` and `/api/mkdir` answer `503`.
+`/api/new-session`, `/api/mkdir` and `/api/pins` answer `503`.
 
 ## What crr does *not* do
 

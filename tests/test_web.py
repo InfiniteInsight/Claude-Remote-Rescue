@@ -66,6 +66,7 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
             machines_provider=None, reauth_provider=None, reauth_code_provider=None,
             tunnel_provider=None, tunnel_writer=None, tunnel_action_provider=None,
             dirs_provider=None, new_session_provider=None, mkdir_provider=None,
+            pins_provider=None,
             query="", auth_enabled=False, auth_check=None, setup_mode=False,
             login_provider=None,
             logout_provider=None, dashboard_auth_provider=None, bootstrap_state=None):
@@ -94,6 +95,7 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
         dirs_provider=dirs_provider,
         new_session_provider=new_session_provider,
         mkdir_provider=mkdir_provider,
+        pins_provider=pins_provider,
         query=query,
         allowed_hosts=ALLOWED,
         allowed_suffixes=SUFFIXES,
@@ -3047,7 +3049,10 @@ def test_expired_auth_badge_names_its_source():
 def _dirs_body(path="/home/u"):
     return {"contract": contracts.DIRS_CONTRACT_VERSION, "path": path, "parent": "/home",
             "home": "/home/u", "entries": [{"name": "p", "path": path + "/p"}],
-            "hidden": False, "truncated": False, "trusted": None, "suggested": []}
+            "hidden": False, "truncated": False, "trusted": None, "suggested": [],
+            "pinned": [{"path": "/home/u/p", "exists": True}], "pinned_degraded": False,
+            "limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": 0},
+            "prompt": "login-required"}
 
 
 def test_dirs_route_passes_path_and_hidden_to_the_provider():
@@ -3335,6 +3340,84 @@ def test_mkdir_post_is_behind_the_host_allowlist_and_the_login_gate():
 def test_mkdir_is_not_a_get():
     assert _handle("GET", "/api/mkdir",
                    mkdir_provider=lambda parent, name: (True, "x", False)).status == 404
+
+
+# --- POST /api/pins (pin / unpin a folder) -----------------------------------
+
+def _pins_post(body, provider=None, ctype="application/json", **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    headers.update(kw.pop("headers", {}))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/pins", body=raw, headers=headers,
+                   pins_provider=provider, **kw)
+
+
+@pytest.mark.parametrize("op", ["pin", "unpin"])
+def test_pins_post_passes_op_and_path_and_answers_with_the_action_envelope(op):
+    seen = []
+
+    def provider(got_op, path):
+        seen.append((got_op, path))
+        return True, f"{got_op}ned /home/u/p", False
+
+    r = _pins_post({"op": op, "path": "/home/u/p"}, provider)
+    assert r.status == 200
+    assert seen == [(op, "/home/u/p")]
+    contracts.validate_action_result(json.loads(r.body))
+
+
+def test_pins_post_reports_a_refusal_as_409():
+    r = _pins_post({"op": "pin", "path": "/nope"},
+                   lambda op, path: (False, "pin: /nope is not a directory", False))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is False
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"op": "pin"},
+    {"path": "/home/u"},
+    {"op": "toggle", "path": "/home/u"},
+    {"op": "clear", "path": "/home/u"},
+    {"op": "pin", "path": ""},
+    {"op": "pin", "path": 5},
+    {"op": "pin", "path": ["/home/u"]},
+    {"op": "pin", "path": "/home/u", "index": 0},
+    {"op": "set", "dirs": ["/etc"]},               # the list is never replaced wholesale
+])
+def test_pins_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _pins_post(body, lambda op, path: called.append(path) or (True, "x", False))
+    assert r.status == 400
+    assert called == []
+
+
+def test_pins_post_requires_a_json_content_type():
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _pins_post({"op": "pin", "path": "/home/u"},
+                       lambda op, path: called.append(path), ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+def test_pins_post_without_a_provider_is_503():
+    assert _pins_post({"op": "pin", "path": "/home/u"}).status == 503
+
+
+def test_pins_post_is_behind_the_host_allowlist_and_the_login_gate():
+    called = []
+    provider = lambda op, path: called.append(path) or (True, "x", False)  # noqa: E731
+    body = {"op": "pin", "path": "/home/u"}
+    assert _pins_post(body, provider, host="evil.com").status == 403
+    assert _pins_post(body, provider, auth_enabled=True,
+                      auth_check=lambda _c: False).status == 401
+    assert _pins_post(body, provider, setup_mode=True).status == 401
+    assert called == []
 
 
 def test_page_has_a_new_session_button_in_the_header_beside_settings():

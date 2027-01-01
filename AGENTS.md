@@ -90,7 +90,7 @@ the declaration codifies what the code already does.
   version constant in `crr/core/contracts.py` carries a per-version ledger
   comment saying what that bump changed; `tests/test_version_ledger.py` fails on a hole.
   **Dashboard-managed stores** — `exclusions.json`, `settings.json`,
-  `bridge_kicks.json` in the state dir — are read back by later crr builds
+  `bridge_kicks.json`, `pinned_folders.json` in the state dir — are read back by later crr builds
   and so need the same treatment; see #36.
 - **Golden baseline:** `planned` — contract validators currently serve as
   behavioral pins; no frozen derived-output baseline yet.

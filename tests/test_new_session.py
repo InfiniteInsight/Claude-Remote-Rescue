@@ -112,10 +112,15 @@ _TREE = {
 }
 
 
+_DIR_LIMITS = {"prompt_max_bytes": 8000, "max_live": 8, "live": 0}
+
+
 def _browse(path, **kw):
     kw.setdefault("home", "/home/u")
     kw.setdefault("show_hidden", False)
     kw.setdefault("cap", 500)
+    kw.setdefault("limits", _DIR_LIMITS)
+    kw.setdefault("prompt", "login-required")
     return new_session.browse(FakeBrowser(_TREE, denied={"/root"}), path, **kw)
 
 
@@ -182,7 +187,8 @@ def test_browse_reports_the_home_directory_for_a_shortcut():
 def test_browse_caps_the_listing_and_says_so():
     tree = {"/big": [f"d{i:03d}" for i in range(30)]}
     out = new_session.browse(FakeBrowser(tree), "/big", home="/big",
-                             show_hidden=False, cap=10)
+                             show_hidden=False, cap=10, limits=_DIR_LIMITS,
+                             prompt="login-required")
     assert len(out["entries"]) == 10
     assert out["truncated"] is True
     # The cap keeps the FIRST names in sort order, not an arbitrary ten.
@@ -222,11 +228,29 @@ def test_browse_passes_suggestions_through():
     contracts.validate_dirs_payload(out)
 
 
+def test_browse_carries_the_pins_the_limits_and_the_prompt_state():
+    pinned = [{"path": "/home/u/projects/crr", "exists": True},
+              {"path": "/home/u/gone", "exists": False},
+              {"path": "/mnt/flaky", "exists": None}]
+    limits = {"prompt_max_bytes": 4000, "max_live": 3, "live": None}
+    out = _browse("/home/u", pinned=pinned, pinned_degraded=True, limits=limits,
+                  prompt="available")
+    contracts.validate_dirs_payload(out)
+    assert out["contract"] == 2
+    assert out["pinned"] == pinned and out["pinned_degraded"] is True
+    assert out["limits"] == limits
+    assert out["prompt"] == "available"
+    # Nothing to say about pins is an empty list, not a missing key.
+    bare = _browse("/home/u")
+    assert bare["pinned"] == [] and bare["pinned_degraded"] is False
+
+
 def test_browse_drops_names_that_could_not_be_a_single_path_component():
     # An adapter bug or a hostile filesystem must not smuggle a separator
     # into a "name" the page will send back as a path.
     tree = {"/x": ["ok", "a/b", "", "..", "."]}
-    out = new_session.browse(FakeBrowser(tree), "/x", home="/x", show_hidden=True, cap=50)
+    out = new_session.browse(FakeBrowser(tree), "/x", home="/x", show_hidden=True, cap=50,
+                             limits=_DIR_LIMITS, prompt="login-required")
     assert [e["name"] for e in out["entries"]] == ["ok"]
 
 

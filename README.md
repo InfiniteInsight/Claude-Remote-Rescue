@@ -114,6 +114,11 @@ page's controls for these are still to come, and each is described in
 - **A new folder.** `POST /api/mkdir` with `{"parent", "name"}` creates one
   folder inside a folder that exists: no missing parents, nothing
   overwritten, and a name that is a single plain component.
+- **Pinned folders.** `POST /api/pins` with `{"op": "pin" | "unpin",
+  "path"}` keeps your own short list of folders (up to
+  `new_session_pin_cap`, 20) on the host, so it is the same on every
+  device. `GET /api/dirs` returns it as `pinned`; a pinned folder that has
+  been deleted stays listed, marked missing, until you unpin it.
 
 ![Discoverable sessions, each with Adopt and Take over](docs/screenshots/discovery.png)
 

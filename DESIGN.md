@@ -256,7 +256,6 @@ under the adopted placeholder and the watchdog re-keys it.
   when `web.handle_request` set `logged_in` for that request: the fact is
   set where the session cookie is checked, so it cannot disagree with the
   check that let the request in.
-
 - **Starts are capped by what crr can count for certain.** `start` writes
   `origin: "new-session"` on the journal entry (journal schema v5; older
   entries upgrade to `origin: null`, "no record of how it began"). The
@@ -264,6 +263,18 @@ under the adopted placeholder and the watchdog re-keys it.
   `tmux_session` is in tmux's live list, which `start` has already required
   to be known. The mark is copied with the entry through a re-key, a
   revival and an archive round trip, so a restarted session still counts.
+- **Pins are a store, and the listing carries the picker's other facts.**
+  `crr.core.pins` keeps `pinned_folders.json` (`PINS_STORE_VERSION`) the
+  way `exclusions.json` is kept: atomic write, read whole or not at all,
+  and a file it cannot understand is "degraded" and never written over.
+  The store only remembers paths; `pins.listing` asks the
+  `DirectoryBrowser` port about each one every time, so `exists` is
+  True / False / None and a vanished folder stays listed. `/api/dirs` v2
+  returns `pinned` and `pinned_degraded`, and with them `limits`
+  (`prompt_max_bytes`, `max_live`, `live`, where `live` is null when tmux
+  could not say) and `prompt` (`available` or `login-required`), so the
+  page can offer each extra, or say why not, from the one request it
+  already makes.
 - **New folder is one `mkdir`.** `new_session.make_folder` checks the
   parent through the `DirectoryBrowser` port (True only: "could not tell"
   refuses), checks the name with `clean_name` (one component, returned

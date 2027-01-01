@@ -262,13 +262,16 @@ def _dirs_payload(**over):
     base = {"contract": contracts.DIRS_CONTRACT_VERSION, "path": "/home/u",
             "parent": "/home", "home": "/home/u",
             "entries": [{"name": "p", "path": "/home/u/p"}],
-            "hidden": False, "truncated": False, "trusted": None, "suggested": ["/home/u/p"]}
+            "hidden": False, "truncated": False, "trusted": None, "suggested": ["/home/u/p"],
+            "pinned": [{"path": "/home/u/p", "exists": True}], "pinned_degraded": False,
+            "limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": 2},
+            "prompt": "login-required"}
     base.update(over)
     return base
 
 
 def test_dirs_payload_roundtrips():
-    assert contracts.DIRS_CONTRACT_VERSION == 1
+    assert contracts.DIRS_CONTRACT_VERSION == 2
     contracts.validate_dirs_payload(_dirs_payload())
     # The filesystem root has no parent; trust is tri-state.
     contracts.validate_dirs_payload(_dirs_payload(path="/", parent=None))
@@ -276,8 +279,23 @@ def test_dirs_payload_roundtrips():
         contracts.validate_dirs_payload(_dirs_payload(trusted=trusted))
 
 
+def test_dirs_payload_v2_carries_pins_limits_and_the_prompt_state():
+    # A pinned folder's `exists` is tri-state: gone is not "could not tell".
+    for exists in (True, False, None):
+        contracts.validate_dirs_payload(_dirs_payload(
+            pinned=[{"path": "/home/u/p", "exists": exists}]))
+    contracts.validate_dirs_payload(_dirs_payload(pinned=[], pinned_degraded=True))
+    # `live` is null when tmux could not say; 0 is a real limit value ("none").
+    contracts.validate_dirs_payload(_dirs_payload(
+        limits={"prompt_max_bytes": 8000, "max_live": 0, "live": None}))
+    for state in contracts.DIRS_PROMPT_STATES:
+        contracts.validate_dirs_payload(_dirs_payload(prompt=state))
+    assert contracts.DIRS_PROMPT_STATES == ("available", "login-required")
+
+
 @pytest.mark.parametrize("over", [
     {"contract": 99},
+    {"contract": 1},                                   # the shape before pins
     {"path": None},
     {"parent": 5},
     {"truncated": "no"},
@@ -288,6 +306,24 @@ def test_dirs_payload_roundtrips():
     {"entries": [{"name": 1, "path": "/home/u/p"}]},
     {"suggested": [1]},
     {"suggested": "/home/u"},
+    {"pinned": ["/home/u/p"]},                         # a bare path hides the flag
+    {"pinned": [{"path": "/home/u/p"}]},
+    {"pinned": [{"path": "/home/u/p", "exists": "yes"}]},
+    {"pinned": [{"path": 5, "exists": True}]},
+    {"pinned": [{"path": "/home/u/p", "exists": True, "trusted": True}]},
+    {"pinned": None},
+    {"pinned_degraded": None},
+    {"limits": None},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": 8}},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": 2, "extra": 1}},
+    {"limits": {"prompt_max_bytes": "8000", "max_live": 8, "live": 2}},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": True, "live": 2}},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": -1, "live": 2}},
+    {"limits": {"prompt_max_bytes": 0, "max_live": 8, "live": 2}},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": -1}},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": False}},
+    {"prompt": "yes"},
+    {"prompt": True},
 ])
 def test_dirs_payload_rejects_a_wrong_shape(over):
     with pytest.raises(contracts.ContractError):

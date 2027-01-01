@@ -271,6 +271,21 @@ No tag or release has been cut yet. This section describes everything on
     earlier journal version.
   - Config defaults v38 also adds `new_session_max_live`; it applies on a
     dashboard restart (`crr new` reads it each time).
+- **Pinned folders for the New session picker (endpoints).** `POST
+  /api/pins` with `{"op": "pin" | "unpin", "path"}` keeps an ordered list
+  of folders in `pinned_folders.json` in the state directory (store
+  version 1, written atomically), up to `new_session_pin_cap` (20, config
+  defaults v38). The page's controls come separately.
+  - `GET /api/dirs` is now contract v2. It adds `pinned` (each `{path,
+    exists}`; a folder that has been deleted stays listed with `exists:
+    false` so it can be unpinned, and `null` means crr could not tell),
+    `pinned_degraded` (the pin file exists but cannot be read), `limits`
+    (`prompt_max_bytes`, `max_live`, and `live`, which is `null` when tmux
+    cannot say) and `prompt` (`available`, or `login-required` when a
+    first prompt would be refused because the dashboard login is not on).
+  - `pin` refuses a path that is not an existing folder; `unpin` works
+    whether or not the folder still exists.
+  - A pin file crr cannot read is reported and left untouched.
 
 ### Changed
 

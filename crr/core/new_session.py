@@ -108,8 +108,12 @@ def browse(
     home: str,
     show_hidden: bool,
     cap: int,
+    limits: Mapping[str, Any],
+    prompt: str,
     trust: FolderTrust | None = None,
     suggested: Sequence[str] = (),
+    pinned: Sequence[Mapping[str, Any]] = (),
+    pinned_degraded: bool = False,
 ) -> dict[str, Any]:
     """The ``/api/dirs`` body for ``path`` (``home`` when none is given).
 
@@ -119,6 +123,12 @@ def browse(
     ``cap`` in sort order with ``truncated`` set — a typed path still reaches
     the rest. ``trusted`` is the tri-state folder-trust answer for ``path``
     itself (None when there is no source, or the source cannot say).
+
+    The rest is what the picker needs to offer its extras without a second
+    request, passed in by the composition root and carried as given:
+    ``pinned``/``pinned_degraded`` (``pins.listing``), ``limits``
+    (``prompt_max_bytes``, ``max_live``, and ``live`` — None when tmux could
+    not say) and ``prompt`` (a ``contracts.DIRS_PROMPT_STATES`` member).
     """
     target = normalize_dir(path if path else home)
     listing = browser.subdirs(target)
@@ -140,6 +150,10 @@ def browse(
         "truncated": truncated,
         "trusted": trust.trusted(target) if trust is not None else None,
         "suggested": list(suggested),
+        "pinned": [dict(row) for row in pinned],
+        "pinned_degraded": bool(pinned_degraded),
+        "limits": dict(limits),
+        "prompt": prompt,
     }
     contracts.validate_dirs_payload(payload)
     return payload

@@ -245,6 +245,11 @@ SID_ACTIONS = ("retrack", "adopt", "takeover", "autokick-on", "autokick-off",
                "skip-permissions-on", "skip-permissions-off", "restore-host-crash-loop")
 
 
+# The two things POST /api/pins does (crr.core.pins). An allowlist, like
+# ACTIONS: the op is never reflected into a call.
+PIN_OPS = ("pin", "unpin")
+
+
 # Rows per page in the dashboard's discoverable modal (see crr.core.config's
 # `discoverable_page_size` — that DEFAULTS entry is the injectable prior;
 # this constant only supplies the fallback for the query-param parse below).
@@ -315,6 +320,7 @@ def handle_request(
     dirs_provider: Callable[[str, bool], dict[str, Any]] | None = None,
     new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
     mkdir_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
+    pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode: bool = False,
@@ -776,6 +782,30 @@ def handle_request(
             if mkdir_provider is None:
                 return _plain(503, "new sessions unavailable")
             ok, message, degraded = mkdir_provider(data["parent"], data["name"])
+            return _json(200 if ok else 409, _action_result(ok, message, degraded))
+
+        if path == "/api/pins":
+            # Pin or unpin a folder for the picker (crr.core.pins). Same
+            # CSRF posture as /api/mkdir, and off with it (no provider,
+            # 503). The body is EXACTLY {"op": "pin"|"unpin", "path":
+            # "<path>"}: one folder at a time, so a request can never
+            # replace the whole list. The provider owns the path rules and
+            # reports a refusal as ok=False (409). The pins themselves come
+            # back in GET /api/dirs (`pinned`).
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            if not isinstance(data, dict) or set(data) != {"op", "path"} \
+                    or data["op"] not in PIN_OPS \
+                    or not isinstance(data["path"], str) or not data["path"]:
+                return _plain(400, 'expected {"op": "pin"|"unpin", "path": "<absolute path>"}')
+            if pins_provider is None:
+                return _plain(503, "new sessions unavailable")
+            ok, message, degraded = pins_provider(data["op"], data["path"])
             return _json(200 if ok else 409, _action_result(ok, message, degraded))
 
         if path == "/api/reauth":

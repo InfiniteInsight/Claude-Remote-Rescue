@@ -149,7 +149,17 @@ MACHINES_CONTRACT_VERSION = 1
 # part of the contract because both are "the server could not give you the
 # whole truth" answers a consumer must be able to see: a capped listing is
 # not the whole directory, and an unknown trust state is not "trusted".
-DIRS_CONTRACT_VERSION = 1
+# v2 adds what the picker's extras need, so the page asks nothing else:
+#    `pinned` (the user's pinned folders, each `{path, exists}` with a
+#    tri-state `exists`: a folder that has gone stays listed so it can be
+#    unpinned, and "could not tell" is not "gone"), `pinned_degraded` (the
+#    pin store exists but could not be read, so an empty `pinned` is not "no
+#    pins"), `limits` (`prompt_max_bytes`, `max_live`, and `live`: how many
+#    sessions started here are running, null when tmux could not say) and
+#    `prompt` (whether a first prompt would be accepted now; see
+#    DIRS_PROMPT_STATES). A v1 consumer would show a picker with no pins and
+#    no idea that a prompt needs the login.
+DIRS_CONTRACT_VERSION = 2
 # The Settings modal's tunnel-provider row (spec 2026-09-08, tunnel slice 2).
 # Brand new: no prior unversioned shape to backfill.
 # v2 adds override_tunnel_name/override_hostname (UX rework 2026-09-09): the
@@ -208,6 +218,13 @@ KICKS_STORE_VERSION = 1
 # v1: dashboard login — optional passphrase auth gate (spec 2026-08-26; see
 # crr.core.dashboard_auth). Brand new store: no prior unversioned shape.
 DASHBOARD_AUTH_STORE_VERSION = 1
+# v1: pinned_folders.json — the New session picker's pinned folders,
+# `{"v", "dirs": [absolute paths, in the order they were pinned]}` (see
+# crr.core.pins). Read back by whichever crr is installed later, so a file
+# this build does not understand is refused whole (the picker shows no pins
+# and says the store is unreadable) and is never overwritten. Brand new: no
+# prior unversioned shape.
+PINS_STORE_VERSION = 1
 # v1: config_overrides.json (#161) — the crr-owned overlay of settings
 # changes, layered over the user's hand-owned config.toml (which crr never
 # writes). Brand new: no prior unversioned shape.
@@ -803,9 +820,16 @@ MACHINE_ROW_KEYS = ("name", "url", "online", "is_self", "os")
 MACHINES_PAYLOAD_KEYS = ("contract", "machines")
 DIRS_PAYLOAD_KEYS = (
     "contract", "path", "parent", "home", "entries", "hidden", "truncated",
-    "trusted", "suggested",
+    "trusted", "suggested", "pinned", "pinned_degraded", "limits", "prompt",
 )
 DIR_ENTRY_KEYS = ("name", "path")
+DIR_PIN_KEYS = ("path", "exists")
+DIRS_LIMIT_KEYS = ("prompt_max_bytes", "max_live", "live")
+# Whether `POST /api/new-session` would accept a first prompt right now.
+# "login-required": the dashboard login is not on (no passphrase set, or
+# login pending or switched off), so a prompt would be refused; the picker
+# shows why instead of a box that fails on submit.
+DIRS_PROMPT_STATES = ("available", "login-required")
 TUNNEL_PAYLOAD_KEYS = (
     "contract", "provider", "origin", "override", "config_default",
     "cloudflare_tunnel_name", "cloudflare_hostname",
@@ -1145,6 +1169,27 @@ def validate_dirs_payload(payload: Any) -> None:
     _require_type(payload["suggested"], list, "/api/dirs 'suggested'")
     for item in payload["suggested"]:
         _require_type(item, str, "/api/dirs 'suggested' item")
+    _require_type(payload["pinned"], list, "/api/dirs 'pinned'")
+    for row in payload["pinned"]:
+        row = _require_mapping(row, "/api/dirs pinned folder")
+        _require_exact_keys(row, DIR_PIN_KEYS, "/api/dirs pinned folder")
+        _require_type(row["path"], str, "/api/dirs pinned folder 'path'")
+        if row["exists"] is not None:
+            _require_type(row["exists"], bool, "/api/dirs pinned folder 'exists'")
+    _require_type(payload["pinned_degraded"], bool, "/api/dirs 'pinned_degraded'")
+    limits = _require_mapping(payload["limits"], "/api/dirs 'limits'")
+    _require_exact_keys(limits, DIRS_LIMIT_KEYS, "/api/dirs 'limits'")
+    _require_type(limits["prompt_max_bytes"], int, "/api/dirs 'limits.prompt_max_bytes'")
+    if limits["prompt_max_bytes"] < 1:
+        raise ContractError("/api/dirs 'limits.prompt_max_bytes' must be >= 1")
+    _require_type(limits["max_live"], int, "/api/dirs 'limits.max_live'")
+    if limits["max_live"] < 0:
+        raise ContractError("/api/dirs 'limits.max_live' must be >= 0")
+    if limits["live"] is not None:
+        _require_type(limits["live"], int, "/api/dirs 'limits.live'")
+        if limits["live"] < 0:
+            raise ContractError("/api/dirs 'limits.live' must be >= 0")
+    _require_enum(payload["prompt"], DIRS_PROMPT_STATES, "/api/dirs 'prompt'")
 
 
 # --------------------------------------------------------------------------

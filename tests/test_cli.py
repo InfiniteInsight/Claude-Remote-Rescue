@@ -10754,9 +10754,35 @@ def test_web_new_session_starts_claude_in_the_folder_and_journals_it(tmp_path, m
     assert degraded is False
 
 
+def _enable_login(captured, passphrase="correct horse"):
+    ok, message = captured["dashboard_auth_provider"](
+        {"op": "enable", "passphrase": passphrase, "confirm": passphrase})
+    assert ok, message
+
+
+@_posix_paths
+def test_web_new_session_provider_itself_refuses_a_prompt_while_the_login_is_off(
+        tmp_path, monkeypatch):
+    # The route already refuses (it sees the request's cookie). The provider
+    # checks the store again, so a prompt cannot start a session by any path
+    # into it while there is no passphrase.
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+    ok, message, _degraded = captured["new_session_provider"](proj, "hello")
+    assert not ok and "login" in message
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert not captured["new_session_provider"](proj, "hello")[0]
+    assert fake.new_session_calls == [] and sleeps == []
+    assert JournalStore(sd).scan().entries == []
+    # Without a prompt nothing changes.
+    assert captured["new_session_provider"](proj)[0]
+    assert captured["new_session_provider"](proj, None)[0]
+
+
 @_posix_paths
 def test_web_new_session_hands_the_first_prompt_to_claude_and_keeps_no_copy(tmp_path, monkeypatch):
     captured, fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    _enable_login(captured)
     proj = str(home / "projects" / "crr")
     prompt = 'fix "the" bug; $(touch pwned) marker-5599\nthen stop'
     ok, message, _degraded = captured["new_session_provider"](proj, prompt)
@@ -10775,6 +10801,7 @@ def test_web_new_session_hands_the_first_prompt_to_claude_and_keeps_no_copy(tmp_
 @_posix_paths
 def test_web_new_session_refuses_a_prompt_claude_would_read_as_a_flag(tmp_path, monkeypatch):
     captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    _enable_login(captured)
     for prompt in ("--dangerously-skip-permissions", "-p hello", "x" * 8001):
         ok, message, _degraded = captured["new_session_provider"](
             str(home / "projects" / "crr"), prompt)
@@ -10787,6 +10814,7 @@ def test_web_new_session_refuses_a_prompt_claude_would_read_as_a_flag(tmp_path, 
 def test_web_new_session_prompt_limit_is_the_configured_prior(tmp_path, monkeypatch):
     captured, fake, home, _sd, _sleeps = _new_session_web(
         monkeypatch, tmp_path, overrides={"new_session_prompt_max_bytes": 12})
+    _enable_login(captured)
     proj = str(home / "projects" / "crr")
     ok, message, _degraded = captured["new_session_provider"](proj, "thirteen chrs")
     assert not ok and "12" in message
@@ -10947,6 +10975,173 @@ def test_cmd_new_counts_against_the_same_limit(tmp_path, monkeypatch, capsys):
     assert cli.main(["new", str(home / "projects")]) == 2
     assert "new_session_max_live" in capsys.readouterr().err
     assert len(fake.new_session_calls) == 1
+
+
+@_posix_paths
+def test_web_pins_are_stored_and_come_back_in_the_listing(tmp_path, monkeypatch):
+    from crr.core import pins
+    captured, _fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj, cache = str(home / "projects" / "crr"), str(home / ".cache")
+    assert captured["dirs_provider"]("", False)["pinned"] == []
+    assert captured["pins_provider"]("pin", proj) == (True, f"pinned {proj}", False)
+    assert captured["pins_provider"]("pin", cache + "/")[0]
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["pinned"] == [{"path": proj, "exists": True}, {"path": cache, "exists": True}]
+    assert out["pinned_degraded"] is False
+    assert json.loads((sd / pins.FILENAME).read_text()) == {
+        "v": contracts.PINS_STORE_VERSION, "dirs": [proj, cache]}
+    # Pins are the same whichever folder is being listed.
+    assert captured["dirs_provider"](proj, False)["pinned"] == out["pinned"]
+
+
+@_posix_paths
+def test_web_a_pinned_folder_that_is_deleted_stays_listed_until_unpinned(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    doomed = home / "projects" / "doomed"
+    doomed.mkdir()
+    assert captured["pins_provider"]("pin", str(doomed))[0]
+    doomed.rmdir()
+    assert captured["dirs_provider"]("", False)["pinned"] == [
+        {"path": str(doomed), "exists": False}]
+    ok, message, _degraded = captured["pins_provider"]("unpin", str(doomed))
+    assert ok and "unpinned" in message
+    assert captured["dirs_provider"]("", False)["pinned"] == []
+
+
+@_posix_paths
+def test_web_pin_refuses_what_is_not_a_folder_and_stops_at_the_cap(tmp_path, monkeypatch):
+    captured, _fake, home, sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_pin_cap": 1})
+    (home / "file.txt").write_text("x")
+    for bad in (str(home / "nope"), str(home / "file.txt"), "relative", "~"):
+        assert not captured["pins_provider"]("pin", bad)[0]
+    assert not (sd / "pinned_folders.json").exists()
+    assert captured["pins_provider"]("pin", str(home / "projects"))[0]
+    ok, message, _degraded = captured["pins_provider"]("pin", str(home / ".cache"))
+    assert not ok and "new_session_pin_cap" in message
+
+
+@_posix_paths
+def test_web_an_unreadable_pin_file_is_reported_and_left_alone(tmp_path, monkeypatch):
+    captured, _fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    (sd / "pinned_folders.json").write_text("{not json")
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["pinned"] == [] and out["pinned_degraded"] is True
+    ok, message, _degraded = captured["pins_provider"]("pin", str(home / "projects"))
+    assert not ok and "pinned_folders.json" in message
+    assert (sd / "pinned_folders.json").read_text() == "{not json"
+
+
+@_posix_paths
+def test_web_dirs_payload_reports_the_limits_and_the_live_count(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path,
+        overrides={"new_session_max_live": 3, "new_session_prompt_max_bytes": 1234})
+    out = captured["dirs_provider"]("", False)
+    assert out["limits"] == {"prompt_max_bytes": 1234, "max_live": 3, "live": 0}
+    assert captured["new_session_provider"](str(home / "projects" / "crr"))[0]
+    assert captured["dirs_provider"]("", False)["limits"]["live"] == 1
+    # tmux cannot say what is live: the count is unknown, never zero.
+    fake.list_sessions = lambda: None
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["limits"]["live"] is None
+
+
+@_posix_paths
+def test_web_dirs_payload_says_whether_a_prompt_would_be_accepted(tmp_path, monkeypatch):
+    # Pending, dismissed and "no passphrase" all mean a prompt is refused;
+    # only a set passphrase with the login on means it is accepted.
+    captured, _fake, _home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    assert captured["dirs_provider"]("", False)["prompt"] == "login-required"   # pending
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert captured["dirs_provider"]("", False)["prompt"] == "login-required"   # dismissed
+    assert captured["dashboard_auth_provider"](
+        {"op": "enable", "passphrase": "correct horse", "confirm": "correct horse"})[0]
+    assert captured["dirs_provider"]("", False)["prompt"] == "available"
+    assert captured["dashboard_auth_provider"]({"op": "disable", "current": "correct horse"})[0]
+    assert captured["dirs_provider"]("", False)["prompt"] == "login-required"   # switched off
+
+
+@_posix_paths
+def test_web_pins_are_off_with_new_session(tmp_path, monkeypatch):
+    captured, _fake, _home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session": False})
+    assert captured["pins_provider"] is None
+
+
+# --- _login_enabled_with_passphrase: "is the dashboard login ENABLED?" ------
+
+def _auth_store(tmp_path):
+    from crr.core import dashboard_auth
+    return dashboard_auth.DashboardAuthStore(tmp_path)
+
+
+def test_login_is_not_on_for_a_fresh_install(tmp_path):
+    assert cli._login_enabled_with_passphrase(_auth_store(tmp_path)) is False        # pending
+
+
+def test_login_is_not_on_when_the_setup_prompt_was_dismissed(tmp_path):
+    store = _auth_store(tmp_path)
+    store.dismiss_bootstrap()
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+def test_login_is_on_with_a_set_passphrase_and_the_login_enabled(tmp_path):
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    assert cli._login_enabled_with_passphrase(store) is True
+    store.change("correct horse", "battery staple", "battery staple")
+    assert cli._login_enabled_with_passphrase(store) is True
+
+
+def test_login_is_not_on_after_it_is_disabled(tmp_path):
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    store.disable("correct horse")
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+@pytest.mark.parametrize("content", [
+    "{not json",
+    json.dumps({"v": 99, "login_enabled": True, "passphrase_hash": "aa",
+                "passphrase_salt": "bb", "signing_secret": "cc"}),
+    "[]",
+])
+def test_login_is_not_on_when_the_store_is_corrupt(tmp_path, content):
+    # The gate is shut while the store is corrupt and nobody can log in, so
+    # nothing that needs a logged-in user may be offered.
+    from crr.core import dashboard_auth
+    (tmp_path / dashboard_auth.FILENAME).write_text(content)
+    assert cli._login_enabled_with_passphrase(_auth_store(tmp_path)) is False
+
+
+@pytest.mark.parametrize("missing", ["passphrase_hash", "passphrase_salt", "signing_secret"])
+def test_login_is_not_on_when_the_flag_is_set_but_there_is_nothing_to_log_in_with(
+        tmp_path, missing):
+    # A hand-edited file that says "enabled" with no passphrase behind it:
+    # the flag alone must not count.
+    from crr.core import dashboard_auth
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    path = tmp_path / dashboard_auth.FILENAME
+    data = json.loads(path.read_text())
+    del data[missing]
+    path.write_text(json.dumps(data))
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+def test_login_is_not_on_when_the_signing_secret_is_not_hex(tmp_path):
+    from crr.core import dashboard_auth
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    path = tmp_path / dashboard_auth.FILENAME
+    data = json.loads(path.read_text())
+    data["signing_secret"] = "not hex"
+    path.write_text(json.dumps(data))
+    assert cli._login_enabled_with_passphrase(store) is False
 
 
 @_posix_paths
