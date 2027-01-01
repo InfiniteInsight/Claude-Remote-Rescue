@@ -10,9 +10,11 @@ elevated after a confirmation.
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from crr.adapters import tab_spawn_windows
 from crr.adapters._proc import run_capture as _run
 from crr.core.holder_hold import BOOT_MATCH_TOLERANCE_SECONDS
 
@@ -243,6 +245,37 @@ def parse_epoch(text: str) -> float | None:
         return None
 
 
+# Where Windows keeps its own PowerShell, relative to the drive it is
+# installed on (C: on nearly every host, but not by rule).
+_SYSTEM_POWERSHELL_GLOB = "*/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+
+
+def powershell_exe() -> str:
+    """``powershell.exe`` as an argv[0] that does not depend on the caller's PATH.
+
+    PATH first, which is the normal answer and leaves every caller that
+    works today exactly as it was. The fallback is for a PATH without the
+    Windows directories (``env -i``, or a non-interactive context that never
+    got the interop PATH), where the bare name cannot be exec'd and the boot
+    read degraded to ``unknown`` for no reason a user could see (#85): the
+    same program sits at a fixed place under the Windows drive's mount.
+    Found the way ``tab_spawn_windows.wt_path`` finds wt.exe, under the same
+    mount root.
+
+    Never None: with nothing found it is the bare name, whose failed exec
+    ``read_facts`` already reports as an honest all-``None``.
+    """
+    found = shutil.which("powershell.exe")
+    if found:
+        return found
+    try:
+        for candidate in sorted(tab_spawn_windows.MNT_ROOT.glob(_SYSTEM_POWERSHELL_GLOB)):
+            return str(candidate)
+    except OSError:
+        pass
+    return "powershell.exe"
+
+
 def facts_command() -> list[str]:
     """Unelevated, READ-ONLY PowerShell that prints four lines:
 
@@ -293,7 +326,7 @@ def facts_command() -> list[str]:
         "-Name AutoAdminLogon -ErrorAction SilentlyContinue; "
         "if ($wl -and $wl.AutoAdminLogon -eq '1') { '1' } else { '0' }"
     )
-    return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]
+    return [powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", script]
 
 
 def _parse_flag(line: str) -> bool | None:

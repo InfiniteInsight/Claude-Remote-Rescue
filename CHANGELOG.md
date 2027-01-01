@@ -266,6 +266,15 @@ No tag or release has been cut yet. This section describes everything on
   reads the host's journal at all (it failed on that 1 GB journal and passed
   in CI): it fakes `journalctl` at the adapter boundary and fails if the real
   command is run.
+- `crr reachable-at-boot` no longer reads "unknown — could not read the boot
+  timestamps" just because `powershell.exe` is not on PATH (#85). The WSL
+  boot read named it bare, so a PATH without the Windows directories
+  (`env -i`, some non-interactive contexts) could not run it. It still uses
+  the one on PATH when there is one; otherwise it looks for
+  `Windows/System32/WindowsPowerShell/v1.0/powershell.exe` under each drive
+  mounted in `/mnt`. `crr holder`, which reads the same boot time, gains the
+  same lookup. Found nowhere, the read is "unknown" as before. Checked with
+  unit tests only, not on a Windows host.
 - `crr deploy` decides whether restarting crr-web is safe from the unit
   systemd has loaded, as `crr service stop` does (#181). It read the unit
   file, which can say `KillMode=process` while the loaded unit is still the
