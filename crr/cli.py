@@ -65,6 +65,7 @@ from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
 from crr.core import artifact_stamp, revive_path, terminal_reopen
 from crr.core import new_session
+from crr.core import pane
 from crr.core import service as service_core
 from crr.core.service import UnitState
 from crr.core import diagnostics as diag_core
@@ -5328,6 +5329,7 @@ def make_web_handler(
     tunnel_action_provider: Callable[[str], dict] | None = None,
     dirs_provider: Callable[[str, bool], dict] | None = None,
     new_session_provider: Callable[[str], tuple[bool, str, bool]] | None = None,
+    pane_provider: Callable[[int], dict] | None = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode_fn: Callable[[], bool] | None = None,
@@ -5348,6 +5350,8 @@ def make_web_handler(
     longpress_ms: int | None = None,
     longpress_move_px: int | None = None,
     git_short: str = "",
+    session_view_poll_seconds: int | None = None,
+    session_view: bool | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Build an http.server handler bound to the given dependencies.
 
@@ -5405,6 +5409,7 @@ def make_web_handler(
                 tunnel_action_provider=tunnel_action_provider,
                 dirs_provider=dirs_provider,
                 new_session_provider=new_session_provider,
+                pane_provider=pane_provider,
                 auth_enabled=auth_enabled and auth_check is not None,
                 auth_check=auth_check,
                 # web.handle_request's gate checks auth_enabled first (elif
@@ -5431,6 +5436,8 @@ def make_web_handler(
                 longpress_ms=longpress_ms,
                 longpress_move_px=longpress_move_px,
                 git_short=git_short,
+                session_view_poll_seconds=session_view_poll_seconds,
+                session_view=session_view,
             )
             self.send_response(resp.status)
             for key, value in resp.headers.items():
@@ -6383,6 +6390,32 @@ def _cmd_web(args: argparse.Namespace) -> int:
     # read directory names nor start anything new.
     new_session_on = config.get("new_session")
 
+    # --- Terminal and Chat views (crr.core.pane, crr.core.chat) -------------
+    # Lazy endpoints, never on the sessions poll. No mutation_lock: they read
+    # the journal and tmux, and typing changes nothing crr stores.
+    def _session_input_flags() -> dict:
+        # Re-read per request, like auth_enabled_fn: enabling or disabling
+        # the login takes effect on the very next call. `login_enabled` is
+        # the strict reading (passphrase_login_active): undecided, opted
+        # out and corrupt are all False.
+        return {
+            "input_enabled": config.get("session_input"),
+            "login_enabled": auth_store.passphrase_login_active(),
+            "input_max_chars": config.get("session_input_max_chars"),
+        }
+
+    def pane_provider(pid: int) -> dict:
+        return pane.read(
+            store, tmux_spawner, pid,
+            scrollback_lines=config.get("session_pane_scrollback_lines"),
+            max_chars=config.get("session_pane_max_chars"),
+            **_session_input_flags(),
+        )
+
+    # `session_view = false` removes the whole surface: with no provider the
+    # reads are a 404 and the input a 503.
+    session_view_on = config.get("session_view")
+
     def recall_provider(query: str, sid: str | None) -> dict:
         # Lazy GET (never the poll path): print-only transcript search, the
         # dashboard surface of `crr recall`. sid -> that one session; no sid ->
@@ -6439,6 +6472,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         tunnel_action_provider=tunnel_action_provider,
         dirs_provider=dirs_provider if new_session_on else None,
         new_session_provider=new_session_provider if new_session_on else None,
+        pane_provider=pane_provider if session_view_on else None,
         # Fail-closed on a corrupt store (spec 2026-08-26 revision): the
         # gate must activate even though `login_enabled()` itself stays
         # False on corrupt (see dashboard_auth.DashboardAuthStore._read).
@@ -6472,6 +6506,8 @@ def _cmd_web(args: argparse.Namespace) -> int:
         longpress_ms=config.get("longpress_ms"),
         longpress_move_px=config.get("longpress_move_px"),
         git_short=_git_short(),
+        session_view_poll_seconds=config.get("session_view_poll_seconds"),
+        session_view=session_view_on,
     )
 
     # Snapshot the page template NOW ([lesson: template/code skew]) — a lazy

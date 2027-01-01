@@ -136,6 +136,27 @@ class DashboardAuthStore:
     def login_enabled(self) -> bool:
         return bool(self._read().get("login_enabled", False))
 
+    def passphrase_login_active(self) -> bool:
+        """True only when the login is ENABLED in full: the flag is exactly
+        ``True`` AND the passphrase hash, its salt and a usable signing
+        secret are all stored.
+
+        Stricter than ``login_enabled()`` on purpose. That accessor answers
+        "should the gate be up?", where any truthy value must count. This
+        one answers "is every request reaching the dashboard known to come
+        from someone who typed the passphrase?", which is what typing into a
+        session requires (crr.core.pane). Undecided, opted out, disabled and
+        corrupt all read False: ``_read()`` returns ``{}`` for a corrupt
+        store, so nothing here can come from a file that failed its checks.
+        """
+        data = self._read()
+        if data.get("login_enabled") is not True:
+            return False
+        for key in ("passphrase_hash", "passphrase_salt"):
+            if not isinstance(data.get(key), str) or not data[key]:
+                return False
+        return bool(self.signing_secret())
+
     def bootstrap_dismissed(self) -> bool:
         return bool(self._read().get("bootstrap_dismissed", False))
 

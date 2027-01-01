@@ -58,6 +58,11 @@ _REAUTH_SUCCESS_MS_PLACEHOLDER = "@REAUTH_SUCCESS_MS@"
 _LONGPRESS_MS_PLACEHOLDER = "@LONGPRESS_MS@"
 _LONGPRESS_MOVE_PX_PLACEHOLDER = "@LONGPRESS_MOVE_PX@"
 _GIT_SHORT_PLACEHOLDER = "@GIT_SHORT@"
+# The Terminal and Chat views (crr.core.pane / crr.core.chat): how often an
+# open view refreshes, and whether the surface is on at all (so the page can
+# leave the buttons out instead of offering a 404).
+_SESSION_VIEW_POLL_MS_PLACEHOLDER = "@SESSION_VIEW_POLL_MS@"
+_SESSION_VIEW_PLACEHOLDER = "@SESSION_VIEW@"
 _SCRIPT_RE = re.compile(r"<script\b[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 
 
@@ -126,6 +131,8 @@ def render_page(
     longpress_move_px: int | None = None,
     zombie_strikes: int | None = None,
     git_short: str = "",
+    session_view_poll_seconds: int | None = None,
+    session_view: bool | None = None,
 ) -> str:
     """Serve-time substitution of version + configured intervals into the page."""
     poll = cfg.DEFAULTS["dashboard_poll_seconds"] if poll_seconds is None else poll_seconds
@@ -158,6 +165,12 @@ def render_page(
         cfg.DEFAULTS["longpress_move_px"] if longpress_move_px is None else longpress_move_px
     )
     strikes_max = cfg.DEFAULTS["zombie_strikes"] if zombie_strikes is None else zombie_strikes
+    view_poll = (
+        cfg.DEFAULTS["session_view_poll_seconds"]
+        if session_view_poll_seconds is None
+        else session_view_poll_seconds
+    )
+    view_on = cfg.DEFAULTS["session_view"] if session_view is None else session_view
     return (
         load_page()
         .replace(_VERSION_PLACEHOLDER, str(version))
@@ -174,6 +187,8 @@ def render_page(
         .replace(_LONGPRESS_MS_PLACEHOLDER, str(int(longpress)))
         .replace(_LONGPRESS_MOVE_PX_PLACEHOLDER, str(int(longpress_px)))
         .replace(_GIT_SHORT_PLACEHOLDER, git_short)
+        .replace(_SESSION_VIEW_POLL_MS_PLACEHOLDER, str(int(view_poll) * 1000))
+        .replace(_SESSION_VIEW_PLACEHOLDER, "true" if view_on else "false")
     )
 
 
@@ -264,6 +279,20 @@ def _positive_int(raw: str, default: int) -> int:
     return value if value >= 0 else default
 
 
+# A journal pid in a query string: ASCII digits only (``str.isdigit`` and
+# ``int()`` both accept other scripts' digits), no sign, no leading zero, and
+# short enough to be a pid.
+_PID_RE = re.compile(r"[1-9][0-9]{0,11}")
+
+
+def _query_pid(params: Mapping[str, list[str]]) -> int | None:
+    """The ``pid`` query parameter as a positive int, or None if it is not
+    one. Unlike the paging parameters there is no default to fall back to:
+    a view of "some session" is not a thing."""
+    raw = params.get("pid", [""])[0]
+    return int(raw) if _PID_RE.fullmatch(raw) else None
+
+
 def _plain(status: int, text: str) -> Response:
     return _resp(status, "text/plain; charset=utf-8", text.encode("utf-8"))
 
@@ -314,6 +343,7 @@ def handle_request(
     tunnel_action_provider: Callable[[str], dict[str, Any]] | None = None,
     dirs_provider: Callable[[str, bool], dict[str, Any]] | None = None,
     new_session_provider: Callable[[str], tuple[bool, str, bool]] | None = None,
+    pane_provider: Callable[[int], dict[str, Any]] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode: bool = False,
@@ -338,6 +368,8 @@ def handle_request(
     longpress_move_px: int | None = None,
     zombie_strikes: int | None = None,
     git_short: str = "",
+    session_view_poll_seconds: int | None = None,
+    session_view: bool | None = None,
 ) -> Response:
     # Host allowlist first — before any routing or work (DNS-rebinding defense).
     if not host_allowed(_header(headers, "Host"), allowed_hosts, allowed_suffixes):
@@ -397,6 +429,8 @@ def handle_request(
                 longpress_ms=longpress_ms,
                 longpress_move_px=longpress_move_px,
                 git_short=git_short,
+                session_view_poll_seconds=session_view_poll_seconds,
+                session_view=session_view,
             )
             return _resp(200, "text/html; charset=utf-8", page.encode("utf-8"))
         if path == "/api/sessions":
@@ -534,6 +568,21 @@ def handle_request(
                 return _json(200, dirs_provider(raw_path, show_hidden))
             except new_session.PathError as exc:
                 return _plain(exc.status, str(exc))
+        if path == "/api/pane":
+            # The Terminal view's read (crr.core.pane): the text of the tmux
+            # pane behind one journal entry. Lazy: a tmux round trip, fetched
+            # only while a view is open, never on the poll path. No provider
+            # means the surface is off (`session_view = false`): 404, like
+            # every other unwired panel.
+            # The ONLY thing taken from the request is the pid, as an int.
+            # Which tmux session that is comes from crr's own journal; no
+            # parameter can name one.
+            if pane_provider is None:
+                return _plain(404, "not found")
+            pid = _query_pid(parse_qs(query))
+            if pid is None:
+                return _plain(400, "pane: pid must be a positive integer")
+            return _json(200, pane_provider(pid))
         if path == "/manifest.webmanifest":
             # Web app manifest: install prompt metadata (name, icons,
             # standalone display). Pure/static — no provider needed.

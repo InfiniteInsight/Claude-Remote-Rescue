@@ -142,6 +142,12 @@ MACHINES_CONTRACT_VERSION = 1
 # whole truth" answers a consumer must be able to see: a capped listing is
 # not the whole directory, and an unknown trust state is not "trusted".
 DIRS_CONTRACT_VERSION = 1
+# The Terminal view's pane read (`GET /api/pane`).
+# v1: brand new, no prior shape. `state` keeps "tmux could not say"
+# (`unknown`) apart from "confirmed ended" (`gone`), `truncated` says the
+# text was capped, and `input` says whether this dashboard may type at all,
+# so a page can explain a refusal before the user meets it.
+PANE_CONTRACT_VERSION = 1
 # The Settings modal's tunnel-provider row (spec 2026-09-08, tunnel slice 2).
 # Brand new: no prior unversioned shape to backfill.
 # v2 adds override_tunnel_name/override_hostname (UX rework 2026-09-09): the
@@ -798,6 +804,13 @@ DIRS_PAYLOAD_KEYS = (
     "trusted", "suggested",
 )
 DIR_ENTRY_KEYS = ("name", "path")
+PANE_PAYLOAD_KEYS = (
+    "contract", "pid", "session_id", "tmux_session", "state", "detail",
+    "text", "truncated", "cols", "rows",
+    "input", "input_detail", "input_max_chars", "keys",
+)
+PANE_STATES = ("ok", "not-in-tmux", "gone", "unknown")
+PANE_INPUT_STATES = ("allowed", "login-required", "disabled")
 TUNNEL_PAYLOAD_KEYS = (
     "contract", "provider", "origin", "override", "config_default",
     "cloudflare_tunnel_name", "cloudflare_hostname",
@@ -1137,6 +1150,50 @@ def validate_dirs_payload(payload: Any) -> None:
     _require_type(payload["suggested"], list, "/api/dirs 'suggested'")
     for item in payload["suggested"]:
         _require_type(item, str, "/api/dirs 'suggested' item")
+
+
+def _require_pid(value: Any, what: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ContractError(f"{what} must be a positive integer, got {value!r}")
+
+
+def _require_input_fields(payload: Mapping[str, Any], what: str) -> None:
+    """The typing-policy fields the pane and chat payloads share."""
+    _require_enum(payload["input"], PANE_INPUT_STATES, f"{what} 'input'")
+    _require_type(payload["input_detail"], str, f"{what} 'input_detail'")
+    # A refusal always says why; an allowed input has nothing to explain.
+    if (payload["input"] == "allowed") != (payload["input_detail"] == ""):
+        raise ContractError(f"{what} 'input_detail' must be empty exactly when input is allowed")
+    _require_pid(payload["input_max_chars"], f"{what} 'input_max_chars'")
+
+
+def validate_pane_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid /api/pane body."""
+    what = "/api/pane"
+    payload = _require_mapping(payload, f"{what} payload")
+    _require_exact_keys(payload, PANE_PAYLOAD_KEYS, f"{what} payload")
+    _require_contract(payload, PANE_CONTRACT_VERSION, what)
+    _require_pid(payload["pid"], f"{what} 'pid'")
+    for key in ("session_id", "tmux_session"):
+        if payload[key] is not None:
+            _require_type(payload[key], str, f"{what} '{key}'")
+    _require_enum(payload["state"], PANE_STATES, f"{what} 'state'")
+    _require_type(payload["detail"], str, f"{what} 'detail'")
+    _require_type(payload["text"], str, f"{what} 'text'")
+    _require_type(payload["truncated"], bool, f"{what} 'truncated'")
+    for key in ("cols", "rows"):
+        if payload[key] is not None:
+            _require_pid(payload[key], f"{what} '{key}'")
+    if payload["state"] != "ok":
+        # Only a confirmed-live pane has text, and every other state says why.
+        if payload["text"] or payload["truncated"]:
+            raise ContractError(f"{what} carries pane text in state {payload['state']!r}")
+        if not payload["detail"]:
+            raise ContractError(f"{what} state {payload['state']!r} needs a 'detail'")
+    _require_input_fields(payload, what)
+    _require_type(payload["keys"], list, f"{what} 'keys'")
+    for key in payload["keys"]:
+        _require_type(key, str, f"{what} 'keys' item")
 
 
 # --------------------------------------------------------------------------

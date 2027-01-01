@@ -141,7 +141,17 @@ from crr.core import contracts
 # activity for this long is given up: its tmux pane is closed and a new one
 # can start. Before it, one abandoned flow refused every later attempt for
 # the life of the web process. 0 turns the timeout off)
-CONFIG_DEFAULTS_VERSION = 33
+# v34: (reserved by a parallel branch; its entry replaces this line at merge)
+# v35: (reserved by a parallel branch; its entry replaces this line at merge)
+# v36: (reserved by a parallel branch; its entry replaces this line at merge)
+# v37: added session_view / session_input / session_input_max_chars /
+# session_input_key_delay_seconds / session_pane_scrollback_lines /
+# session_pane_max_chars / session_view_poll_seconds /
+# session_chat_page_messages / session_chat_message_max_chars /
+# session_chat_tool_summary_chars (the dashboard's Terminal and Chat views:
+# read a tmux-held session's pane and transcript, and type into the pane;
+# see crr.core.pane and crr.core.chat)
+CONFIG_DEFAULTS_VERSION = 37
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -322,6 +332,42 @@ DEFAULTS: dict[str, Any] = {
     # one second catches that without making every start feel slow. 0 skips
     # the check.
     "new_session_settle_seconds": 1.0,
+    # Terminal and Chat views (crr.core.pane, crr.core.chat): see a session
+    # crr holds in tmux, and type into it, from the dashboard.
+    # `session_view` is the switch for the whole surface. False removes the
+    # pane read, the chat read AND the input endpoint: nothing is typed into
+    # a session the dashboard is not allowed to show.
+    "session_view": True,
+    # `session_input` is the switch for typing alone. Typing ALSO needs the
+    # dashboard login to be enabled, whatever this says: that requirement is
+    # not a setting. False leaves the two views read-only.
+    "session_input": True,
+    # Longest text one input request may carry, in characters. A long prompt
+    # pasted on a phone fits; a megabyte posted by mistake does not.
+    "session_input_max_chars": 10000,
+    # When one request carries text AND a key (the chat composer's "send" is
+    # text then Enter), crr pauses this long between the two, so the program
+    # in the pane has taken the text in before the key arrives. 0 = no pause.
+    "session_input_key_delay_seconds": 0.3,
+    # Lines of tmux history returned above the pane's visible screen, so a
+    # prompt's lead-up can be scrolled to. 0 = the visible screen only.
+    "session_pane_scrollback_lines": 200,
+    # Cap on the pane text one read returns, in characters; the newest text
+    # is kept and the payload says `truncated` when this cut it.
+    "session_pane_max_chars": 20000,
+    # How often the page refreshes an open Terminal or Chat view. Each
+    # refresh is one or two tmux calls (and, for Chat, a read of what the
+    # transcript gained), only while a view is open.
+    "session_view_poll_seconds": 2,
+    # Chat: messages per response. A longer stretch is fetched in further
+    # requests (the payload says `more`, and carries an `earlier` cursor).
+    "session_chat_page_messages": 50,
+    # Chat: cap on one message's text, in characters; the message is marked
+    # `truncated` when cut. A pasted log can be megabytes.
+    "session_chat_message_max_chars": 8000,
+    # Chat: a tool call is shown as its name and one line of what it was
+    # asked to do, never its full input or its result. This caps that line.
+    "session_chat_tool_summary_chars": 160,
     # Dropped-Remote-Control watchdog (spec 2026-08-09, Phases 1-3). Detects
     # a session whose mobile Remote Control link has gone down, by reading
     # Claude Code's OWN per-process `bridgeSessionId` state file — see
@@ -510,6 +556,16 @@ APPLY_RULES: dict[str, str] = {
     "new_session_dir_cap": "restart-web",
     "new_session_suggest_cap": "restart-web",
     "new_session_settle_seconds": "restart-web",
+    "session_view": "restart-web",
+    "session_input": "restart-web",
+    "session_input_max_chars": "restart-web",
+    "session_input_key_delay_seconds": "restart-web",
+    "session_pane_scrollback_lines": "restart-web",
+    "session_pane_max_chars": "restart-web",
+    "session_view_poll_seconds": "restart-web",
+    "session_chat_page_messages": "restart-web",
+    "session_chat_message_max_chars": "restart-web",
+    "session_chat_tool_summary_chars": "restart-web",
     "remote_control_watch": "restart-web",
     "launcher_tag": "restart-web",
     "reauth_success_display_ms": "restart-web",
@@ -648,6 +704,15 @@ BOUNDS: dict[str, Bounds] = {
     "new_session_dir_cap": _count(),
     "new_session_suggest_cap": _count(zero_ok=True),            # 0 = offer no recent folders
     "new_session_settle_seconds": _float_seconds(zero_ok=True), # 0 = skip the check
+    # Terminal and Chat views. A cap of 0 shows (or accepts) nothing.
+    "session_input_max_chars": _count(),
+    "session_input_key_delay_seconds": _float_seconds(zero_ok=True),  # 0 = no pause
+    "session_pane_scrollback_lines": _count(zero_ok=True),            # 0 = screen only
+    "session_pane_max_chars": _count(),
+    "session_view_poll_seconds": _seconds(),         # the page polls; 0 is a busy loop
+    "session_chat_page_messages": _count(),
+    "session_chat_message_max_chars": _count(),
+    "session_chat_tool_summary_chars": _count(),
     "rescue_prompt_timeout_seconds": _seconds(),     # rescue_auto_open skips the prompt
     # 0 = never give up on an abandoned reauth (#94).
     "reauth_timeout_seconds": _seconds(zero_ok=True),

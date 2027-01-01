@@ -121,7 +121,10 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # new_session_settle_seconds (the dashboard's "New session" folder picker).
     # v33 (2027-01-01): reauth_timeout_seconds (#94 — a dashboard reauth
     # nobody finishes is given up after this long).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 33
+    # v34-v36: held by parallel branches.
+    # v37 (2027-01-01): the session_* keys (the dashboard's Terminal and
+    # Chat views; see tests/test_session_config.py).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 37
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
     assert cfg.APPLY_RULES["logs_default_lines"] == "live"
