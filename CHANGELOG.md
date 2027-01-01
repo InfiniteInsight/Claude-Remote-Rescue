@@ -811,6 +811,11 @@ No tag or release has been cut yet. This section describes everything on
   process by its command line only, so a card for one of these conversations
   says "running elsewhere" without offering Take over, and Take over on a
   Discoverable row says to exit it in its own terminal.
+- An archived session whose claude is still alive is no longer revived into a
+  second copy, however that claude was started (#103). The watchdog asks the
+  running processes (see #160 above) instead of storing claude's pid in the
+  journal, so nothing in the journal changes and older entries behave the
+  same. A claude that is gone, or one crr cannot identify, still revives.
 
 ### Security
 

@@ -87,6 +87,24 @@ Support/crr` (macOS). Writes are tmp-file+rename. Entries are created by
 the shim at shell start, updated on cwd change / preexec, deleted by the
 shim's exit hook.
 
+**[lesson: ask, don't store]** (#103) The `claude` field holds no pid for the
+claude process, on purpose. The request was for one, so the reviver could tell
+"claude is still alive" from "claude already exited" before reviving an
+archived entry. Three things ruled a stored pid out. The shims don't have it:
+all three run claude as a foreground `command claude`, and a shell only
+reports the pid of a background job (`$!`, fish's `$last_pid`). Getting it
+means backgrounding claude or wrapping it in an exec, and the repair loop,
+kick and close all rest on how claude is launched today. A stored pid also
+goes stale the moment it is written, so it needs the same pid-reuse guard as
+any live reading, with less to go on. And a dead pid does not answer the
+question that was asked: a claude that exited cleanly and one that died with
+its terminal are both gone by the time the reviver looks, so "dead" can never
+skip a revival. The half a pid can answer is "still alive, so don't start a
+second copy", and that is answered live, for every entry and archive record
+with no schema change, by `running_sessions` (#160): which live claude holds
+which conversation. Alive holds the revival back. Dead and "cannot tell"
+revive, as they always did.
+
 **[lesson: PATH poisoning]** ccresume's registration silently died in
 exactly the shells it existed to track because the hook ran before PATH
 gained its dependencies. Shims must therefore invoke `crr` by absolute

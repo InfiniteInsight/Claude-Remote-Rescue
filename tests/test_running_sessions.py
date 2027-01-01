@@ -250,3 +250,90 @@ def test_a_matching_start_time_holds_a_claude_the_command_check_would_miss(
                 procStart=process_probe._proc_start_ticks(proc.pid))
     assert cli.main(["revive"]) == 0
     assert fake_tmux.created == []
+
+
+# --- #103: an archived session, and whether its claude is still alive ---------
+#
+# #103 asked for claude's pid in the journal entry, so the reviver could tell
+# "claude is still alive" from "claude already exited" for an archived entry.
+# No pid is stored. The shims run claude in the foreground and never learn its
+# pid, and the question is answered live, from the same source as #160: which
+# live claude process holds which conversation. Three answers, as there:
+# alive holds the revival back; dead and "cannot tell" revive, as before.
+
+_ARCHIVED_REVIVABLE = ["shell-exited", "superseded-on-launch", "superseded-on-register"]
+
+
+def _archived(tmp_path, reason, sid=SID):
+    # The journal entry as every crr has written it: no claude pid in it.
+    entry = new_entry(
+        pid=4242, cwd="/home/u/proj", host="tab", shell="zsh",
+        boot_id="an-old-boot-that-cannot-match",
+        now="2026-07-25T12:00:00+00:00", claude=_claude_field(sid))
+    assert "pid" not in entry["claude"]
+    archive = ArchiveStore(tmp_path / "state")
+    archive.archive(entry, reason, "2026-07-25T12:05:00+00:00")
+    return archive
+
+
+def _reasons(archive):
+    return [r["reason"] for r in archive.scan().records]
+
+
+@_POSIX
+@pytest.mark.parametrize("reason", _ARCHIVED_REVIVABLE)
+def test_an_archived_session_whose_claude_is_still_alive_is_not_revived(
+        tmp_path, monkeypatch, capsys, spawn, reason):
+    # The shell went away and its claude did not (disowned, or started by
+    # something that outlived the tab). Reviving would be a second copy.
+    fake_tmux = _sweep_env(tmp_path, monkeypatch)
+    archive = _archived(tmp_path, reason)
+    _state_file(tmp_path / "home", spawn("claude").pid, SID)
+
+    assert cli.main(["revive"]) == 0
+    assert fake_tmux.created == []
+    assert "left alone, conversation already running" in capsys.readouterr().out
+    # Nothing is written for it: same record, same reason, no strike.
+    assert _reasons(archive) == [reason]
+    assert archive.scan().records[0]["entry"]["revive_strikes"] == 0
+
+
+@_POSIX
+@pytest.mark.parametrize("reason", _ARCHIVED_REVIVABLE)
+def test_an_archived_session_whose_claude_is_confirmed_dead_is_revived(
+        tmp_path, monkeypatch, spawn, reason):
+    # Dead is what a revival is FOR: a claude that died with its terminal and
+    # one that exited cleanly are both gone by now, and a pid cannot tell
+    # them apart. So dead never skips a revival.
+    fake_tmux = _sweep_env(tmp_path, monkeypatch)
+    _archived(tmp_path, reason)
+    proc = spawn("claude")
+    _state_file(tmp_path / "home", proc.pid, SID)
+    proc.kill()
+    proc.wait()
+
+    assert cli.main(["revive"]) == 0
+    assert [name for name, _cwd, _argv in fake_tmux.created] == [f"crr-{SID}"]
+
+
+@_POSIX
+@pytest.mark.parametrize("reason", _ARCHIVED_REVIVABLE)
+def test_an_archived_session_whose_claude_cannot_be_identified_is_revived(
+        tmp_path, monkeypatch, spawn, reason):
+    # The recorded pid is alive as something that is not claude, with no
+    # start time to compare. Unknown keeps the fail-safe: revive.
+    fake_tmux = _sweep_env(tmp_path, monkeypatch)
+    _archived(tmp_path, reason)
+    _state_file(tmp_path / "home", spawn("sleep").pid, SID)
+
+    assert cli.main(["revive"]) == 0
+    assert len(fake_tmux.created) == 1
+
+
+@_POSIX
+def test_an_archived_session_nothing_is_known_about_is_revived(tmp_path, monkeypatch):
+    # No state file at all: an older Claude Code, or one cleaned up since.
+    fake_tmux = _sweep_env(tmp_path, monkeypatch)
+    _archived(tmp_path, "shell-exited")
+    assert cli.main(["revive"]) == 0
+    assert len(fake_tmux.created) == 1
