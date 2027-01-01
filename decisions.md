@@ -226,6 +226,37 @@ Work described here is on branch `claude/crr-expired-login-mobile-r23of2`.
   Remote caps at 3; the default here will be higher and is recorded when
   the work lands).
 
+## D14. Tray app: Logs and Settings tabs (#161 step 3, #188)
+
+- **`crr service restart` did not exist.** Options: add it to crr, or have
+  the tray call `systemctl` itself. Picked: added to crr
+  (`crr service restart --service web|awake`, with the same KillMode
+  guard as `stop`). The tray must not re-implement crr.
+- **Should a restart button start a service you stopped?** Picked: no. It
+  skips and says so, because starting it would undo your Stop.
+  "Reinstall and restart" does start crr, as Repair does.
+- **Status line wording:** now `· N running elsewhere or in conflict`,
+  replacing `· N need attention`. Easy to change if you prefer other
+  words.
+- **Logs tab:** re-reads the last 200 lines every 3 seconds, not a live
+  follow.
+- **Read-only rows:** settings baked in by the Windows installer, and the
+  `wsl_repair_*` keys (which need `crr wsl-repair --install`, not a
+  restart), show crr's own note and no button.
+- **#188 boxes not done, on purpose:** the duplicated-logic refactor (not
+  contained), dashboard-load backoff, browser-open rate limit, tooltip
+  length, synchronous `persistBounds`, the app version `0.0.0` (a release
+  decision), and one flaky test that did not reproduce.
+- **#188 box that needs you:** the holder file's `v: true`. crr's Python
+  accepts a boolean where a version number belongs; the tray rejects it.
+  My recommendation is that the tray is right and the Python side should
+  reject it too. Left as is for now.
+- **Found at merge and being fixed:** the tray was written against the
+  range format its plan assumed (`[min, max]`); crr serves
+  `{min, max, zero_ok}`. The tray is being corrected to the real format.
+- **Not verified, and cannot be here:** anything in real Electron or on
+  Windows. `tray/OPERATOR-VERIFY.md` has checks 37-57 for the new tabs.
+
 ---
 
 ## Issues that look done (for the owner to close)
