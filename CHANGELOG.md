@@ -505,6 +505,16 @@ No tag or release has been cut yet. This section describes everything on
   (warn as soon as one live session reads unknown) and `1` (never warn).
   `crr doctor` reads it on every run, so a change needs no restart. It
   changes the warning only, not what autokick restarts.
+- **A golden baseline for the session cards** (#41; for people changing crr,
+  nothing changes for users). A frozen, made-up journal plus the answer of
+  every live probe is turned into `/api/sessions` payloads by the real code
+  and compared with a pinned copy (`tests/test_golden_sessions.py`,
+  `tests/golden/`). The versioned contracts catch a changed shape; this
+  catches a changed value: moving `context_tight_fraction`, a model's context
+  window, the login's "expiring" window or the rule behind a badge now fails a
+  test that names the cards that changed. A deliberate change is recorded
+  with `python tests/test_golden_sessions.py --regenerate` and a line in
+  `GOLDEN_PINS` saying which input moved.
 
 ### Changed
 
