@@ -239,6 +239,18 @@ No tag or release has been cut yet. This section describes everything on
   the command to run. Neither tab ever boots a stopped WSL on its own: each
   log refresh and each settings load first checks, afresh, that the distro is
   running and no `crr holder` hold is in place.
+- `crr doctor` has a `revival claude` line (#169): whether a revived session
+  runs the same `claude` as the shell you ran doctor from. It resolves
+  `claude` on the PATH a revival gets (the installed `crr-revive.service`'s
+  `Environment=PATH`, or the launchd agent's on macOS, plus the captured
+  interactive dirs) and on your shell's PATH, and compares the files they
+  resolve to, so `~/.local/bin/claude` as a symlink to the same binary is not
+  a difference. When they differ it names both and the fix
+  (`crr systemd --install`, then `systemctl --user restart crr-web`). No
+  `claude` on the revival PATH is a `WARN`; no readable unit PATH, or no
+  `claude` on your shell's PATH to compare with, reads `unkn`. Neither binary
+  is run. Nothing noticed this before: a host installed before #165, or one
+  where Claude Code moved, kept reviving into the old binary.
 
 ### Changed
 

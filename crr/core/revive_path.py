@@ -124,3 +124,53 @@ def dirs_from_store(raw: Any) -> list[str] | None:
     if not isinstance(raw.get("captured_at"), str):
         return None
     return clean_dirs(path)
+
+
+# `crr doctor`'s label for the check below (#169).
+CLAUDE_CHECK_LABEL = "revival claude"
+
+
+def claude_check(
+    *, path_known: bool, revival: str | None, shell: str | None, same: bool,
+    unit: str, install: str, then: str,
+) -> tuple[bool | None, str]:
+    """Does a revival run the ``claude`` the owner's shell runs? (#169)
+
+    Returns ``(ok, detail)`` for doctor's renderer. ``ok`` is tri-state:
+    True for the same binary, False for a difference or no ``claude`` at
+    all, None when there is nothing to compare.
+
+    ``path_known``: the installed unit gave a PATH to resolve on. ``revival``
+    and ``shell``: the ``claude`` each PATH finds, as text to show (the
+    caller appends the real path when the name is a symlink), or None for
+    none. ``same``: the two are one file, decided by the caller on resolved
+    paths, so two names for one binary are not a difference. ``unit``,
+    ``install`` and ``then`` name the unit that was read, the command that
+    rewrites it, and the command to run after that (``""`` for none).
+
+    A revival that finds no ``claude`` is a failure whatever the shell
+    finds: its session exits at once. A shell that finds none is different.
+    The unit may be right, and the install command is left out on purpose,
+    because run from that shell it would bake in a PATH with no ``claude``.
+    """
+    fix = f"run `{install}`" + (f", then `{then}`" if then else "")
+    if not path_known:
+        return None, (
+            f"no PATH to read from {unit} (not installed, or it sets none), "
+            "so a revival runs whatever claude its caller's PATH finds")
+    if revival is None:
+        where = (f"this shell runs {shell} — {fix}" if shell is not None else
+                 f"this shell finds none either — install Claude Code, then {fix}")
+        return False, (
+            f"no claude on the PATH {unit} gives revivals, so a revived "
+            f"session exits at once; {where}")
+    if shell is None:
+        return None, (
+            f"revivals run {revival}; this shell's PATH has no claude to "
+            "compare it with (run crr doctor from the shell you start claude in)")
+    if same:
+        return True, (f"revivals run {revival}, the same claude as this shell"
+                      + ("" if shell == revival else f" ({shell})"))
+    return False, (
+        f"revivals run {revival}, but this shell runs {shell} — if this "
+        f"shell's is the one you want, {fix}")

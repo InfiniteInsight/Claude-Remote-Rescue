@@ -385,6 +385,17 @@ def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
     a Windows one included, can shadow it. No unit, no capture, or one this
     build cannot read: the unit's PATH alone, or the caller's, as before.
     """
+    return tmux.RealTmux(config.get("interop_timeout_seconds"),
+                         spawn_path=_revival_spawn_path())
+
+
+def _revival_spawn_path() -> str | None:
+    """The PATH `_real_tmux` gives a new session, or None for the caller's.
+
+    Read from the installed unit FILE each time it is asked, never from the
+    unit systemd has loaded: the file is what a revival acts on. `crr doctor`
+    judges this same string (`_revival_claude_check`, #169).
+    """
     system = platform.system()
     if system == "Linux":
         spawn_path = systemd.installed_revive_path(Path.home())
@@ -395,7 +406,60 @@ def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
     if spawn_path is not None:
         spawn_path = revive_path.compose_revive_path(
             spawn_path, interactive_path.read(state_dir.state_dir()))
-    return tmux.RealTmux(config.get("interop_timeout_seconds"), spawn_path=spawn_path)
+    return spawn_path
+
+
+def _claude_shown(found: str) -> str:
+    """``found`` for a doctor line, with the file it resolves to when it is
+    a symlink (`~/.local/bin/claude` usually is)."""
+    real = os.path.realpath(found)
+    return found if real == found else f"{found} -> {real}"
+
+
+def _revival_claude_check() -> tuple[bool | None, str] | None:
+    """doctor's `revival claude` line (#169): does a revival run the same
+    `claude` as this shell? None where crr installs no unit with a PATH.
+
+    Nothing else notices a difference. `crr deploy` rewrites no unit, so a
+    host installed before #165 fixed the PATH order, or one where Claude Code
+    moved, keeps reviving into the old binary.
+
+    Judged on the unit FILE, unlike `_web_kill_mode` (#181), which reads the
+    unit systemd has loaded. Each reads what the action it guards acts on: a
+    stop or restart acts on the loaded unit, and a revival reads
+    `Environment=PATH` back from the file (`_revival_spawn_path`, #189),
+    whatever process starts it. The PATH is the whole one a revival gets,
+    captured dirs included (#205).
+
+    Compared as resolved files, so two names for one binary are the same
+    claude. Neither binary is run.
+    """
+    system = platform.system()
+    if system == "Linux":
+        adapter, unit = systemd, systemd.SERVICE_NAME
+        install, then = "crr systemd --install", _RESTART_WEB
+    elif system == "Darwin":
+        adapter, unit = launchd, launchd.REVIVE_PLIST
+        install, then = "crr launchd --install", ""
+    else:
+        return None
+    spawn_path = _revival_spawn_path()
+    revival = adapter.first_on_path("claude", spawn_path) if spawn_path else None
+    shell = shutil.which("claude")
+    same = False
+    if revival is not None and shell is not None:
+        same = os.path.realpath(revival) == os.path.realpath(shell)
+        if not same:
+            try:
+                same = os.path.samefile(revival, shell)  # hard links
+            except OSError:
+                same = False
+    return revive_path.claude_check(
+        path_known=spawn_path is not None,
+        revival=None if revival is None else _claude_shown(revival),
+        shell=None if shell is None else _claude_shown(shell),
+        same=same, unit=unit, install=install, then=then,
+    )
 
 
 def _live_tmux_sessions(config: cfg.Config) -> set[str] | None:
@@ -2594,6 +2658,11 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
                 enabled = "unknown"
         _check(f"unit {unit}", installed,
                f"{'enabled: ' + enabled if installed else 'not installed — run crr systemd --install'}")
+    # Which claude a revival runs, against this shell's (#169). Here because
+    # it reads the unit the lines above only count as installed.
+    claude_verdict = _revival_claude_check()
+    if claude_verdict is not None:
+        _check(revive_path.CLAUDE_CHECK_LABEL, *claude_verdict)
     # 2026-09-08: logind silently skipped linger at boot and every user
     # service above was down for three days. The system-level fallback unit
     # is what makes the next such boot survivable — doctor names its absence
