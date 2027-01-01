@@ -1174,11 +1174,16 @@ def test_page_take_over_shows_progress_and_stays_disabled_across_polls():
     assert "Taking over" in page
 
 
-def test_page_version_is_90():
-    """v90: a Chat button on each card opens the session view: a Chat tab
+def test_page_version_is_91():
+    """v91: the New session picker gains its extras: an optional first prompt
+    (or the login reason in its place), the running count against the
+    session limit, New folder, Clone and pinned folders, all driven by the
+    one /api/dirs answer. tests/test_picker_page.py covers their behaviour.
+    The Terminal view's input hint is shortened to fit a phone.
+    (v90: a Chat button on each card opens the session view: a Chat tab
     (the conversation, from /api/chat) and a Terminal tab (the pane, from
     /api/pane), typing through /api/pane-input only while the server's last
-    answer allows it. tests/test_session_view_page.py covers its behaviour.
+    answer allows it. tests/test_session_view_page.py covers its behaviour.)
     (v89: the Show dropdown filters by each card state, every option carrying
     its count, and a card shows the Claude Code version its running
     process reports (`claude_version`, sessions v22).)
@@ -1309,7 +1314,7 @@ def test_page_version_is_90():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 90
+    assert web.PAGE_VERSION == 91
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
@@ -3606,9 +3611,19 @@ def test_page_has_a_folder_picker_wired_to_both_new_session_endpoints():
     script = _new_session_script(page)
     assert '"/api/dirs?path="' in script and "encodeURIComponent" in script
     assert '"/api/new-session"' in script
-    # The folder is the only thing the page sends: no flags ride along.
-    assert "JSON.stringify({ cwd: cwd })" in script
+    # The folder, and a first prompt when there is one, are the only things
+    # the page sends: no flags ride along (tests/test_picker_page.py posts
+    # both forms and reads the bodies).
+    start = script[script.index("function nsStart()"):]
+    start = start[:start.index("\n}\n")]
+    assert "var body = { cwd: cwd };" in start
+    assert "if (prompt !== null) body.prompt = prompt;" in start
+    assert start.count("body.") == 1
+    assert 'nsPost("/api/new-session", body)' in start
     assert '"Content-Type": "application/json"' in script
+    # The three endpoints behind the extras.
+    for route in ('"/api/mkdir"', '"/api/clone"', '"/api/pins"'):
+        assert route in script, route
 
 
 def test_folder_picker_renders_untrusted_names_as_text_only():

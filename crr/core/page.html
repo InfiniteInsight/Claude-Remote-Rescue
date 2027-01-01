@@ -449,24 +449,38 @@
     background: #12161d; border: 1px solid #2f3745; border-radius: 12px;
     width: min(760px, 100%); max-height: min(85vh, 900px); display: flex; flex-direction: column;
     box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+    /* On a short screen the rows around the listing can be taller than the
+       box: the box scrolls then, so Start is always reachable. */
+    overflow-y: auto; overscroll-behavior: contain;
   }
-  #ns-head { padding: 12px 16px; border-bottom: 1px solid #262b36; display: flex; gap: 10px; align-items: center; }
+  #ns-box > * { flex-shrink: 0; }
+  /* The title (with Close) and the foot (with Start) stay in view while the
+     rows between them scroll. */
+  #ns-head, #ns-foot { position: sticky; z-index: 1; background: #12161d; }
+  #ns-head { top: 0; padding: 12px 16px; border-bottom: 1px solid #262b36; display: flex; gap: 10px; align-items: center; }
   #ns-head h2 { font-size: 14px; margin: 0; font-weight: 600; flex: 1; }
   #ns-close { font-size: 16px; line-height: 1; padding: 4px 10px; }
   #ns-note { padding: 8px 16px 0; margin: 0; }
-  #ns-recent { padding: 8px 16px 0; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-  #ns-recent .tools-label { font-size: 12px; color: #6b7280; margin-right: 2px; }
+  #ns-recent, #ns-pins { padding: 8px 16px 0; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  #ns-recent .tools-label, #ns-pins .tools-label { font-size: 12px; color: #6b7280; margin-right: 2px; }
   .ns-chip {
     font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px;
     border: 1px solid #2f3745; background: #1c222c; color: #cdd3dd; cursor: pointer;
     max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  /* A pinned folder and its unpin cross stay together when the row wraps. */
+  .ns-pin-group { display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%; }
+  #ns-pins .ns-chip { border-color: #3a4a78; }
+  .ns-pin-missing { color: #8a93a2; border-style: dashed; cursor: default; text-decoration: line-through; }
+  .ns-unpin { padding: 2px 8px; border-radius: 999px; line-height: 1.2; font-size: 14px; }
+  #ns-pins-note { padding: 8px 16px 0; color: #e0a53b; font-size: 12px; line-height: 1.4; }
   #ns-pathbar { padding: 10px 16px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   #ns-path {
     flex: 1 1 200px; min-width: 0; font: inherit; font-family: ui-monospace, monospace; font-size: 13px;
     padding: 6px 10px; border-radius: 6px; border: 1px solid #2f3745; background: #1c222c; color: #cdd3dd;
   }
-  #ns-error { padding: 8px 16px 0; margin: 0; color: #f08b8b; font-size: 12px; }
+  #ns-pin[aria-pressed="true"] { color: #e0c46b; border-color: #5a4d2c; }
+  #ns-error { padding: 8px 16px 0; margin: 0; color: #f08b8b; font-size: 12px; overflow-wrap: anywhere; }
   #ns-warn { padding: 8px 16px 0; margin: 0; color: #e0a53b; font-size: 12px; line-height: 1.4; }
   #ns-list { overflow-y: auto; padding: 6px 16px; flex: 1; min-height: 120px; }
   #ns-list .ev { font-size: 12px; color: #8a93a2; padding: 8px 4px; }
@@ -479,8 +493,66 @@
   .ns-row:last-child { border-bottom: none; }
   .ns-row:hover { background: #171c25; }
   .ns-row::before { content: "\25B8  "; color: #6b7280; }
+  /* New folder and Clone: two buttons that open a one-line form, so the
+     listing keeps its room on a phone until one of them is wanted. */
+  #ns-tools {
+    padding: 8px 16px 0; border-top: 1px solid #262b36; display: flex; gap: 8px;
+    align-items: center; flex-wrap: wrap;
+  }
+  #ns-tools button[aria-expanded="true"] { background: #232b37; border-color: #3a4558; }
+  #ns-clone-why { flex: 1 1 180px; min-width: 0; font-size: 12px; color: #8a93a2; line-height: 1.4; }
+  #ns-mkdir, #ns-clone { padding: 8px 16px 0; }
+  .ns-where {
+    font-size: 12px; color: #8a93a2; margin-bottom: 6px; overflow-wrap: anywhere;
+    font-family: ui-monospace, monospace;
+  }
+  .ns-formrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .ns-field {
+    flex: 1 1 160px; min-width: 0; font: inherit; font-family: ui-monospace, monospace; font-size: 13px;
+    padding: 6px 10px; border-radius: 6px; border: 1px solid #2f3745; background: #1c222c; color: #cdd3dd;
+  }
+  .ns-field:disabled { opacity: .6; }
+  #ns-clone-url { flex: 2 1 240px; }
+  #ns-mkdir-msg { margin-top: 6px; color: #f08b8b; font-size: 12px; overflow-wrap: anywhere; }
+  #ns-clone-status {
+    margin: 8px 16px 0; padding: 8px 10px; border-radius: 6px; border: 1px solid #2f3745;
+    font-size: 12px; line-height: 1.4; color: #cdd3dd; display: flex; gap: 8px; align-items: center;
+  }
+  #ns-clone-status-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  #ns-clone-status.err { color: #f08b8b; border-color: #5a2c2c; }
+  #ns-clone-status.ok { color: #7fe0a0; border-color: #2c5a3a; }
+  #ns-clone-status.busy { color: #e0a53b; border-color: #5a4d2c; }
+  /* The progress mark for a clone: it can run for a minute and a half and
+     there is nothing to count, so it only shows that the page is waiting. */
+  #ns-clone-status.busy::before {
+    content: ""; flex: none; width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid #5a4d2c; border-top-color: #e0a53b; animation: ns-spin 0.9s linear infinite;
+  }
+  @keyframes ns-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { #ns-clone-status.busy::before { animation: none; } }
+  #ns-clone-dismiss { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
+  #ns-prompt-wrap { padding: 8px 16px 0; }
+  #ns-prompt-wrap label { display: block; font-size: 12px; color: #8a93a2; margin-bottom: 4px; }
+  #ns-prompt {
+    display: block; width: 100%; box-sizing: border-box; font: inherit; font-size: 14px;
+    padding: 8px 10px; border-radius: 6px; border: 1px solid #2f3745; background: #1c222c;
+    color: #e6e6e6; resize: vertical; min-height: 44px; max-height: 30vh;
+  }
+  #ns-prompt-count { margin-top: 4px; font-size: 12px; color: #8a93a2; text-align: right; }
+  #ns-prompt-count.over { color: #f08b8b; }
+  #ns-prompt-gate {
+    padding: 8px 16px 0; color: #e0a53b; font-size: 12px; line-height: 1.4;
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  }
+  #ns-prompt-gate-text { flex: 1 1 220px; min-width: 0; }
+  #ns-limit {
+    padding: 8px 16px 0; font-size: 12px; color: #8a93a2; line-height: 1.4;
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+  #ns-limit.full { color: #e0a53b; }
+  #ns-limit-text { flex: 1 1 200px; min-width: 0; }
   #ns-foot {
-    padding: 10px 16px; border-top: 1px solid #262b36; display: flex; gap: 10px;
+    bottom: 0; padding: 10px 16px; margin-top: 10px; border-top: 1px solid #262b36; display: flex; gap: 10px;
     align-items: center; flex-wrap: wrap; font-size: 12px; color: #8a93a2;
   }
   #ns-foot label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
@@ -490,6 +562,12 @@
     background: #14301f; color: #7fe0a0; font-weight: 600;
   }
   #ns-start:hover { background: #1a3d28; }
+  @media (max-width: 640px) {
+    #ns-modal { padding: 8px; }
+    #ns-box { max-height: 100%; }
+    /* Below 16px, iOS zooms the page when a field takes focus. */
+    #ns-prompt, .ns-field { font-size: 16px; }
+  }
   /* Session view: one session's Chat and Terminal (crr.core.chat /
      crr.core.pane). Its own ids, like the folder picker. A centred box on a
      desktop; the whole screen on a phone, where every row counts. */
@@ -797,16 +875,58 @@
       <button id="ns-close" type="button" title="Close">&times;</button>
     </div>
     <div class="note" id="ns-note">Pick a folder on this machine. crr starts a new claude there in tmux, with Remote Control on, so it appears in the Claude app.</div>
+    <div id="ns-pins" hidden></div>
+    <div id="ns-pins-note" hidden></div>
     <div id="ns-recent" hidden></div>
     <div id="ns-pathbar">
       <input id="ns-path" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="/absolute/path" aria-label="Folder path">
       <button id="ns-go" type="button" title="Open the typed path">Go</button>
       <button id="ns-up" type="button" title="Go to the parent folder">&uarr; Up</button>
       <button id="ns-home" type="button" title="Go to your home folder">Home</button>
+      <button id="ns-pin" type="button" aria-pressed="false" title="Pin the folder listed below, so it is one tap away on every device" disabled>&#9734; Pin</button>
     </div>
     <div id="ns-error" role="alert" hidden></div>
     <div id="ns-warn" hidden></div>
     <div id="ns-list"></div>
+    <div id="ns-tools">
+      <button id="ns-mkdir-toggle" type="button" aria-expanded="false" aria-controls="ns-mkdir" title="Create a folder inside the folder listed above">+ New folder</button>
+      <button id="ns-clone-toggle" type="button" aria-expanded="false" aria-controls="ns-clone" title="Clone a git repository into a new folder inside the folder listed above" hidden>Clone a repository</button>
+      <span id="ns-clone-why" hidden></span>
+    </div>
+    <div id="ns-mkdir" hidden>
+      <div class="ns-where" id="ns-mkdir-where"></div>
+      <div class="ns-formrow">
+        <input id="ns-mkdir-name" class="ns-field" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="New folder name" aria-label="Name of the new folder">
+        <button id="ns-mkdir-go" type="button" title="Create this folder and open it">Create</button>
+      </div>
+      <div id="ns-mkdir-msg" role="alert" hidden></div>
+    </div>
+    <div id="ns-clone" hidden>
+      <div class="ns-where" id="ns-clone-where"></div>
+      <div class="ns-formrow">
+        <input id="ns-clone-url" class="ns-field" type="text" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://host/owner/repo.git" aria-label="Address of the repository to clone">
+        <input id="ns-clone-name" class="ns-field" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Folder name (optional)" aria-label="Name for the new folder (optional: the repository's own name is used)">
+        <button id="ns-clone-go" type="button" title="Clone the repository into a new folder and open it">Clone</button>
+      </div>
+    </div>
+    <div id="ns-clone-status" role="status" hidden>
+      <span id="ns-clone-status-text"></span>
+      <button id="ns-clone-open" type="button" title="Go to the cloned folder" hidden>Open folder</button>
+      <button id="ns-clone-dismiss" type="button" title="Dismiss this message" aria-label="Dismiss" hidden>&times;</button>
+    </div>
+    <div id="ns-prompt-wrap" hidden>
+      <label for="ns-prompt">Optional first prompt</label>
+      <textarea id="ns-prompt" rows="2" autocomplete="off" autocapitalize="sentences" spellcheck="true" placeholder="What should Claude start on?" disabled></textarea>
+      <div id="ns-prompt-count" title="The limit is counted in bytes: an accented letter or an emoji takes more than one." hidden></div>
+    </div>
+    <div id="ns-prompt-gate" hidden>
+      <span id="ns-prompt-gate-text"></span>
+      <button id="ns-prompt-settings" type="button" title="Close this window and open Settings, where the dashboard login is set">Open Settings</button>
+    </div>
+    <div id="ns-limit" hidden>
+      <span id="ns-limit-text" title="Sessions started from this dashboard or with crr new that are running now, against the limit (new_session_max_live)"></span>
+      <button id="ns-limit-check" type="button" title="Ask again how many sessions are running" hidden>Check again</button>
+    </div>
     <div id="ns-foot">
       <label title="Also list folders whose name starts with a dot"><input type="checkbox" id="ns-hidden"> Show hidden</label>
       <span id="ns-count"></span>
@@ -850,7 +970,7 @@
     </div>
     <div id="sv-termbar" hidden>
       <div id="sv-linebar">
-        <input id="sv-line" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Type into the terminal (no Enter)" aria-label="Text to type into the terminal, without pressing Enter" disabled>
+        <input id="sv-line" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Type here (no Enter)" aria-label="Text to type into the terminal, without pressing Enter" disabled>
         <button id="sv-type" type="button" title="Type this text into the terminal, exactly as written. It does not press Enter: use the Enter key below." disabled>Type</button>
       </div>
       <div id="sv-keys" role="group" aria-label="Keys to press in the terminal"></div>
@@ -3919,15 +4039,35 @@ document.addEventListener("visibilitychange", function () {
 
 // --- New session: the folder picker ---------------------------------------
 // GET /api/dirs lists one folder's subfolders (never files); POST
-// /api/new-session starts a fresh claude in the chosen one. Folder names and
-// paths are untrusted text from the host's filesystem -> textContent only,
-// exactly like cwd/last_prompt on a card.
+// /api/new-session starts a fresh claude in the chosen one. Around the
+// listing sit the extras the same answer describes: a first prompt, how
+// many sessions are running against the limit, New folder (POST
+// /api/mkdir), Clone (POST /api/clone) and pinned folders (POST /api/pins).
+// Folder names, paths, repository addresses and every message the server
+// sends back (git's own error text among them, part of which a remote
+// server chose) are untrusted text -> textContent only, exactly like
+// cwd/last_prompt on a card.
 // `seq` numbers the listing requests. A reply is used only if nothing newer
 // has happened since it was sent: a later tap, a keystroke in the path box, or
 // Start. Without it a slow listing (a phone on a weak link) could land after
 // the user typed a path and put the OLD folder back in the box — and Start
 // would then open a session somewhere they did not choose.
-var nsState = { path: "", parent: null, home: "", trusted: null, hidden: false, busy: false, seq: 0 };
+// `xseq` does the same for the facts that do not belong to one folder (the
+// pins, the limits, what is on offer): the newest answer wins, and they can
+// be asked again (nsRefresh) without touching the path box or the listing.
+// Nothing is offered on the strength of no answer: until a listing says a
+// prompt or a clone would be accepted, `prompt` and `clone` are null.
+var nsState = {
+  path: "", parent: null, home: "", trusted: null, hidden: false, busy: false, seq: 0,
+  xseq: 0, prompt: null, clone: null, promptMax: null, maxLive: 0, live: null,
+  pinned: [], pinnedDegraded: false, pinBusy: false, mkdirBusy: false,
+  cloning: false, cloneOpen: null, tool: null, atLimit: false, promptOver: false
+};
+// From this share of the prompt's byte limit on, the picker shows how many
+// bytes are left. Below it the count would only be noise.
+var NS_PROMPT_NEAR = 0.8;
+
+function nsEl(id) { return document.getElementById(id); }
 
 function nsError(text) {
   var e = document.getElementById("ns-error");
@@ -3942,6 +4082,33 @@ function nsShort(path) {
   return parts.length ? parts.slice(-2).join("/") : "/";
 }
 
+// One of the picker's POSTs. Resolves to null when signed out (the page
+// reloads, which serves the login page: the same answer the sessions poll
+// gives), else to what the server said. `ok` needs both a 200 and the
+// body's own ok; `message` is the envelope's, or the plain text of an
+// answer that was not JSON (a 400, a 503).
+function nsPost(url, body) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  }).then(function (r) {
+    if (r.status === 401) { location.reload(); return null; }
+    return r.text().then(function (text) {
+      var j = null;
+      try { j = JSON.parse(text); } catch (e) { j = null; }
+      if (!j || typeof j !== "object") j = null;
+      return {
+        status: r.status,
+        ok: r.status === 200 && !!(j && j.ok),
+        message: j ? (typeof j.message === "string" ? j.message : "") : (text || ("error " + r.status)),
+        path: j && typeof j.path === "string" ? j.path : null,
+        degraded: !!(j && j.degraded)
+      };
+    });
+  });
+}
+
 function nsTrustNote() {
   var warn = document.getElementById("ns-warn");
   var typed = document.getElementById("ns-path").value.trim();
@@ -3954,7 +4121,342 @@ function nsTrustNote() {
     : "";
 }
 
-function nsRender(data) {
+// --- first prompt -----------------------------------------------------------
+// The size limit is in UTF-8 bytes, because that is what the server counts
+// (and what tmux and the kernel count): an accented letter is two, an emoji
+// four. String length would let a prompt through that the server refuses.
+function nsBytes(text) { return new TextEncoder().encode(text).length; }
+
+// The prompt to send: exactly what was typed (the server never trims it, so
+// neither does the page), or null for none. Blank text is no prompt, and
+// nothing is sent unless the last listing said a prompt would be accepted.
+function nsPromptText() {
+  if (nsState.prompt !== "available") return null;
+  var text = nsEl("ns-prompt").value;
+  return text.trim() ? text : null;
+}
+
+function nsPromptCount() {
+  var count = nsEl("ns-prompt-count");
+  var text = nsPromptText();
+  var max = nsState.promptMax;
+  var show = "", over = false;
+  if (text !== null && max) {
+    var used = nsBytes(text);
+    if (used > max) {
+      over = true;
+      show = (used - max) + " bytes over the limit of " + max + ". Shorten the prompt to start.";
+    } else if (used >= max * NS_PROMPT_NEAR) {
+      show = (max - used) + " of " + max + " bytes left";
+    }
+  }
+  count.textContent = show;
+  count.hidden = !show;
+  count.className = over ? "over" : "";
+  nsState.promptOver = over;
+  nsGate();
+}
+
+function nsRenderPrompt() {
+  var can = nsState.prompt === "available";
+  var gate = nsState.prompt === "login-required";
+  nsEl("ns-prompt-wrap").hidden = !can;
+  nsEl("ns-prompt").disabled = !can;
+  // The login is the one reason the user can fix from this page: the same
+  // words and the same button the Chat view uses for typing into a session.
+  nsEl("ns-prompt-gate").hidden = !gate;
+  nsEl("ns-prompt-gate-text").textContent = gate
+    ? "A first prompt needs the dashboard login. Open Settings, set a passphrase under Dashboard Login, and sign in. You can still start the session without a prompt."
+    : "";
+  nsPromptCount();
+}
+
+// --- session limit ----------------------------------------------------------
+function nsRenderLimit() {
+  var max = nsState.maxLive, live = nsState.live;
+  var text = "", full = false;
+  if (max > 0) {
+    if (live === null) {
+      // Unknown is not zero, and it is not "full" either: the server decides.
+      text = "Sessions started here: could not count how many are running (the limit is " + max + ").";
+    } else if (live >= max) {
+      full = true;
+      text = live + " of " + max + " sessions started here are running: the limit (new_session_max_live) is reached. Close one to start another.";
+    } else {
+      text = live + " of " + max + " running";
+    }
+  }
+  var box = nsEl("ns-limit");
+  nsEl("ns-limit-text").textContent = text;
+  box.hidden = !text;
+  box.className = full ? "full" : "";
+  // The count is as old as the listing. At the limit, where it blocks
+  // Start, it can be asked again.
+  nsEl("ns-limit-check").hidden = !full;
+  nsState.atLimit = full;
+  nsGate();
+}
+
+// Start is off while a start is out, at the session limit, and for a prompt
+// over its size limit; the reason is on screen beside what caused it.
+function nsGate() {
+  var btn = nsEl("ns-start");
+  var why = nsState.atLimit ? "The limit on running sessions is reached."
+    : nsState.promptOver ? "The first prompt is over its size limit."
+    : "";
+  btn.disabled = nsState.busy || !!why;
+  btn.title = why || "Start a new claude in the folder shown in the path box";
+}
+
+// --- pinned folders ---------------------------------------------------------
+function nsIsPinned(path) {
+  return nsState.pinned.some(function (p) { return p.path === path; });
+}
+
+function nsRenderPins() {
+  var row = nsEl("ns-pins");
+  row.textContent = "";
+  var pins = nsState.pinned;
+  row.hidden = !pins.length;
+  if (pins.length) {
+    var label = el("span", "tools-label");
+    label.textContent = "Pinned";
+    row.appendChild(label);
+  }
+  pins.forEach(function (pin) {
+    var group = el("span", "ns-pin-group");
+    var chip;
+    if (pin.exists === false) {
+      // Gone from the disk: listed so it can be unpinned, not a way in.
+      chip = el("span", "ns-chip ns-pin-missing");
+      chip.textContent = nsShort(pin.path) + " (missing)";
+      chip.title = pin.path + " is no longer a folder on this machine.";
+    } else {
+      chip = el("button", "ns-chip");
+      chip.type = "button";
+      // null = the host could not check it. That is not "missing".
+      chip.textContent = nsShort(pin.path) + (pin.exists === true ? "" : " (not checked)");
+      chip.title = pin.exists === true ? pin.path
+        : pin.path + ": crr could not check whether this folder is still there.";
+      chip.addEventListener("click", function () { nsLoad(pin.path); });
+    }
+    group.appendChild(chip);
+    if (pin.exists !== true) {
+      // A folder that cannot be opened cannot be unpinned from inside it.
+      var x = el("button", "ns-unpin");
+      x.type = "button";
+      x.textContent = "\u00d7";
+      x.title = "Unpin " + pin.path;
+      x.setAttribute("aria-label", "Unpin " + pin.path);
+      x.disabled = nsState.pinBusy || nsState.pinnedDegraded;
+      x.addEventListener("click", function () { nsPin("unpin", pin.path); });
+      group.appendChild(x);
+    }
+    row.appendChild(group);
+  });
+  // An unreadable store reads as an empty list. Say so: an empty row here is
+  // not "no pins", and the server will not write over a file it cannot read.
+  var note = nsEl("ns-pins-note");
+  note.hidden = !nsState.pinnedDegraded;
+  note.textContent = nsState.pinnedDegraded
+    ? "Your pinned folders could not be read (pinned_folders.json in crr's state directory), so none are shown and none can be changed. Repair or delete that file on the host."
+    : "";
+  // The toggle is for the LISTED folder, never a path typed and not opened.
+  var btn = nsEl("ns-pin");
+  var here = nsIsPinned(nsState.path);
+  btn.textContent = here ? "\u2605 Unpin" : "\u2606 Pin";
+  btn.setAttribute("aria-pressed", here ? "true" : "false");
+  btn.title = here ? "Remove the folder listed below from your pinned folders"
+    : "Pin the folder listed below, so it is one tap away on every device";
+  btn.disabled = !nsState.path || nsState.pinnedDegraded || nsState.pinBusy;
+}
+
+function nsPin(op, path) {
+  if (nsState.pinBusy || nsState.pinnedDegraded || !path) return;
+  nsState.pinBusy = true;
+  nsRenderPins();
+  nsPost("/api/pins", { op: op, path: path })
+    .then(function (res) {
+      if (!res) return;
+      if (!res.ok) { nsError(res.message || "could not change the pinned folders"); return; }
+      nsError("");
+      // The row is what the server holds, read back; never assumed.
+      nsRefresh();
+    })
+    .catch(function () { nsError("request failed"); })
+    .finally(function () {
+      nsState.pinBusy = false;
+      nsRenderPins();
+    });
+}
+
+function nsPinToggle() {
+  nsPin(nsIsPinned(nsState.path) ? "unpin" : "pin", nsState.path);
+}
+
+// --- New folder and Clone ---------------------------------------------------
+// Both act in the LISTED folder (the one the server confirmed), and each
+// form says which that is.
+function nsRenderTools() {
+  var canClone = nsState.clone === "available";
+  if (!canClone && nsState.tool === "clone") nsState.tool = null;
+  nsEl("ns-clone-toggle").hidden = !canClone;
+  // Why Clone is not there, when the user could do something about it.
+  // Switched off in the config ("off") is the owner's choice: nothing.
+  var why = nsState.clone === "login-required"
+    ? "Cloning a repository needs the dashboard login: set a passphrase in Settings and sign in."
+    : nsState.clone === "no-git"
+      ? "Cloning a repository is not available: git is not installed where the dashboard runs."
+      : "";
+  nsEl("ns-clone-why").textContent = why;
+  nsEl("ns-clone-why").hidden = !why;
+  nsEl("ns-mkdir").hidden = nsState.tool !== "mkdir";
+  nsEl("ns-clone").hidden = nsState.tool !== "clone";
+  nsEl("ns-mkdir-toggle").setAttribute("aria-expanded", nsState.tool === "mkdir" ? "true" : "false");
+  nsEl("ns-clone-toggle").setAttribute("aria-expanded", nsState.tool === "clone" ? "true" : "false");
+  nsEl("ns-mkdir-toggle").disabled = !nsState.path;
+  nsEl("ns-mkdir-where").textContent = "New folder inside " + nsState.path;
+  nsEl("ns-clone-where").textContent = "Clone into a new folder inside " + nsState.path;
+  nsEl("ns-mkdir-go").disabled = nsState.mkdirBusy;
+  // One clone at a time: while one is out, the form cannot send another.
+  nsEl("ns-clone-go").disabled = nsState.cloning;
+  nsEl("ns-clone-go").textContent = nsState.cloning ? "Cloning\u2026" : "Clone";
+  nsEl("ns-clone-url").disabled = nsState.cloning;
+  nsEl("ns-clone-name").disabled = nsState.cloning;
+}
+
+function nsTool(which) {
+  nsState.tool = nsState.tool === which ? null : which;
+  nsRenderTools();
+  if (nsState.tool === "mkdir") nsEl("ns-mkdir-name").focus();
+  if (nsState.tool === "clone" && !nsState.cloning) nsEl("ns-clone-url").focus();
+}
+
+function nsMkdirMsg(text) {
+  var e = nsEl("ns-mkdir-msg");
+  e.textContent = text || "";
+  e.hidden = !text;
+}
+
+function nsMkdir() {
+  if (nsState.mkdirBusy || !nsState.path) return;
+  var field = nsEl("ns-mkdir-name");
+  // A name that begins or ends with a space is refused by the server, and
+  // a phone's keyboard adds one after a suggestion: trimmed here.
+  var name = field.value.trim();
+  if (!name) { nsMkdirMsg("Type a name for the new folder."); return; }
+  nsState.mkdirBusy = true;
+  nsMkdirMsg("");
+  nsRenderTools();
+  nsPost("/api/mkdir", { parent: nsState.path, name: name })
+    .then(function (res) {
+      if (!res) return;
+      if (!res.ok || res.path === null) {
+        // The typed name stays in the box, to be corrected.
+        nsMkdirMsg(res.message || "could not create the folder");
+        return;
+      }
+      field.value = "";
+      nsState.tool = null;
+      nsLoad(res.path);   // the folder the server says it made
+    })
+    .catch(function () { nsMkdirMsg("request failed"); })
+    .finally(function () {
+      nsState.mkdirBusy = false;
+      nsRenderTools();
+    });
+}
+
+// The clone's progress and its result. Not cleared by a new listing or by
+// closing the picker: a clone can outlast both, and its answer must still
+// be there when the user looks again. `kind` is "busy", "ok" or "err";
+// `openPath` adds a button to a clone the picker did not move into.
+function nsCloneStatus(text, kind, openPath) {
+  var box = nsEl("ns-clone-status");
+  nsEl("ns-clone-status-text").textContent = text || "";
+  box.className = text ? kind : "";
+  box.hidden = !text;
+  nsState.cloneOpen = openPath || null;
+  nsEl("ns-clone-open").hidden = !nsState.cloneOpen;
+  nsEl("ns-clone-dismiss").hidden = !text || kind === "busy";
+}
+
+function nsCloneDone(ok, text, path, parent) {
+  var open = nsEl("ns-modal").classList.contains("open");
+  if (ok) {
+    // Go into the clone only if the user is still where they started it.
+    // Otherwise the path box would change under them, and Start would open
+    // a session in a folder they did not choose: offer the way instead.
+    var still = nsState.path === parent && nsEl("ns-path").value.trim() === parent;
+    nsCloneStatus(text, "ok", still ? null : path);
+    if (still) {
+      if (open) nsLoad(path);
+      else nsState.path = path;   // the picker reopens in the clone
+    }
+  } else {
+    nsCloneStatus(text, "err", null);
+  }
+  // Closed meanwhile: the notice bar is what is on screen.
+  if (!open) showNotice(text, ok ? "ok" : "error", ok ? {} : { sticky: true });
+}
+
+function nsClone() {
+  if (nsState.cloning || nsState.clone !== "available" || !nsState.path) return;
+  var parent = nsState.path;
+  var urlField = nsEl("ns-clone-url"), nameField = nsEl("ns-clone-name");
+  // The server refuses an address with a space in it rather than repair
+  // it; a pasted address usually has one at an end.
+  var url = urlField.value.trim();
+  var name = nameField.value.trim();
+  if (!url) { nsCloneStatus("Type the address of the repository to clone.", "err", null); return; }
+  var body = { parent: parent, url: url };
+  if (name) body.name = name;
+  nsState.cloning = true;
+  nsCloneStatus("Cloning " + url + "\u2026 This can take a minute or two. You can keep browsing " +
+                "or close this window: the result is shown here.", "busy", null);
+  nsRenderTools();
+  nsPost("/api/clone", body)
+    .then(function (res) {
+      if (!res) return;
+      if (!res.ok || res.path === null) {
+        nsCloneDone(false, res.message || "could not clone the repository", null, parent);
+        return;
+      }
+      urlField.value = "";
+      nameField.value = "";
+      if (nsState.tool === "clone") nsState.tool = null;
+      nsCloneDone(true, res.message || ("cloned into " + res.path), res.path, parent);
+    })
+    .catch(function () {
+      // No answer is not a failed clone: the host may still be at it.
+      nsCloneDone(false, "The connection was lost before the answer arrived. The clone may still " +
+                         "finish on the host: look in " + parent + " before trying again.", null, parent);
+    })
+    .finally(function () {
+      nsState.cloning = false;
+      nsRenderTools();
+    });
+}
+
+// --- what the listing says about everything else ----------------------------
+function nsRenderExtras(data) {
+  var limits = data.limits && typeof data.limits === "object" ? data.limits : {};
+  nsState.prompt = data.prompt === "available" || data.prompt === "login-required" ? data.prompt : null;
+  nsState.clone = typeof data.clone === "string" ? data.clone : null;
+  nsState.promptMax = typeof limits.prompt_max_bytes === "number" ? limits.prompt_max_bytes : null;
+  nsState.maxLive = typeof limits.max_live === "number" ? limits.max_live : 0;
+  nsState.live = typeof limits.live === "number" ? limits.live : null;
+  nsState.pinned = (Array.isArray(data.pinned) ? data.pinned : []).filter(function (p) {
+    return p && typeof p.path === "string";
+  });
+  nsState.pinnedDegraded = data.pinned_degraded === true;
+  nsRenderPins();
+  nsRenderTools();
+  nsRenderPrompt();
+  nsRenderLimit();
+}
+
+function nsRender(data, x) {
   nsState.path = data.path;
   nsState.parent = data.parent;
   nsState.home = data.home;
@@ -3963,6 +4465,14 @@ function nsRender(data) {
   document.getElementById("ns-up").disabled = data.parent === null;
   nsError("");
   nsTrustNote();
+  if (x === nsState.xseq) {
+    nsRenderExtras(data);
+  } else {
+    // A newer answer already holds those facts; the pin toggle and the
+    // forms still follow the folder.
+    nsRenderPins();
+    nsRenderTools();
+  }
 
   var recent = document.getElementById("ns-recent");
   recent.textContent = "";
@@ -4005,11 +4515,17 @@ function nsRender(data) {
     : (entries.length + (entries.length === 1 ? " subfolder" : " subfolders"));
 }
 
+function nsDirsUrl(path) {
+  return "/api/dirs?path=" + encodeURIComponent(path || "") + (nsState.hidden ? "&hidden=1" : "");
+}
+
 function nsLoad(path) {
   var seq = ++nsState.seq;
-  var url = "/api/dirs?path=" + encodeURIComponent(path || "") + (nsState.hidden ? "&hidden=1" : "");
-  fetch(url)
+  var x = ++nsState.xseq;
+  fetch(nsDirsUrl(path))
     .then(function (r) {
+      // Signed out: reload, which serves the login page.
+      if (r.status === 401) { location.reload(); return null; }
       if (r.ok) return r.json();
       return r.text().then(function (text) {
         // 404 with no detail is the endpoint itself missing: the feature is
@@ -4020,12 +4536,32 @@ function nsLoad(path) {
         throw new Error((path || "that folder") + ": " + (text || ("error " + r.status)));
       });
     })
-    .then(function (data) { if (seq === nsState.seq) { nsRender(data); } })
+    .then(function (data) { if (data && seq === nsState.seq) { nsRender(data, x); } })
     .catch(function (err) {
       if (seq !== nsState.seq) return;
       // Keep the listing that is already there: a typo in the path box
       // should not cost the user their place.
       nsError(err && err.message ? err.message : "could not list that folder");
+    });
+}
+
+// Ask again for the pins, the limits and what is on offer, and touch
+// nothing else: not the path box (the user may be typing in it), not the
+// listing, not an error that is on screen.
+function nsRefresh() {
+  var x = ++nsState.xseq;
+  fetch(nsDirsUrl(nsState.path))
+    .then(function (r) {
+      if (r.status === 401) { location.reload(); return null; }
+      if (!r.ok) throw new Error("error " + r.status);
+      return r.json();
+    })
+    .then(function (data) { if (data && x === nsState.xseq) { nsRenderExtras(data); } })
+    .catch(function () {
+      if (x !== nsState.xseq) return;
+      // Never in place of a refusal that is on screen: that one matters more.
+      if (!nsEl("ns-error").hidden) return;
+      nsError("Could not refresh the pinned folders and the session count. Close this window and open it again.");
     });
 }
 
@@ -4039,44 +4575,45 @@ function closeNewSession() {
 }
 
 function nsStart() {
-  if (nsState.busy) return;
+  if (nsState.busy || nsState.atLimit || nsState.promptOver) return;
   var cwd = document.getElementById("ns-path").value.trim();
   if (!cwd) { nsError("Pick or type a folder first."); return; }
   var btn = document.getElementById("ns-start");
+  // The folder, and a first prompt when there is one: an empty box sends no
+  // `prompt` key at all. No flags ride along.
+  var body = { cwd: cwd };
+  var prompt = nsPromptText();
+  if (prompt !== null) body.prompt = prompt;
   nsState.seq++;   // a listing still in flight must not touch the picker now
   nsState.busy = true;
-  btn.disabled = true;
+  nsGate();
   btn.textContent = "Starting\u2026";
   nsError("");
-  fetch("/api/new-session", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cwd: cwd })
-  })
-    .then(function (r) {
-      return r.text().then(function (text) {
-        try { return JSON.parse(text); }
-        catch (e) { return { ok: false, message: text || ("error " + r.status) }; }
-      });
-    })
-    .then(function (j) {
-      if (!j.ok) {
-        // Shown in the picker, which stays open: the notice bar sits behind it.
-        nsError(j.message || "could not start a session");
+  nsPost("/api/new-session", body)
+    .then(function (res) {
+      if (!res) return;
+      if (!res.ok) {
+        // Shown in the picker, which stays open: the notice bar sits behind
+        // it. The prompt stays in its box, to be corrected.
+        nsError(res.message || "could not start a session");
+        // A refusal may be the limit: show the count as it is now.
+        nsRefresh();
         return;
       }
+      nsEl("ns-prompt").value = "";
+      nsPromptCount();
       closeNewSession();
       // Degraded = started, but waiting at a prompt nobody is there to
       // answer. Sticky, because it carries the tmux command to copy.
-      showNotice(j.message || "started", j.degraded ? "warn" : "ok",
-                 j.degraded ? { sticky: true } : {});
+      showNotice(res.message || "started", res.degraded ? "warn" : "ok",
+                 res.degraded ? { sticky: true } : {});
       pollSessions();
     })
     .catch(function () { nsError("request failed"); })
     .finally(function () {
       nsState.busy = false;
-      btn.disabled = false;
       btn.textContent = "Start session here";
+      nsGate();
     });
 }
 
@@ -4107,6 +4644,37 @@ document.getElementById("ns-hidden").addEventListener("change", function () {
   nsLoad(nsState.path);
 });
 document.getElementById("ns-start").addEventListener("click", nsStart);
+nsEl("ns-prompt").addEventListener("input", nsPromptCount);
+nsEl("ns-prompt-settings").addEventListener("click", function () {
+  closeNewSession();
+  document.getElementById("admin-btn").click();   // opens Settings as the gear does
+});
+nsEl("ns-limit-check").addEventListener("click", nsRefresh);
+nsEl("ns-pin").addEventListener("click", nsPinToggle);
+nsEl("ns-mkdir-toggle").addEventListener("click", function () { nsTool("mkdir"); });
+nsEl("ns-clone-toggle").addEventListener("click", function () { nsTool("clone"); });
+nsEl("ns-mkdir-go").addEventListener("click", nsMkdir);
+nsEl("ns-clone-go").addEventListener("click", nsClone);
+// Enter in one of these fields submits that control and nothing else: it is
+// never a way to start a session.
+function nsEnter(id, submit) {
+  nsEl(id).addEventListener("keydown", function (e) {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    e.stopPropagation();
+    submit();
+  });
+}
+nsEnter("ns-mkdir-name", nsMkdir);
+nsEnter("ns-clone-url", nsClone);
+nsEnter("ns-clone-name", nsClone);
+nsEl("ns-clone-open").addEventListener("click", function () {
+  var path = nsState.cloneOpen;
+  if (!path) return;
+  nsCloneStatus("", "", null);
+  nsLoad(path);
+});
+nsEl("ns-clone-dismiss").addEventListener("click", function () { nsCloneStatus("", "", null); });
 
 pollSessions();
 pollVersion();
