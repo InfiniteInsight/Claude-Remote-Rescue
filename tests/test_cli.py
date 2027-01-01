@@ -6848,6 +6848,175 @@ def test_post_reauth_recovery_fires_once_on_expired_to_valid_transition(tmp_path
 
 
 # --------------------------------------------------------------------------
+# An abandoned reauth times out (#94). Before this, a reauth nobody finished
+# left `_reauth_active` True for the life of the web process: every later
+# attempt answered "already in progress" and its tmux session stayed.
+# --------------------------------------------------------------------------
+
+_REAUTH_PANE = (
+    "If the browser didn't open, visit: "
+    "https://claude.com/cai/oauth/authorize?code=true&client_id=FAKE\n"
+)
+
+
+def _expired_reauth_web(tmp_path, monkeypatch, fake_tmux):
+    """A `crr web` whose host login reads expired, on a clock the test
+    moves. Returns (captured, clock): set ``clock[0]`` to move time."""
+    captured = _web_captured(monkeypatch, tmp_path, fake_tmux)
+    start = 1_700_000_000.0
+    clock = [start]
+    creds_path = tmp_path / ".credentials.json"
+    # Expired for the whole test, however far the clock is moved.
+    _write_creds(creds_path, start, expired=True)
+    monkeypatch.setattr(cli, "_credentials_path", lambda _cfg: creds_path)
+    monkeypatch.setattr("time.time", lambda: clock[0])
+    return captured, clock
+
+
+def test_reauth_timeout_default_is_ten_minutes():
+    assert cfg.Config().get("reauth_timeout_seconds") == 600
+
+
+def test_an_abandoned_reauth_times_out_on_a_later_poll(tmp_path, monkeypatch, capsys):
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    t0 = clock[0]
+
+    assert captured["reauth_provider"]()[0] is True
+    kills_at_start = len(fake_tmux.kill_session_calls)
+
+    # Inside the window nothing changes: the URL is served and a second
+    # attempt is still refused.
+    clock[0] = t0 + 599
+    assert captured["provider"]()["auth_reauth_url"] is not None
+    ok, msg, _deg = captured["reauth_provider"]()
+    assert ok is False and "already in progress" in msg.lower()
+    assert len(fake_tmux.kill_session_calls) == kills_at_start
+    capsys.readouterr()
+
+    # Past it, the next poll gives the flow up: the pane is closed, the URL
+    # is withdrawn, and the skip is said out loud.
+    clock[0] = t0 + 601
+    payload = captured["provider"]()
+    assert payload["auth_reauth_url"] is None
+    assert payload["auth_state"] == "expired"
+    assert fake_tmux.kill_session_calls[kills_at_start:] == ["crr-reauth"]
+    err = capsys.readouterr().err
+    assert "reauth abandoned" in err and "600" in err
+
+    # Said once, not on every poll after.
+    captured["provider"]()
+    assert "reauth abandoned" not in capsys.readouterr().err
+
+    # And a new attempt is accepted.
+    ok, _msg, _deg = captured["reauth_provider"]()
+    assert ok is True
+    assert len(fake_tmux.new_session_calls) == 2
+
+
+def test_a_stale_reauth_does_not_refuse_a_new_one_before_any_poll(tmp_path, monkeypatch):
+    """The poll is what normally notices, but an attempt that arrives first
+    must not be told "already in progress" about a flow that has timed out."""
+    fake_tmux = FakeReauthTmux()
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    assert captured["reauth_provider"]()[0] is True
+
+    clock[0] += 601
+    ok, _msg, _deg = captured["reauth_provider"]()
+    assert ok is True
+    assert len(fake_tmux.new_session_calls) == 2
+
+
+def test_a_submitted_code_restarts_the_reauth_clock(tmp_path, monkeypatch):
+    """The timeout is for a flow nobody is working on. A code pasted late
+    must not have its pane closed while claude is still exchanging it."""
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    t0 = clock[0]
+    assert captured["reauth_provider"]()[0] is True
+    kills_at_start = len(fake_tmux.kill_session_calls)
+
+    clock[0] = t0 + 500
+    assert captured["reauth_code_provider"]("abc123")[0] is True
+
+    clock[0] = t0 + 700          # 700s after the start, 200s after the code
+    assert captured["provider"]()["auth_reauth_url"] is not None
+    assert len(fake_tmux.kill_session_calls) == kills_at_start
+
+    clock[0] = t0 + 500 + 601    # now the code is the stale one
+    assert captured["provider"]()["auth_reauth_url"] is None
+    assert fake_tmux.kill_session_calls[kills_at_start:] == ["crr-reauth"]
+
+
+def test_a_login_that_finished_is_never_counted_as_abandoned(tmp_path, monkeypatch, capsys):
+    """Nobody polled for longer than the timeout, and the login succeeded
+    meanwhile. The poll that sees both must run the recovery, not drop it."""
+    fake_tmux = FakeReauthTmux()
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    calls = []
+    monkeypatch.setattr(cli, "_post_reauth_recovery", lambda *a, **kw: calls.append(1))
+
+    assert captured["provider"]()["auth_state"] == "expired"
+    assert captured["reauth_provider"]()[0] is True
+    capsys.readouterr()
+
+    clock[0] += 3600
+    _write_creds(tmp_path / ".credentials.json", clock[0], expired=False)
+    assert captured["provider"]()["auth_state"] == "valid"
+    assert calls == [1]
+    assert "reauth abandoned" not in capsys.readouterr().err
+
+
+def test_reauth_timeout_zero_never_gives_up(tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text("reauth_timeout_seconds = 0\n")
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    assert captured["reauth_provider"]()[0] is True
+    kills_at_start = len(fake_tmux.kill_session_calls)
+
+    clock[0] += 30 * 86400
+    assert captured["provider"]()["auth_reauth_url"] is not None
+    assert len(fake_tmux.kill_session_calls) == kills_at_start
+    ok, msg, _deg = captured["reauth_provider"]()
+    assert ok is False and "already in progress" in msg.lower()
+
+
+def test_reauth_timeout_is_read_from_config(tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text("reauth_timeout_seconds = 30\n")
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    assert captured["reauth_provider"]()[0] is True
+
+    clock[0] += 29
+    assert captured["provider"]()["auth_reauth_url"] is not None
+    clock[0] += 2
+    assert captured["provider"]()["auth_reauth_url"] is None
+
+
+def test_a_new_reauth_first_clears_a_pane_left_by_an_earlier_web(tmp_path, monkeypatch):
+    """`crr web` restarted in the middle of a reauth forgets the flow, but
+    its tmux session lives on, and `tmux new-session` refuses a duplicate
+    name. Without clearing it, every later Reauth failed with "is tmux
+    installed?" until someone killed the session by hand on the host."""
+    order = []
+
+    class _Recording(FakeReauthTmux):
+        def kill_session(self, name):
+            order.append(("kill", name))
+            # No such session is the normal case, and real tmux fails on it.
+            raise subprocess.CalledProcessError(1, ["tmux", "kill-session"])
+
+        def new_detached_session(self, name, cwd, argv):
+            order.append(("new", name))
+            super().new_detached_session(name, cwd, argv)
+
+    captured = _web_captured(monkeypatch, tmp_path, _Recording())
+    ok, _msg, _deg = captured["reauth_provider"]()
+    assert ok is True
+    assert order == [("kill", "crr-reauth"), ("new", "crr-reauth")]
+
+
+# --------------------------------------------------------------------------
 # `_post_reauth_recovery` / `_do_kick` — the post-reauth sweep fired from
 # `provider()` on the expired -> valid transition (tested above through
 # `_post_reauth_recovery` being called). Exercised directly here, mirroring

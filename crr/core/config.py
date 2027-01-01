@@ -137,7 +137,11 @@ from crr.core import contracts
 # new_session_settle_seconds (the dashboard's "New session" folder picker and
 # `crr new` — start a fresh claude in a chosen directory; see
 # crr.core.new_session)
-CONFIG_DEFAULTS_VERSION = 32
+# v33: added reauth_timeout_seconds (#94 — a dashboard reauth with no
+# activity for this long is given up: its tmux pane is closed and a new one
+# can start. Before it, one abandoned flow refused every later attempt for
+# the life of the web process. 0 turns the timeout off)
+CONFIG_DEFAULTS_VERSION = 33
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -405,6 +409,14 @@ DEFAULTS: dict[str, Any] = {
     # to "valid". Same family as flash_ms — long enough to read, short
     # enough not to linger as if it were a state.
     "reauth_success_display_ms": 2000,
+    # dashboard reauth (#94): how long a reauth started from the dashboard
+    # may sit with no activity (its start, or a submitted code) before
+    # `crr web` gives it up — closes the crr-reauth tmux pane and lets a
+    # new one start. Ten minutes covers a sign-in with a password manager
+    # and a second factor on a phone; a flow older than that has been left.
+    # Checked on dashboard polls and when a new reauth is asked for, so it
+    # is a floor, not an alarm. 0 = never give up (the pre-v33 behaviour).
+    "reauth_timeout_seconds": 600,
     # keychain-blind reauth (spec 2026-09-17): budget for the
     # `claude auth status --json` fallback probe. It gets its OWN key
     # rather than borrowing interop_timeout_seconds for the same reason
@@ -501,6 +513,7 @@ APPLY_RULES: dict[str, str] = {
     "remote_control_watch": "restart-web",
     "launcher_tag": "restart-web",
     "reauth_success_display_ms": "restart-web",
+    "reauth_timeout_seconds": "restart-web",
     "claude_auth_probe_timeout_seconds": "restart-web",
     "dashboard_session_hours": "restart-web",
     # --- live: every reader loads config afresh ------------------------------

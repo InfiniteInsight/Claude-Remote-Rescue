@@ -5691,6 +5691,9 @@ def _cmd_web(args: argparse.Namespace) -> int:
     _reauth_lock = threading.Lock()
     _reauth_active = False
     _reauth_url: str | None = None
+    # (#94) When the flow last saw activity: its start, or a submitted
+    # code. None while no reauth is active. See `_reauth_abandoned`.
+    _reauth_last_activity: float | None = None
     _prev_auth_state = "unknown"
 
     def reauth_provider() -> tuple[bool, str, bool]:
@@ -5704,12 +5707,19 @@ def _cmd_web(args: argparse.Namespace) -> int:
         socket open for however long ``claude auth login`` takes to print
         its URL.
         """
-        nonlocal _reauth_active, _reauth_url
+        nonlocal _reauth_active, _reauth_url, _reauth_last_activity
         with _reauth_lock:
-            if _reauth_active:
+            if _reauth_active and not _reauth_abandoned():
                 return (False, "Reauth already in progress", False)
+            # Start from nothing. This closes an abandoned flow that no poll
+            # got to first (#94), and a crr-reauth pane left by an earlier
+            # `crr web` that was restarted mid-reauth: that process's flag
+            # died with it, its tmux session did not, and `tmux new-session`
+            # refuses a duplicate name — so every later Reauth failed with
+            # "is tmux installed?" until the session was killed by hand.
+            _cleanup_reauth()
             _reauth_active = True
-            _reauth_url = None
+            _reauth_last_activity = time.time()
         try:
             tmux_spawner.new_detached_session(
                 _REAUTH_SESSION, str(Path.home()), ["claude", "auth", "login"],
@@ -5717,8 +5727,22 @@ def _cmd_web(args: argparse.Namespace) -> int:
         except Exception:
             with _reauth_lock:
                 _reauth_active = False
+                _reauth_last_activity = None
             return (False, "Failed to start reauth — is tmux installed?", False)
         return (True, "Reauth started — URL will appear on next poll", False)
+
+    def _reauth_abandoned() -> bool:
+        """True when the active reauth has seen no activity for longer than
+        ``reauth_timeout_seconds`` (#94). Call with ``_reauth_lock`` held.
+
+        False when the timeout is off (0), and when the clock reads earlier
+        than the last activity (it was stepped back): an age crr cannot
+        measure is not an expiry.
+        """
+        timeout = config.get("reauth_timeout_seconds")
+        if timeout <= 0 or _reauth_last_activity is None:
+            return False
+        return time.time() - _reauth_last_activity > timeout
 
     def _poll_reauth_url_once() -> str | None:
         """One non-blocking capture-pane attempt against the reauth pane.
@@ -5743,8 +5767,13 @@ def _cmd_web(args: argparse.Namespace) -> int:
         ``auth_state`` to ``"valid"`` and fires ``_post_reauth_recovery``
         — happens on a LATER ``provider()`` poll, never here.
         """
-        if not _reauth_active:
-            return (False, "No reauth in progress", False)
+        nonlocal _reauth_last_activity
+        with _reauth_lock:
+            if not _reauth_active:
+                return (False, "No reauth in progress", False)
+            # Someone is working on it: the abandonment clock starts over,
+            # so a code pasted late is not cut off mid-exchange (#94).
+            _reauth_last_activity = time.time()
         tmux_spawner.send_keys(_REAUTH_SESSION, code)
         return (True, "Code submitted — watching for credential refresh", False)
 
@@ -5752,18 +5781,19 @@ def _cmd_web(args: argparse.Namespace) -> int:
         """Idempotent: tear down the reauth pane and clear in-process
         state.
 
-        Called with ``_reauth_lock`` held by ``provider()``'s transition
-        check (below), except ``reauth_provider``'s own failure path, which
-        is lock-free but runs before anyone else could have observed
-        ``_reauth_active`` as True.
+        Called with ``_reauth_lock`` held: by ``provider()``'s transition
+        and timeout checks (below), and by ``reauth_provider`` before it
+        starts a new flow. The kill fails when there is no such session,
+        which is the usual case for that last caller.
         """
-        nonlocal _reauth_active, _reauth_url
+        nonlocal _reauth_active, _reauth_url, _reauth_last_activity
         try:
             tmux_spawner.kill_session(_REAUTH_SESSION)
         except Exception:
             pass
         _reauth_active = False
         _reauth_url = None
+        _reauth_last_activity = None
 
     def provider() -> dict:
         nonlocal _prev_auth_state, _reauth_url
@@ -5797,6 +5827,16 @@ def _cmd_web(args: argparse.Namespace) -> int:
             if (_reauth_active and _prev_auth_state == "expired"
                     and auth_state_value in ("valid", "expiring")):
                 recovery_needed = True
+                _cleanup_reauth()
+            elif _reauth_active and _reauth_abandoned():
+                # (#94) Checked after the success transition on purpose: a
+                # login that finished while nobody was polling is a login,
+                # not an abandoned flow.
+                print("crr web: reauth abandoned — no activity for more than "
+                      f"{config.get('reauth_timeout_seconds')}s "
+                      "(reauth_timeout_seconds); closed its tmux session, "
+                      "a new reauth can be started from the dashboard",
+                      file=sys.stderr)
                 _cleanup_reauth()
             _prev_auth_state = auth_state_value
         if recovery_needed:

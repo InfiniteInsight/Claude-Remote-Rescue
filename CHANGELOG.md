@@ -306,6 +306,17 @@ No tag or release has been cut yet. This section describes everything on
   that it could not tell which port the dashboard is running on. The
   dashboard's own tunnel controls (Start, the status in Settings, the
   "Add a device" QR) use the port that dashboard process is serving on.
+- **A reauth nobody finishes is given up, so the next one can start
+  (#94).** Starting a reauth from the dashboard and walking away left it
+  "in progress" for as long as `crr web` ran: every later attempt answered
+  "Reauth already in progress", and its `crr-reauth` tmux session stayed. A
+  reauth with no activity (its start, or a submitted code) for
+  `reauth_timeout_seconds` (600, config defaults v33; 0 turns it off) is now
+  closed on the next dashboard poll, or when a new reauth is asked for, and
+  `crr web` says so on stderr. A login that finished while no dashboard was
+  polling still counts as a login. A new reauth also closes a `crr-reauth`
+  session left by an earlier `crr web` that was restarted mid-reauth; that
+  leftover made every later attempt fail with "is tmux installed?".
 - **A reauth you left can be picked up again (#95).** While a sign-in
   started from the dashboard is waiting for its code, the header badge reads
   "Reauth in progress…". It did nothing when pressed, so reloading the page,

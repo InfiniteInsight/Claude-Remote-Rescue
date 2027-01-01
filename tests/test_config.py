@@ -119,10 +119,19 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # wsl_repair_command_timeout_seconds (baked into the root program's source) (#196).
     # v32 (2026-12-31): new_session / new_session_dir_cap / new_session_suggest_cap /
     # new_session_settle_seconds (the dashboard's "New session" folder picker).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 32
+    # v33 (2027-01-01): reauth_timeout_seconds (#94 — a dashboard reauth
+    # nobody finishes is given up after this long).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 33
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
     assert cfg.APPLY_RULES["logs_default_lines"] == "live"
+
+
+def test_reauth_timeout_default_and_how_it_applies():
+    # #94: ten minutes without a start or a submitted code, then the flow is
+    # given up. Read by `crr web` from the config it loads once.
+    assert cfg.DEFAULTS["reauth_timeout_seconds"] == 600
+    assert cfg.APPLY_RULES["reauth_timeout_seconds"] == "restart-web"
 
 
 def test_wsl_repair_defaults_and_how_they_apply():
