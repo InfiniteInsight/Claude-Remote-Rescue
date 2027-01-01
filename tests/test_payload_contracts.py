@@ -145,8 +145,8 @@ def _seed_transcript(home, sid):
 
     Without this the providers return `rows: []` and the row validator never
     executes — the test would pass while proving only that the envelope is
-    right. Caught by mutation: deleting a row field from discovery.untracked
-    did not fail this test until rows were seeded.
+    right. Caught by mutation: deleting a field from the row builder did not
+    fail this test until rows were seeded.
     """
     import json as _json
     d = home / ".claude" / "projects" / "-home-u-proj"

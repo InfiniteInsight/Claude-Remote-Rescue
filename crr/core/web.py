@@ -436,9 +436,8 @@ def handle_request(
         if path == "/api/discoverable":
             # Lazy (T-C): the untracked-transcript scan reads transcript
             # content per candidate — never on the poll path, only when the
-            # dashboard's "Discoverable" panel is opened. Shape:
-            # [{session_id, sid8, cwd, last_active, transcript_bytes,
-            #   last_prompt}, ...] — see crr.core.discovery.untracked.
+            # dashboard's "Discoverable" panel is opened. Shape: the paged
+            # payload whose rows carry contracts.DISCOVERABLE_ROW_KEYS.
             if discoverable_provider is None:
                 return _plain(404, "not found")
             # Paged + filtered server-side: enriching every untracked
