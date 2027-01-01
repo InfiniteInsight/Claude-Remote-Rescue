@@ -232,7 +232,8 @@ def _no_real_service_probes(request, monkeypatch):
     nothing, so the suite cannot touch the developer's own record.
 
     Tests that need an answer stub ``systemd.web_unit_props``,
-    ``scheduled_task.crr_tasks_installed``, ``*.installed_revive_path`` or
+    ``scheduled_task.crr_tasks_installed``, ``scheduled_task.task_stamps``,
+    ``*.installed_revive_path`` or
     ``systemd.wsl_repair_state`` themselves; the adapter tests of the probes
     opt out with ``real_service_probes``.
     """
@@ -247,6 +248,9 @@ def _no_real_service_probes(request, monkeypatch):
     monkeypatch.setattr(scheduled_task, "installed_revive_path", lambda sd: None)
     monkeypatch.setattr(scheduled_task, "record_revive_path", lambda sd, path_env, now: True)
     monkeypatch.setattr(scheduled_task, "forget_revive_path", lambda sd: None)
+    # The tasks' version stamps (#46), asked of schtasks.exe by `crr doctor`
+    # on WSL: "no tasks", as on every non-WSL runner.
+    monkeypatch.setattr(scheduled_task, "task_stamps", lambda timeout: [])
     # The crr-wsl-repair timer's install state (#196), asked of the SYSTEM
     # manager whenever a WSL tab refusal is about a dead C:.
     monkeypatch.setattr(systemd, "wsl_repair_state", lambda timeout: "unknown")
