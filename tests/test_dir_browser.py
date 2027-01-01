@@ -127,6 +127,13 @@ def _accepted(*folders):
     return {"projects": {str(f): {"hasTrustDialogAccepted": True} for f in folders}}
 
 
+# The reader walks absolute POSIX paths (the only kind crr's web surface
+# accepts, `new_session.normalize_dir`), and these tests feed it real
+# tmp_path folders, which are drive-letter paths on Windows.
+_posix_paths = pytest.mark.skipif(os.name == "nt", reason="absolute POSIX paths")
+
+
+@_posix_paths
 def test_a_git_repository_under_a_trusted_parent_is_not_trusted(tmp_path):
     # Claude Code's permissions docs: a parent's trust covers its subfolders
     # "apart from a git repository nested inside it, such as a clone".
@@ -139,6 +146,7 @@ def test_a_git_repository_under_a_trusted_parent_is_not_trusted(tmp_path):
     assert trust.trusted(str(projects / "plain")) is None  # unchanged
 
 
+@_posix_paths
 def test_a_folder_inside_a_nested_repository_follows_that_repository(tmp_path):
     projects = tmp_path / "projects"
     deep = projects / "clone" / "src" / "pkg"
@@ -147,6 +155,7 @@ def test_a_folder_inside_a_nested_repository_follows_that_repository(tmp_path):
     assert _trust(tmp_path, _accepted(projects)).trusted(str(deep)) is False
 
 
+@_posix_paths
 def test_a_git_file_marks_a_repository_too(tmp_path):
     # A submodule or a linked worktree has a `.git` FILE, not a directory.
     projects = tmp_path / "projects"
@@ -158,6 +167,7 @@ def test_a_git_file_marks_a_repository_too(tmp_path):
     assert trust.trusted(str(sub)) is False
 
 
+@_posix_paths
 def test_trust_in_a_repository_is_keyed_on_its_root(tmp_path):
     # "In a repository, Claude Code keys the trust on the git repository
     # root, so the trust covers the whole repository".
@@ -170,6 +180,7 @@ def test_trust_in_a_repository_is_keyed_on_its_root(tmp_path):
     assert trust.trusted(str(inner)) is True
 
 
+@_posix_paths
 def test_a_record_for_a_folder_inside_an_untrusted_repository_is_unknown(tmp_path):
     # The record names this folder, but the documented key is the repository
     # root, which is not accepted: two readings, so crr claims neither.
@@ -180,6 +191,7 @@ def test_a_record_for_a_folder_inside_an_untrusted_repository_is_unknown(tmp_pat
     assert _trust(tmp_path, _accepted(inner)).trusted(str(inner)) is None
 
 
+@_posix_paths
 def test_trust_is_unknown_when_a_git_marker_cannot_be_checked(tmp_path, monkeypatch):
     projects = tmp_path / "projects"
     (projects / "p").mkdir(parents=True)
