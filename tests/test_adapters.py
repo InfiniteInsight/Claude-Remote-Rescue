@@ -546,7 +546,10 @@ def test_parse_ps_rows_with_args_column():
 
 
 def test_ps_snapshot_argv_includes_args():
-    assert pp._ps_snapshot_argv() == ["ps", "-A", "-o", "pid=,ppid=,pgid=,args="]
+    # -ww: unlimited width. Without it ps cuts each line at the screen width
+    # it assumes, and the claude argv0 or the --resume sid can be past the
+    # cut (#179). Both procps and the BSD/macOS ps take the doubled flag.
+    assert pp._ps_snapshot_argv() == ["ps", "-A", "-ww", "-o", "pid=,ppid=,pgid=,args="]
 
 
 def test_child_groups_returns_the_claude_group_not_the_shell_group():

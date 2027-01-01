@@ -185,7 +185,15 @@ class PsProcessProbe:
 def _ps_snapshot_argv() -> list[str]:
     # -A all processes; bare `=` headers -> no header line. args last so the
     # first three columns parse as ints and the remainder is the command line.
-    return ["ps", "-A", "-o", "pid=,ppid=,pgid=,args="]
+    #
+    # -ww (#179): no width limit. ps otherwise cuts each line at the screen
+    # width it assumes, and the end of the line is what is read here: the
+    # basename of a claude started by a long absolute path, and the sid after
+    # --resume. procps-ng leaves a pipe unlimited on its own but obeys COLUMNS
+    # from the environment even then (measured on 4.0.4: COLUMNS=80 gave 80
+    # characters, and -ww gave the whole line either way). The macOS ps
+    # documents the same doubled flag; that side is not measured here.
+    return ["ps", "-A", "-ww", "-o", "pid=,ppid=,pgid=,args="]
 
 
 def _parse_ps_rows(stdout: str) -> list[tuple[int, int, int, str]]:

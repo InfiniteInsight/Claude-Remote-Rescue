@@ -776,6 +776,15 @@ No tag or release has been cut yet. This section describes everything on
   counted as healthy also gets its journal entry, so it shows on the
   dashboard and in `crr rescued` rather than waiting out the stability
   window unseen.
+- crr reads whole command lines from `ps` (#179). Its process snapshot ran
+  `ps -o args=` without the wide-output flag, so `ps` could cut each line at
+  the screen width it assumed: 80 characters on Linux when `COLUMNS=80` is in
+  the environment, even into a pipe. A `claude` started by a long absolute
+  path then lost its basename and was not recognised, so its session read
+  Remote Control `unknown` and could not be kicked; and a `--resume <sid>`
+  past the cut was lost, so the watchdog no longer saw that the conversation
+  was already running. The snapshot now passes `-ww`. Today's launches use
+  the bare `claude`, so the first case was latent.
 
 ### Security
 
