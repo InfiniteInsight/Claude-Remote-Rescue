@@ -375,6 +375,98 @@ No tag or release has been cut yet. This section describes everything on
   `tray_claim_timeout_seconds`, `tray_result_timeout_seconds`,
   `tray_wait_step_seconds`. The app's side has been unit-tested but not yet
   run on Windows; `tray/OPERATOR-VERIFY.md` section L is the checklist.
+- **A new session can start with a first prompt.** `POST /api/new-session`
+  accepts an optional `"prompt"` beside `"cwd"`, and `crr new DIR --prompt
+  TEXT` does the same from a shell: the text becomes the last argument of
+  the `claude` command line, so the session opens with that message. The
+  page has no control for it yet.
+  - From the dashboard it needs the dashboard login: the route accepts a
+    prompt only on a request the enabled login accepted, and answers `403`
+    otherwise. A start without a prompt works as before.
+  - The text is passed as one argv element and never through a shell. It is
+    refused when its first non-blank character is `-` (claude would read an
+    option), when it is over `new_session_prompt_max_bytes` (8000) bytes of
+    UTF-8, or when it holds a control character other than tab or new line.
+  - crr does not journal, log or echo the prompt. It is visible in the
+    host's process list while that `claude` runs.
+  - Config defaults v38 adds `new_session_prompt_max_bytes` (range 1 to
+    11264: tmux refuses a command over 16 KiB). It applies on a dashboard
+    restart.
+  - Verified with a real tmux and a stand-in `claude` (quotes, `$(...)`,
+    `;`, new lines and 8000 bytes arrive as one unchanged argument). Not
+    verified against the real Claude Code: that it treats a trailing
+    argument as the first message is taken from its documented
+    `claude "query"` form.
+- **Create a folder from the New session endpoints.** `POST /api/mkdir`
+  with `{"parent": "<absolute path>", "name": "<folder name>"}` makes one
+  new directory inside a folder that exists, and answers `{contract, ok,
+  message, path}` (folder result v1), where `path` is the folder it made.
+  The page has no control for it yet.
+  - Exactly one directory: missing parents are never created, and anything
+    already at that path (a folder, a file, a symlink) is a refusal.
+  - The name must be a single component: no `/`, no NUL, not `.` or `..`,
+    at most 255 bytes, no control characters, no leading or trailing space,
+    not starting with `-`.
+  - The parent must be an enterable directory; one crr cannot confirm is
+    refused. The mode comes from the service's umask.
+  - Off with `new_session = false` (503), like `/api/new-session`.
+- **A limit on sessions started from the dashboard.** A start is refused
+  while `new_session_max_live` (8; `0` = no limit) sessions started by
+  **+ New session** or `crr new` are still running, with a message that
+  names the setting. Until now nothing bounded how many `claude` processes
+  one dashboard visitor could start.
+  - The journal entry of such a session now carries `origin:
+    "new-session"`, which makes the journal schema v5. crr counts entries
+    with that mark whose tmux session is live; sessions started in a
+    terminal, adopted or revived never count. An unreadable tmux refuses
+    the start.
+  - Entries written by earlier versions stay valid as they are and read as
+    `origin: null`. **Rolling back:** a crr older than this one does not
+    read a v5 entry. It skips each one as unreadable (`crr status` and
+    `crr doctor` name the files) until you upgrade again, as with every
+    earlier journal version.
+  - Config defaults v38 also adds `new_session_max_live`; it applies on a
+    dashboard restart (`crr new` reads it each time).
+- **Pinned folders for the New session picker (endpoints).** `POST
+  /api/pins` with `{"op": "pin" | "unpin", "path"}` keeps an ordered list
+  of folders in `pinned_folders.json` in the state directory (store
+  version 1, written atomically), up to `new_session_pin_cap` (20, config
+  defaults v38). The page's controls come separately.
+  - `GET /api/dirs` is now contract v2. It adds `pinned` (each `{path,
+    exists}`; a folder that has been deleted stays listed with `exists:
+    false` so it can be unpinned, and `null` means crr could not tell),
+    `pinned_degraded` (the pin file exists but cannot be read), `limits`
+    (`prompt_max_bytes`, `max_live`, and `live`, which is `null` when tmux
+    cannot say) and `prompt` (`available`, or `login-required` when a
+    first prompt would be refused because the dashboard login is not on).
+  - `pin` refuses a path that is not an existing folder; `unpin` works
+    whether or not the folder still exists.
+  - A pin file crr cannot read is reported and left untouched.
+- **Clone a repository from the New session endpoints.** `POST
+  /api/clone` with `{"parent", "url"}` and an optional `"name"` runs one
+  `git clone` into a new folder inside `parent` and answers with the folder
+  result (`path` is the new folder). The page's control comes separately.
+  - **Needs the dashboard login.** Accepted only from a logged-in request
+    with a passphrase set; with the login pending or switched off the
+    answer is `403`. `new_session_clone = false` removes the endpoint
+    (`503`) without touching the rest of New session.
+  - **Addresses are allowlisted:** `https://host/path`,
+    `ssh://[user@]host/path` and `user@host:path` only. `ext::`, `file://`,
+    local paths, `http://`, `git://`, anything starting with `-`,
+    credentials in the address, and any space, line break, NUL, `%` or
+    non-ASCII character are refused before anything runs.
+  - git runs as an argv list with `--` before the address, its protocol
+    policy pinned to https and ssh by `-c protocol.*` and
+    `GIT_ALLOW_PROTOCOL`, no submodules, no stdin, no terminal and no
+    askpass program.
+  - The destination is created first and must not exist. One clone at a
+    time; stopped after `new_session_clone_timeout_seconds` (90); a clone
+    that does not finish has its folder removed. On failure the reply
+    carries at most `new_session_clone_error_chars` (300) cleaned
+    characters of git's error output.
+  - `GET /api/dirs` is contract v3: `clone` is `available`,
+    `login-required`, `no-git` or `off`.
+  - Config defaults v38 also adds these three keys.
 
 ### Changed
 

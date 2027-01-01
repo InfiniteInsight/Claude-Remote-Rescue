@@ -262,13 +262,16 @@ def _dirs_payload(**over):
     base = {"contract": contracts.DIRS_CONTRACT_VERSION, "path": "/home/u",
             "parent": "/home", "home": "/home/u",
             "entries": [{"name": "p", "path": "/home/u/p"}],
-            "hidden": False, "truncated": False, "trusted": None, "suggested": ["/home/u/p"]}
+            "hidden": False, "truncated": False, "trusted": None, "suggested": ["/home/u/p"],
+            "pinned": [{"path": "/home/u/p", "exists": True}], "pinned_degraded": False,
+            "limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": 2},
+            "prompt": "login-required", "clone": "login-required"}
     base.update(over)
     return base
 
 
 def test_dirs_payload_roundtrips():
-    assert contracts.DIRS_CONTRACT_VERSION == 1
+    assert contracts.DIRS_CONTRACT_VERSION == 3
     contracts.validate_dirs_payload(_dirs_payload())
     # The filesystem root has no parent; trust is tri-state.
     contracts.validate_dirs_payload(_dirs_payload(path="/", parent=None))
@@ -276,8 +279,37 @@ def test_dirs_payload_roundtrips():
         contracts.validate_dirs_payload(_dirs_payload(trusted=trusted))
 
 
+def test_dirs_payload_v2_carries_pins_limits_and_the_prompt_state():
+    # A pinned folder's `exists` is tri-state: gone is not "could not tell".
+    for exists in (True, False, None):
+        contracts.validate_dirs_payload(_dirs_payload(
+            pinned=[{"path": "/home/u/p", "exists": exists}]))
+    contracts.validate_dirs_payload(_dirs_payload(pinned=[], pinned_degraded=True))
+    # `live` is null when tmux could not say; 0 is a real limit value ("none").
+    contracts.validate_dirs_payload(_dirs_payload(
+        limits={"prompt_max_bytes": 8000, "max_live": 0, "live": None}))
+    for state in contracts.DIRS_PROMPT_STATES:
+        contracts.validate_dirs_payload(_dirs_payload(prompt=state))
+    assert contracts.DIRS_PROMPT_STATES == ("available", "login-required")
+
+
+def test_dirs_payload_v3_says_whether_cloning_is_on_offer():
+    for state in contracts.DIRS_CLONE_STATES:
+        contracts.validate_dirs_payload(_dirs_payload(clone=state))
+    assert contracts.DIRS_CLONE_STATES == ("available", "login-required", "no-git", "off")
+    for bad in ("yes", True, None, ""):
+        with pytest.raises(contracts.ContractError):
+            contracts.validate_dirs_payload(_dirs_payload(clone=bad))
+    short = _dirs_payload()
+    del short["clone"]
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_dirs_payload(short)
+
+
 @pytest.mark.parametrize("over", [
     {"contract": 99},
+    {"contract": 1},                                   # the shape before pins
+    {"contract": 2},                                   # the shape before clone
     {"path": None},
     {"parent": 5},
     {"truncated": "no"},
@@ -288,10 +320,67 @@ def test_dirs_payload_roundtrips():
     {"entries": [{"name": 1, "path": "/home/u/p"}]},
     {"suggested": [1]},
     {"suggested": "/home/u"},
+    {"pinned": ["/home/u/p"]},                         # a bare path hides the flag
+    {"pinned": [{"path": "/home/u/p"}]},
+    {"pinned": [{"path": "/home/u/p", "exists": "yes"}]},
+    {"pinned": [{"path": 5, "exists": True}]},
+    {"pinned": [{"path": "/home/u/p", "exists": True, "trusted": True}]},
+    {"pinned": None},
+    {"pinned_degraded": None},
+    {"limits": None},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": 8}},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": 2, "extra": 1}},
+    {"limits": {"prompt_max_bytes": "8000", "max_live": 8, "live": 2}},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": True, "live": 2}},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": -1, "live": 2}},
+    {"limits": {"prompt_max_bytes": 0, "max_live": 8, "live": 2}},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": -1}},
+    {"limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": False}},
+    {"prompt": "yes"},
+    {"prompt": True},
 ])
 def test_dirs_payload_rejects_a_wrong_shape(over):
     with pytest.raises(contracts.ContractError):
         contracts.validate_dirs_payload(_dirs_payload(**over))
+
+
+# --- the folder result (/api/mkdir, /api/clone) ----------------------------
+
+def _folder_result(**over):
+    base = {"contract": contracts.FOLDER_RESULT_CONTRACT_VERSION, "ok": True,
+            "message": "created /home/u/new", "path": "/home/u/new"}
+    base.update(over)
+    return base
+
+
+def test_folder_result_roundtrips():
+    assert contracts.FOLDER_RESULT_CONTRACT_VERSION == 1
+    contracts.validate_folder_result(_folder_result())
+    contracts.validate_folder_result(_folder_result(ok=False, message="no", path=None))
+
+
+@pytest.mark.parametrize("over", [
+    {"contract": 2},
+    {"ok": "yes"},
+    {"message": None},
+    {"path": 5},
+    {"path": None},                               # ok without the folder it made
+    {"ok": False, "path": "/home/u/new"},         # a refusal that names a folder
+    {"path": ""},
+    {"path": "relative"},
+])
+def test_folder_result_rejects_a_wrong_shape(over):
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_folder_result(_folder_result(**over))
+
+
+def test_folder_result_rejects_a_missing_or_extra_key():
+    short = _folder_result()
+    del short["path"]
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_folder_result(short)
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_folder_result({**_folder_result(), "degraded": False})
 
 
 def test_dirs_payload_rejects_a_missing_or_extra_key():

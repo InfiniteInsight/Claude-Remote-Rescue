@@ -35,7 +35,15 @@ from typing import Any, Iterable, Mapping
 #    Also adds revived_at + host_deaths: uncounted host deaths get their own
 #    cap, cleared once a revival stays up (a revival that itself kills the
 #    VM must not be revived forever).
-JOURNAL_SCHEMA_VERSION = 4
+# v5 adds origin — how this entry came to exist, where crr itself knows:
+#    "new-session" for a session crr STARTED (the dashboard's New session,
+#    `crr new`), null for every other entry (registered by a shim, adopted,
+#    or written before v5 and upgraded). It is what `new_session_max_live`
+#    counts, so that limit never has to guess which sessions were started
+#    this way from a name or a flag. Entries stamped v1-v4 stay valid as
+#    they are; `journal.upgrade_entry` gives them origin null, which is the
+#    honest value: nothing recorded how they began. See JOURNAL_ORIGINS.
+JOURNAL_SCHEMA_VERSION = 5
 # v3 adds `tmux_session` (nullable per-session field; `detmux` op — 57195a5).
 #    Restored 2026-08-08 (#38): this line was DELETED by a later edit rather
 #    than superseded, which is how a ledger silently loses its own history.
@@ -147,6 +155,13 @@ SETTINGS_CONTRACT_VERSION = 1
 # which is how #49 widened them from {ok, message} to {ok, message, degraded}
 # with no version to bump and no validator to update.
 ACTION_CONTRACT_VERSION = 1
+# v1: what a picker endpoint that MAKES a folder returns (`POST /api/mkdir`,
+# `POST /api/clone`): `{contract, ok, message, path}`. `path` is the folder
+# this request created, so the picker can go straight into it without
+# working the path out itself (a clone's default name comes from its URL);
+# it is null exactly when `ok` is false. Not the action envelope: that has
+# no `path`, and its `degraded` has no meaning here.
+FOLDER_RESULT_CONTRACT_VERSION = 1
 # The launcher's machines panel (#N — Launcher/Machines Panel). Lists the
 # tailnet peers running crr, each row's reachability, and which one is this
 # machine. Brand new: no prior unversioned shape to backfill.
@@ -156,7 +171,22 @@ MACHINES_CONTRACT_VERSION = 1
 # part of the contract because both are "the server could not give you the
 # whole truth" answers a consumer must be able to see: a capped listing is
 # not the whole directory, and an unknown trust state is not "trusted".
-DIRS_CONTRACT_VERSION = 1
+# v2 adds what the picker's extras need, so the page asks nothing else:
+#    `pinned` (the user's pinned folders, each `{path, exists}` with a
+#    tri-state `exists`: a folder that has gone stays listed so it can be
+#    unpinned, and "could not tell" is not "gone"), `pinned_degraded` (the
+#    pin store exists but could not be read, so an empty `pinned` is not "no
+#    pins"), `limits` (`prompt_max_bytes`, `max_live`, and `live`: how many
+#    sessions started here are running, null when tmux could not say) and
+#    `prompt` (whether a first prompt would be accepted now; see
+#    DIRS_PROMPT_STATES). A v1 consumer would show a picker with no pins and
+#    no idea that a prompt needs the login.
+# v3 adds `clone`: whether `POST /api/clone` is on offer right now and, if
+#    not, why (DIRS_CLONE_STATES), so the picker shows a clone control only
+#    when it would work and otherwise says what is missing. A v2 consumer
+#    would offer nothing, which is safe; the bump is because the key set is
+#    exact.
+DIRS_CONTRACT_VERSION = 3
 # The Terminal view's pane read (`GET /api/pane`).
 # v1: brand new, no prior shape. `state` keeps "tmux could not say"
 # (`unknown`) apart from "confirmed ended" (`gone`), `truncated` says the
@@ -246,6 +276,13 @@ KICKS_STORE_VERSION = 1
 # v1: dashboard login — optional passphrase auth gate (spec 2026-08-26; see
 # crr.core.dashboard_auth). Brand new store: no prior unversioned shape.
 DASHBOARD_AUTH_STORE_VERSION = 1
+# v1: pinned_folders.json — the New session picker's pinned folders,
+# `{"v", "dirs": [absolute paths, in the order they were pinned]}` (see
+# crr.core.pins). Read back by whichever crr is installed later, so a file
+# this build does not understand is refused whole (the picker shows no pins
+# and says the store is unreadable) and is never overwritten. Brand new: no
+# prior unversioned shape.
+PINS_STORE_VERSION = 1
 # v1: config_overrides.json (#161) — the crr-owned overlay of settings
 # changes, layered over the user's hand-owned config.toml (which crr never
 # writes). Brand new: no prior unversioned shape.
@@ -314,6 +351,9 @@ def store_version_ok(raw: Any, current: int) -> bool:
 # --------------------------------------------------------------------------
 
 HOSTS = ("tab", "tmux", "ssh")
+# Journal `origin` (v5): the ways crr can KNOW an entry began. Null, not a
+# member, is "no record": a shim registration, an adoption, a pre-v5 entry.
+JOURNAL_ORIGINS = ("new-session",)
 SHELLS = ("zsh", "bash", "fish")
 SID_SOURCES = ("injected", "guessed", "verified")
 # "parked" (spec 2026-08-09, Phase 0) is a DISPLAY state only — a session
@@ -460,7 +500,8 @@ _JOURNAL_KEYS_V12 = (
     "updated",
 )
 _JOURNAL_KEYS_V3 = _JOURNAL_KEYS_V12 + ("revived_tx_mtime",)
-JOURNAL_KEYS = _JOURNAL_KEYS_V3 + ("revived_boot", "revived_at", "host_deaths")
+_JOURNAL_KEYS_V4 = _JOURNAL_KEYS_V3 + ("revived_boot", "revived_at", "host_deaths")
+JOURNAL_KEYS = _JOURNAL_KEYS_V4 + ("origin",)
 _JOURNAL_CLAUDE_KEYS_V1 = ("session_id", "sid_source", "started")
 JOURNAL_CLAUDE_KEYS = ("session_id", "sid_source", "started", "skip_permissions")
 
@@ -643,21 +684,26 @@ def _require_enum(value: Any, allowed: Iterable[str], what: str) -> None:
 # --------------------------------------------------------------------------
 
 def validate_journal_entry(entry: Any) -> None:
-    """Raise ContractError unless ``entry`` is a valid journal entry (v1 or v2)."""
+    """Raise ContractError unless ``entry`` is a valid journal entry (any
+    version from 1 to the current one, each with its own key set)."""
     entry = _require_mapping(entry, "journal entry")
     # 'v' selects the key set, so it is checked before the exact-keys pass.
     _require_type(entry.get("v"), int, "journal 'v'")
-    if entry["v"] not in (1, 2, 3, JOURNAL_SCHEMA_VERSION):
+    if entry["v"] not in (1, 2, 3, 4, JOURNAL_SCHEMA_VERSION):
         raise ContractError(
             f"journal 'v' is {entry['v']}, this build understands 1..{JOURNAL_SCHEMA_VERSION}"
         )
-    if entry["v"] >= 4:
+    if entry["v"] >= 5:
         keys = JOURNAL_KEYS
+    elif entry["v"] == 4:
+        keys = _JOURNAL_KEYS_V4
     elif entry["v"] == 3:
         keys = _JOURNAL_KEYS_V3
     else:
         keys = _JOURNAL_KEYS_V12
     _require_exact_keys(entry, keys, "journal entry")
+    if entry["v"] >= 5 and entry["origin"] is not None:
+        _require_enum(entry["origin"], JOURNAL_ORIGINS, "journal 'origin'")
     if entry["v"] >= 4:
         for key in ("revived_boot", "revived_at"):
             if entry[key] is not None:
@@ -938,11 +984,13 @@ EXCLUSIONS_PAYLOAD_KEYS = (
 )
 SETTINGS_PAYLOAD_KEYS = ("contract", "autokick", "resolved", "config_default", "degraded")
 ACTION_RESULT_KEYS = ("contract", "ok", "message", "degraded")
+FOLDER_RESULT_KEYS = ("contract", "ok", "message", "path")
 MACHINE_ROW_KEYS = ("name", "url", "online", "is_self", "os")
 MACHINES_PAYLOAD_KEYS = ("contract", "machines")
 DIRS_PAYLOAD_KEYS = (
     "contract", "path", "parent", "home", "entries", "hidden", "truncated",
-    "trusted", "suggested",
+    "trusted", "suggested", "pinned", "pinned_degraded", "limits", "prompt",
+    "clone",
 )
 DIR_ENTRY_KEYS = ("name", "path")
 PANE_PAYLOAD_KEYS = (
@@ -960,6 +1008,17 @@ CHAT_STATES = ("ok", "no-transcript", "gone", "unknown")
 CHAT_ROLES = ("user", "assistant", "tool")
 PANE_STATES = ("ok", "not-in-tmux", "gone", "unknown")
 PANE_INPUT_STATES = ("allowed", "login-required", "disabled")
+DIR_PIN_KEYS = ("path", "exists")
+DIRS_LIMIT_KEYS = ("prompt_max_bytes", "max_live", "live")
+# Whether `POST /api/new-session` would accept a first prompt right now.
+# "login-required": the dashboard login is not on (no passphrase set, or
+# login pending or switched off), so a prompt would be refused; the picker
+# shows why instead of a box that fails on submit.
+DIRS_PROMPT_STATES = ("available", "login-required")
+# Whether `POST /api/clone` would be attempted right now. "login-required"
+# as above; "no-git": there is no `git` where the dashboard runs; "off":
+# `new_session_clone = false` (the endpoint answers 503).
+DIRS_CLONE_STATES = ("available", "login-required", "no-git", "off")
 TUNNEL_PAYLOAD_KEYS = (
     "contract", "provider", "origin", "override", "config_default",
     "cloudflare_tunnel_name", "cloudflare_hostname",
@@ -1117,6 +1176,23 @@ def validate_action_result(payload: Any) -> None:
     for field in ("ok", "degraded"):
         _require_type(payload[field], bool, f"action result '{field}'")
     _require_type(payload["message"], str, "action result 'message'")
+
+
+def validate_folder_result(payload: Any) -> None:
+    """The result of /api/mkdir and /api/clone. `path` and `ok` cannot
+    disagree: a success names the folder it made, and a refusal names
+    none, so a client can never walk into a folder that was not created."""
+    payload = _require_mapping(payload, "folder result")
+    _require_exact_keys(payload, FOLDER_RESULT_KEYS, "folder result")
+    _require_contract(payload, FOLDER_RESULT_CONTRACT_VERSION, "folder result")
+    _require_type(payload["ok"], bool, "folder result 'ok'")
+    _require_type(payload["message"], str, "folder result 'message'")
+    if payload["ok"]:
+        _require_type(payload["path"], str, "folder result 'path'")
+        if not payload["path"].startswith("/"):
+            raise ContractError("folder result 'path' must be an absolute path")
+    elif payload["path"] is not None:
+        raise ContractError("folder result 'path' must be null when 'ok' is false")
 
 
 def validate_settings_payload(payload: Any) -> None:
@@ -1309,6 +1385,28 @@ def validate_dirs_payload(payload: Any) -> None:
     _require_type(payload["suggested"], list, "/api/dirs 'suggested'")
     for item in payload["suggested"]:
         _require_type(item, str, "/api/dirs 'suggested' item")
+    _require_type(payload["pinned"], list, "/api/dirs 'pinned'")
+    for row in payload["pinned"]:
+        row = _require_mapping(row, "/api/dirs pinned folder")
+        _require_exact_keys(row, DIR_PIN_KEYS, "/api/dirs pinned folder")
+        _require_type(row["path"], str, "/api/dirs pinned folder 'path'")
+        if row["exists"] is not None:
+            _require_type(row["exists"], bool, "/api/dirs pinned folder 'exists'")
+    _require_type(payload["pinned_degraded"], bool, "/api/dirs 'pinned_degraded'")
+    limits = _require_mapping(payload["limits"], "/api/dirs 'limits'")
+    _require_exact_keys(limits, DIRS_LIMIT_KEYS, "/api/dirs 'limits'")
+    _require_type(limits["prompt_max_bytes"], int, "/api/dirs 'limits.prompt_max_bytes'")
+    if limits["prompt_max_bytes"] < 1:
+        raise ContractError("/api/dirs 'limits.prompt_max_bytes' must be >= 1")
+    _require_type(limits["max_live"], int, "/api/dirs 'limits.max_live'")
+    if limits["max_live"] < 0:
+        raise ContractError("/api/dirs 'limits.max_live' must be >= 0")
+    if limits["live"] is not None:
+        _require_type(limits["live"], int, "/api/dirs 'limits.live'")
+        if limits["live"] < 0:
+            raise ContractError("/api/dirs 'limits.live' must be >= 0")
+    _require_enum(payload["prompt"], DIRS_PROMPT_STATES, "/api/dirs 'prompt'")
+    _require_enum(payload["clone"], DIRS_CLONE_STATES, "/api/dirs 'clone'")
 
 
 def _require_pid(value: Any, what: str) -> None:

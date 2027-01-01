@@ -160,6 +160,16 @@ class DashboardAuthStore:
     def bootstrap_dismissed(self) -> bool:
         return bool(self._read().get("bootstrap_dismissed", False))
 
+    def passphrase_set(self) -> bool:
+        """True when a passphrase hash and its salt are both stored, i.e.
+        there is something ``verify`` could succeed against. False for a
+        fresh install, after ``disable`` (which clears them), for a corrupt
+        store, and for a file whose ``login_enabled`` flag was set by hand
+        with no passphrase behind it."""
+        data = self._read()
+        h, s = data.get("passphrase_hash"), data.get("passphrase_salt")
+        return isinstance(h, str) and isinstance(s, str) and bool(h) and bool(s)
+
     def signing_secret(self) -> bytes | None:
         raw = self._read().get("signing_secret")
         if isinstance(raw, str):

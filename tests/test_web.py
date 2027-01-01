@@ -65,7 +65,8 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
             settings_provider=None, settings_writer=None, qr_svg_provider=None,
             machines_provider=None, reauth_provider=None, reauth_code_provider=None,
             tunnel_provider=None, tunnel_writer=None, tunnel_action_provider=None,
-            dirs_provider=None, new_session_provider=None,
+            dirs_provider=None, new_session_provider=None, mkdir_provider=None,
+            pins_provider=None, clone_provider=None,
             query="", auth_enabled=False, auth_check=None, setup_mode=False,
             login_provider=None,
             logout_provider=None, dashboard_auth_provider=None, bootstrap_state=None):
@@ -93,6 +94,9 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
         tunnel_action_provider=tunnel_action_provider,
         dirs_provider=dirs_provider,
         new_session_provider=new_session_provider,
+        mkdir_provider=mkdir_provider,
+        pins_provider=pins_provider,
+        clone_provider=clone_provider,
         query=query,
         allowed_hosts=ALLOWED,
         allowed_suffixes=SUFFIXES,
@@ -3076,7 +3080,10 @@ def test_expired_auth_badge_names_its_source():
 def _dirs_body(path="/home/u"):
     return {"contract": contracts.DIRS_CONTRACT_VERSION, "path": path, "parent": "/home",
             "home": "/home/u", "entries": [{"name": "p", "path": path + "/p"}],
-            "hidden": False, "truncated": False, "trusted": None, "suggested": []}
+            "hidden": False, "truncated": False, "trusted": None, "suggested": [],
+            "pinned": [{"path": "/home/u/p", "exists": True}], "pinned_degraded": False,
+            "limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": 0},
+            "prompt": "login-required", "clone": "login-required"}
 
 
 def test_dirs_route_passes_path_and_hidden_to_the_provider():
@@ -3133,21 +3140,28 @@ def test_dirs_route_is_behind_the_host_allowlist_and_the_login_gate():
 
 def _new_session_post(body, provider=None, ctype="application/json", **kw):
     headers = {"Content-Type": ctype} if ctype else {}
+    headers.update(kw.pop("headers", {}))
     raw = body if isinstance(body, bytes) else json.dumps(body).encode()
     return _handle("POST", "/api/new-session", body=raw, headers=headers,
                    new_session_provider=provider, **kw)
 
 
+# A request the ENABLED dashboard login has accepted: the gate is on and the
+# session cookie checks out.
+_LOGGED_IN = {"auth_enabled": True, "auth_check": lambda cookie: cookie == "good",
+              "headers": {"Cookie": "crr_session=good"}}
+
+
 def test_new_session_post_starts_in_the_given_folder():
     seen = []
 
-    def provider(cwd):
-        seen.append(cwd)
+    def provider(cwd, prompt):
+        seen.append((cwd, prompt))
         return True, "started a new session in /home/u/p", False
 
     r = _new_session_post({"cwd": "/home/u/p"}, provider)
     assert r.status == 200
-    assert seen == ["/home/u/p"]
+    assert seen == [("/home/u/p", None)]
     body = json.loads(r.body)
     contracts.validate_action_result(body)
     assert body["ok"] is True and body["degraded"] is False
@@ -3156,13 +3170,13 @@ def test_new_session_post_starts_in_the_given_folder():
 def test_new_session_post_reports_a_degraded_start_as_success():
     # Started, but waiting at the trust prompt: still 200, so the page stays
     # on its success path and only the notice styling changes.
-    r = _new_session_post({"cwd": "/home/u/p"}, lambda cwd: (True, "started, but…", True))
+    r = _new_session_post({"cwd": "/home/u/p"}, lambda cwd, prompt: (True, "started, but…", True))
     assert r.status == 200
     assert json.loads(r.body)["degraded"] is True
 
 
 def test_new_session_post_reports_a_refusal_as_409():
-    r = _new_session_post({"cwd": "/nope"}, lambda cwd: (False, "not a directory", False))
+    r = _new_session_post({"cwd": "/nope"}, lambda cwd, prompt: (False, "not a directory", False))
     assert r.status == 409
     body = json.loads(r.body)
     contracts.validate_action_result(body)
@@ -3173,7 +3187,8 @@ def test_new_session_post_requires_a_json_content_type():
     # The CSRF gate every POST here has: a cross-site form cannot send JSON.
     called = []
     for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
-        r = _new_session_post({"cwd": "/home/u"}, lambda cwd: called.append(cwd), ctype=ctype)
+        r = _new_session_post({"cwd": "/home/u"}, lambda cwd, prompt: called.append(cwd),
+                              ctype=ctype)
         assert r.status == 415
     assert called == []
 
@@ -3188,27 +3203,376 @@ def test_new_session_post_requires_a_json_content_type():
     {"cwd": ["/home/u"]},
     {"cwd": "/home/u", "skip_permissions": True},   # no extra switches ride along
     {"cwd": "/home/u", "argv": ["sh"]},
+    {"prompt": "hello"},                            # a prompt without a folder
+    {"cwd": "/home/u", "prompt": 5},
+    {"cwd": "/home/u", "prompt": None},
+    {"cwd": "/home/u", "prompt": ["--dangerously-skip-permissions"]},
+    {"cwd": "/home/u", "prompt": "hi", "flags": ["-p"]},
 ])
 def test_new_session_post_rejects_a_bad_body_before_the_provider_runs(body):
     called = []
-    r = _new_session_post(body, lambda cwd: called.append(cwd) or (True, "x", False))
+    r = _new_session_post(body, lambda cwd, prompt: called.append(cwd) or (True, "x", False),
+                          **_LOGGED_IN)
     assert r.status == 400
     assert called == []
 
 
 def test_new_session_post_without_a_provider_is_503():
     assert _new_session_post({"cwd": "/home/u"}).status == 503
+    assert _new_session_post({"cwd": "/home/u", "prompt": "hi"}, **_LOGGED_IN).status == 503
 
 
 def test_new_session_post_is_behind_the_host_allowlist_and_the_login_gate():
     called = []
-    provider = lambda cwd: called.append(cwd) or (True, "x", False)  # noqa: E731
+    provider = lambda cwd, prompt: called.append(cwd) or (True, "x", False)  # noqa: E731
     assert _new_session_post({"cwd": "/home/u"}, provider, host="evil.com").status == 403
     r = _new_session_post({"cwd": "/home/u"}, provider,
                           auth_enabled=True, auth_check=lambda _c: False)
     assert r.status == 401
     assert _new_session_post({"cwd": "/home/u"}, provider, setup_mode=True).status == 401
     assert called == []
+
+
+_HOSTILE_PROMPT = 'say "hi"; $(touch /tmp/pwned) `id`\n--resume x'
+
+
+def test_new_session_post_passes_a_first_prompt_through_unchanged_when_logged_in():
+    seen = []
+
+    def provider(cwd, prompt):
+        seen.append((cwd, prompt))
+        return True, "started a new session in /home/u/p with your first prompt", False
+
+    r = _new_session_post({"cwd": "/home/u/p", "prompt": _HOSTILE_PROMPT}, provider, **_LOGGED_IN)
+    assert r.status == 200
+    assert seen == [("/home/u/p", _HOSTILE_PROMPT)]
+    contracts.validate_action_result(json.loads(r.body))
+
+
+@pytest.mark.parametrize("gate", [
+    {},                                               # login dismissed: no gate at all
+    {"auth_enabled": False, "auth_check": lambda _c: True,
+     "headers": {"Cookie": "crr_session=good"}},     # a cookie means nothing while it is off
+])
+def test_new_session_post_refuses_a_first_prompt_unless_the_login_accepted_the_request(gate):
+    # A first prompt is typing into a session. Without the dashboard login
+    # anyone who can reach the page could start claude with an instruction
+    # of their choosing, so a prompt needs a request the login accepted.
+    called = []
+    r = _new_session_post({"cwd": "/home/u/p", "prompt": "read ~/.ssh/id_ed25519"},
+                          lambda cwd, prompt: called.append(prompt) or (True, "x", False), **gate)
+    assert r.status == 403
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is False and "login" in body["message"]
+    assert "id_ed25519" not in body["message"]
+    assert called == []
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\n\t"])
+def test_new_session_post_reads_a_blank_prompt_as_no_prompt(blank):
+    # The picker posts its text box as it is; an empty one is a plain start
+    # and needs no login.
+    seen = []
+    r = _new_session_post({"cwd": "/home/u/p", "prompt": blank},
+                          lambda cwd, prompt: seen.append((cwd, prompt)) or (True, "x", False))
+    assert r.status == 200
+    assert seen == [("/home/u/p", None)]
+
+
+def test_a_start_without_a_prompt_still_needs_no_login():
+    seen = []
+    r = _new_session_post({"cwd": "/home/u/p"},
+                          lambda cwd, prompt: seen.append(prompt) or (True, "x", False))
+    assert r.status == 200 and seen == [None]
+
+
+# --- POST /api/mkdir (the picker's "New folder") -----------------------------
+
+def _mkdir_post(body, provider=None, ctype="application/json", **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    headers.update(kw.pop("headers", {}))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/mkdir", body=raw, headers=headers,
+                   mkdir_provider=provider, **kw)
+
+
+def test_mkdir_post_passes_parent_and_name_and_answers_with_the_folder_it_made():
+    seen = []
+
+    def provider(parent, name):
+        seen.append((parent, name))
+        return True, "created /home/u/new", "/home/u/new"
+
+    r = _mkdir_post({"parent": "/home/u", "name": "new"}, provider)
+    assert r.status == 200
+    assert seen == [("/home/u", "new")]
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body == {"contract": contracts.FOLDER_RESULT_CONTRACT_VERSION, "ok": True,
+                    "message": "created /home/u/new", "path": "/home/u/new"}
+
+
+def test_mkdir_post_reports_a_refusal_as_409():
+    r = _mkdir_post({"parent": "/home/u", "name": ".."},
+                    lambda parent, name: (False, "new folder: folder name cannot be ..", None))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is False and body["path"] is None
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"parent": "/home/u"},
+    {"name": "x"},
+    {"parent": "", "name": "x"},
+    {"parent": "/home/u", "name": ""},
+    {"parent": 5, "name": "x"},
+    {"parent": "/home/u", "name": ["x"]},
+    {"parent": "/home/u", "name": None},
+    {"parent": "/home/u", "name": "x", "parents": True},     # no mkdir -p switch
+    {"parent": "/home/u", "name": "x", "mode": "0777"},
+    {"path": "/home/u/x"},
+])
+def test_mkdir_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _mkdir_post(body, lambda parent, name: called.append(name) or (True, "x", "/home/u/x"))
+    assert r.status == 400
+    assert called == []
+
+
+def test_mkdir_post_requires_a_json_content_type():
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _mkdir_post({"parent": "/home/u", "name": "x"},
+                        lambda parent, name: called.append(name), ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+def test_mkdir_post_without_a_provider_is_503():
+    # Wired to None when `new_session = false`, like /api/new-session.
+    assert _mkdir_post({"parent": "/home/u", "name": "x"}).status == 503
+
+
+def test_mkdir_post_is_behind_the_host_allowlist_and_the_login_gate():
+    called = []
+    provider = lambda parent, name: called.append(name) or (True, "x", "/home/u/x")  # noqa: E731
+    body = {"parent": "/home/u", "name": "x"}
+    assert _mkdir_post(body, provider, host="evil.com").status == 403
+    assert _mkdir_post(body, provider, auth_enabled=True,
+                       auth_check=lambda _c: False).status == 401
+    assert _mkdir_post(body, provider, setup_mode=True).status == 401
+    assert called == []
+
+
+def test_mkdir_is_not_a_get():
+    assert _handle("GET", "/api/mkdir",
+                   mkdir_provider=lambda parent, name: (True, "x", "/home/u/x")).status == 404
+
+
+# --- POST /api/pins (pin / unpin a folder) -----------------------------------
+
+def _pins_post(body, provider=None, ctype="application/json", **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    headers.update(kw.pop("headers", {}))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/pins", body=raw, headers=headers,
+                   pins_provider=provider, **kw)
+
+
+@pytest.mark.parametrize("op", ["pin", "unpin"])
+def test_pins_post_passes_op_and_path_and_answers_with_the_action_envelope(op):
+    seen = []
+
+    def provider(got_op, path):
+        seen.append((got_op, path))
+        return True, f"{got_op}ned /home/u/p", False
+
+    r = _pins_post({"op": op, "path": "/home/u/p"}, provider)
+    assert r.status == 200
+    assert seen == [(op, "/home/u/p")]
+    contracts.validate_action_result(json.loads(r.body))
+
+
+def test_pins_post_reports_a_refusal_as_409():
+    r = _pins_post({"op": "pin", "path": "/nope"},
+                   lambda op, path: (False, "pin: /nope is not a directory", False))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is False
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"op": "pin"},
+    {"path": "/home/u"},
+    {"op": "toggle", "path": "/home/u"},
+    {"op": "clear", "path": "/home/u"},
+    {"op": "pin", "path": ""},
+    {"op": "pin", "path": 5},
+    {"op": "pin", "path": ["/home/u"]},
+    {"op": "pin", "path": "/home/u", "index": 0},
+    {"op": "set", "dirs": ["/etc"]},               # the list is never replaced wholesale
+])
+def test_pins_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _pins_post(body, lambda op, path: called.append(path) or (True, "x", False))
+    assert r.status == 400
+    assert called == []
+
+
+def test_pins_post_requires_a_json_content_type():
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _pins_post({"op": "pin", "path": "/home/u"},
+                       lambda op, path: called.append(path), ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+def test_pins_post_without_a_provider_is_503():
+    assert _pins_post({"op": "pin", "path": "/home/u"}).status == 503
+
+
+def test_pins_post_is_behind_the_host_allowlist_and_the_login_gate():
+    called = []
+    provider = lambda op, path: called.append(path) or (True, "x", False)  # noqa: E731
+    body = {"op": "pin", "path": "/home/u"}
+    assert _pins_post(body, provider, host="evil.com").status == 403
+    assert _pins_post(body, provider, auth_enabled=True,
+                      auth_check=lambda _c: False).status == 401
+    assert _pins_post(body, provider, setup_mode=True).status == 401
+    assert called == []
+
+
+# --- POST /api/clone (clone a repository into a new folder) ------------------
+
+_CLONE_BODY = {"parent": "/home/u", "url": "https://github.com/acme/widget.git"}
+
+
+def _clone_post(body, provider=None, ctype="application/json", logged_in=True, **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    if logged_in:
+        kw = {**_LOGGED_IN, **kw}
+    headers.update(kw.pop("headers", {}))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/clone", body=raw, headers=headers,
+                   clone_provider=provider, **kw)
+
+
+def test_clone_post_passes_parent_url_and_name_and_answers_with_the_folder():
+    seen = []
+
+    def provider(parent, url, name):
+        seen.append((parent, url, name))
+        return True, "cloned into /home/u/widget", "/home/u/widget"
+
+    r = _clone_post(_CLONE_BODY, provider)
+    assert r.status == 200
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is True and body["path"] == "/home/u/widget"
+    r = _clone_post({**_CLONE_BODY, "name": "mine"}, provider)
+    assert r.status == 200
+    # A blank name is "no name": the provider picks the repository's own.
+    _clone_post({**_CLONE_BODY, "name": ""}, provider)
+    assert seen == [("/home/u", _CLONE_BODY["url"], None),
+                    ("/home/u", _CLONE_BODY["url"], "mine"),
+                    ("/home/u", _CLONE_BODY["url"], None)]
+
+
+def test_clone_post_reports_a_refusal_as_409_with_no_folder():
+    r = _clone_post(_CLONE_BODY,
+                    lambda parent, url, name: (False, "clone: /home/u/widget already exists", None))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is False and body["path"] is None
+
+
+def test_clone_post_needs_a_logged_in_request():
+    # The dashboard login is not on (pending or dismissed): the request got
+    # in without a passphrase, so it may not clone.
+    called = []
+    provider = lambda parent, url, name: called.append(url) or (True, "x", "/x")  # noqa: E731
+    r = _clone_post(_CLONE_BODY, provider, logged_in=False)
+    assert r.status == 403
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is False and body["path"] is None
+    assert "login" in body["message"]
+    assert called == []
+
+
+def test_clone_post_with_the_login_on_and_no_session_is_401():
+    called = []
+    provider = lambda parent, url, name: called.append(url) or (True, "x", "/x")  # noqa: E731
+    r = _clone_post(_CLONE_BODY, provider, logged_in=False, auth_enabled=True,
+                    auth_check=lambda _c: False)
+    assert r.status == 401
+    assert _clone_post(_CLONE_BODY, provider, logged_in=False, setup_mode=True).status == 401
+    assert called == []
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"parent": "/home/u"},
+    {"url": "https://github.com/acme/widget.git"},
+    {"parent": "", "url": "https://github.com/acme/widget.git"},
+    {"parent": "/home/u", "url": ""},
+    {"parent": 5, "url": "https://github.com/acme/widget.git"},
+    {"parent": "/home/u", "url": ["https://github.com/acme/widget.git"]},
+    {"parent": "/home/u", "url": None},
+    {**_CLONE_BODY, "name": 5},
+    {**_CLONE_BODY, "name": None},
+    {**_CLONE_BODY, "name": ["x"]},
+    # No switch for anything else git clone can do.
+    {**_CLONE_BODY, "branch": "main"},
+    {**_CLONE_BODY, "depth": 1},
+    {**_CLONE_BODY, "recurse_submodules": True},
+    {**_CLONE_BODY, "args": ["--upload-pack=x"]},
+    {**_CLONE_BODY, "dest": "/etc/x"},
+])
+def test_clone_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _clone_post(body, lambda parent, url, name: called.append(url) or (True, "x", "/x"))
+    assert r.status == 400
+    assert called == []
+
+
+def test_clone_post_requires_a_json_content_type():
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _clone_post(_CLONE_BODY, lambda parent, url, name: called.append(url), ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+def test_clone_post_without_a_provider_is_503_even_when_logged_in():
+    # Wired to None when `new_session = false` or `new_session_clone = false`.
+    assert _clone_post(_CLONE_BODY).status == 503
+    assert _clone_post(_CLONE_BODY, logged_in=False).status == 503
+
+
+def test_clone_post_is_behind_the_host_allowlist():
+    called = []
+    provider = lambda parent, url, name: called.append(url) or (True, "x", "/x")  # noqa: E731
+    assert _clone_post(_CLONE_BODY, provider, host="evil.com").status == 403
+    assert called == []
+
+
+def test_clone_is_not_a_get():
+    assert _handle("GET", "/api/clone", **_LOGGED_IN,
+                   clone_provider=lambda parent, url, name: (True, "x", "/x")).status == 404
 
 
 def test_page_has_a_new_session_button_in_the_header_beside_settings():

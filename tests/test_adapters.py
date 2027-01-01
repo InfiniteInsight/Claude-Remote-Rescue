@@ -420,6 +420,79 @@ def test_new_session_forwards_the_pane_title(tmp_path, monkeypatch):
         subprocess.run(["tmux", "kill-server"], capture_output=True)
 
 
+_ARGV_PROMPTS = [
+    'say "hi" and \'bye\'',
+    "$(touch PWNED) `touch PWNED` ${HOME} $HOME",
+    "a; touch PWNED; b",
+    "ends with a semicolon;",
+    ";",
+    "ends with backslash-semicolon\\;",
+    "ends with a backslash\\",
+    "line one\nline two\r\n\tindented",
+    "#{pane_pid} #(touch PWNED) #S %1 %%",
+    "&& touch PWNED || true | tee PWNED > PWNED < /dev/null &",
+    "  padded  ",
+    "naïve 日本語 🙂",
+    "x" * 8000,
+]
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None or os.name == "nt",
+                    reason="needs tmux and a POSIX sh")
+@pytest.mark.parametrize("wrapped", [True, False], ids=["exit-hook", "bare"])
+def test_a_first_prompt_reaches_claude_as_exactly_one_unchanged_argument(
+        tmp_path, monkeypatch, wrapped):
+    # The whole path a dashboard prompt takes, with a real tmux and a real
+    # sh: new_session.launch_argv -> reviver.exit_hook_argv -> RealTmux. The
+    # stand-in `claude` writes the argv it received; nothing here starts the
+    # real one.
+    from crr.core import new_session, reviver
+
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path / "tmux"))
+    (tmp_path / "tmux").mkdir()
+    monkeypatch.delenv("TMUX", raising=False)
+    bindir, out, work = tmp_path / "bin", tmp_path / "out", tmp_path / "work"
+    for d in (bindir, out, work):
+        d.mkdir()
+    standin = bindir / "claude"
+    standin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        f"out = {str(out)!r}\n"
+        "name = sys.argv[2] + '.json'\n"
+        "with open(os.path.join(out, name + '.tmp'), 'w') as fh:\n"
+        "    json.dump(sys.argv[1:], fh)\n"
+        "os.replace(os.path.join(out, name + '.tmp'), os.path.join(out, name))\n"
+        "time.sleep(30)\n")
+    standin.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    t = tmux.RealTmux(timeout_seconds=10)
+    try:
+        for i, prompt in enumerate(_ARGV_PROMPTS):
+            sid = f"00000000-0000-4000-8000-{i:012d}"
+            argv = new_session.launch_argv(sid, str(work), remote_control=True,
+                                           prompt=new_session.clean_prompt(prompt, max_bytes=8000))
+            if wrapped:
+                argv = reviver.exit_hook_argv(argv, "/nonexistent/crr")
+            t.new_detached_session(f"crr-{sid}", str(work), argv)
+        import json as _json
+        for i, prompt in enumerate(_ARGV_PROMPTS):
+            sid = f"00000000-0000-4000-8000-{i:012d}"
+            got = out / f"{sid}.json"
+            deadline = time.monotonic() + 10
+            while not got.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert got.exists(), f"claude never started for prompt {i}: {prompt[:40]!r}"
+            assert _json.loads(got.read_text()) == [
+                "--session-id", sid, "--remote-control", "work", prompt]
+        # Nothing in any prompt was run by a shell or by tmux.
+        assert list(work.iterdir()) == []
+        assert t.list_sessions() == {
+            f"crr-00000000-0000-4000-8000-{i:012d}" for i in range(len(_ARGV_PROMPTS))}
+    finally:
+        subprocess.run(["tmux", "kill-server"], capture_output=True)
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None or os.name == "nt",
                     reason="needs tmux and a POSIX sh")
 @pytest.mark.parametrize("folder", [

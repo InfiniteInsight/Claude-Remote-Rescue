@@ -261,6 +261,11 @@ SID_ACTIONS = ("retrack", "adopt", "takeover", "autokick-on", "autokick-off",
                "skip-permissions-on", "skip-permissions-off", "restore-host-crash-loop")
 
 
+# The two things POST /api/pins does (crr.core.pins). An allowlist, like
+# ACTIONS: the op is never reflected into a call.
+PIN_OPS = ("pin", "unpin")
+
+
 # Rows per page in the dashboard's discoverable modal (see crr.core.config's
 # `discoverable_page_size` — that DEFAULTS entry is the injectable prior;
 # this constant only supplies the fallback for the query-param parse below).
@@ -300,6 +305,18 @@ def _plain(status: int, text: str) -> Response:
 
 def _json(status: int, obj: Any) -> Response:
     return _resp(status, "application/json", json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+
+def _folder_result(ok: bool, message: str, path: str | None) -> dict:
+    """The stamped reply of the endpoints that make a folder (/api/mkdir,
+    /api/clone). A refusal never names a folder, whatever the provider
+    handed back."""
+    return {
+        "contract": contracts.FOLDER_RESULT_CONTRACT_VERSION,
+        "ok": bool(ok),
+        "message": str(message),
+        "path": path if ok else None,
+    }
 
 
 def _action_result(ok: bool, message: str, degraded: bool) -> dict:
@@ -343,7 +360,10 @@ def handle_request(
     tunnel_writer: Callable[[Any], dict[str, Any]] | None = None,
     tunnel_action_provider: Callable[[str], dict[str, Any]] | None = None,
     dirs_provider: Callable[[str, bool], dict[str, Any]] | None = None,
-    new_session_provider: Callable[[str], tuple[bool, str, bool]] | None = None,
+    new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
+    mkdir_provider: Callable[[str, str], tuple[bool, str, str | None]] | None = None,
+    pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
+    clone_provider: Callable[[str, str, str | None], tuple[bool, str, str | None]] | None = None,
     pane_provider: Callable[[int], dict[str, Any]] | None = None,
     pane_input_provider: (
         Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
@@ -387,9 +407,14 @@ def handle_request(
     # setup one — see cli.py's auth_enabled_fn/setup_mode_fn). Placed after
     # the host allowlist (that gate always wins) but before all routing, so
     # no branch below ever runs unauthenticated.
-    # True only once THIS request's session cookie has been checked against
-    # the enabled login, a few lines down. Typing into a session
-    # (/api/pane-input) requires it; no other state of the dashboard sets it.
+    #
+    # `authenticated` is the fact the login-only routes below ask for (typing
+    # into a session, a first prompt, cloning): THIS request carried a session
+    # cookie that the ENABLED login accepted. It is set in exactly one place,
+    # after that check, so it cannot be true while the login is off, pending,
+    # dismissed or corrupt (a corrupt store's auth_check never succeeds), and
+    # it is read from the same answer that let the request through, never
+    # from a second look at the store that could disagree with the first.
     authenticated = False
     if auth_enabled and auth_check is not None:
         # ENABLED (or CORRUPT, which is ENABLED with an auth_check that can
@@ -782,12 +807,14 @@ def handle_request(
             # Start a fresh claude in a chosen folder. Same CSRF posture as
             # /api/action (host allowlist already ran; JSON content-type
             # gate; no CORS headers are ever emitted). The body is EXACTLY
-            # {"cwd": "<path>"}: the folder is the only thing a caller
+            # {"cwd": "<path>"}, or that plus {"prompt": "<text>"}: the
+            # folder and claude's first message are the only things a caller
             # chooses. The command line, the session id and every flag are
             # crr's, so nothing here can carry an argv or switch a permission
-            # mode. The provider owns path validation and reports a refusal
-            # as ok=False (409), in the same stamped envelope the two action
-            # endpoints return.
+            # mode (the provider refuses a prompt claude would read as an
+            # option). The provider owns path and prompt validation and
+            # reports a refusal as ok=False (409), in the same stamped
+            # envelope the two action endpoints return.
             ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
                 return _plain(415, "content-type must be application/json")
@@ -796,12 +823,117 @@ def handle_request(
             except (ValueError, TypeError):
                 return _plain(400, "invalid JSON")
             cwd = data.get("cwd") if isinstance(data, dict) else None
-            if not isinstance(data, dict) or set(data) != {"cwd"} \
-                    or not isinstance(cwd, str) or not cwd:
-                return _plain(400, 'expected {"cwd": "<absolute path>"}')
+            if not isinstance(data, dict) or not {"cwd"} <= set(data) <= {"cwd", "prompt"} \
+                    or not isinstance(cwd, str) or not cwd \
+                    or not isinstance(data.get("prompt", ""), str):
+                return _plain(400, 'expected {"cwd": "<absolute path>"}, '
+                                   'optionally with "prompt": "<text>"')
             if new_session_provider is None:
                 return _plain(503, "new sessions unavailable")
-            ok, message, degraded = new_session_provider(cwd)
+            # A blank prompt is no prompt: the picker posts its text box as
+            # it is.
+            prompt = data.get("prompt") or ""
+            prompt = prompt if prompt.strip() else None
+            if prompt is not None and not authenticated:
+                # A first prompt is typing into a session, so it needs what
+                # session input needs: a request the dashboard login
+                # accepted. Without one, anyone who can reach the page could
+                # start claude with an instruction of their choosing. A
+                # start with no prompt is unchanged. The refusal never
+                # repeats the prompt.
+                return _json(403, _action_result(
+                    False,
+                    "a first prompt needs the dashboard login: turn it on in "
+                    "Settings (set a passphrase) and log in. You can still "
+                    "start the session without a prompt.",
+                    False))
+            ok, message, degraded = new_session_provider(cwd, prompt)
+            return _json(200 if ok else 409, _action_result(ok, message, degraded))
+
+        if path == "/api/mkdir":
+            # The folder picker's "New folder": one new directory inside a
+            # folder that exists. Same CSRF posture as /api/new-session, and
+            # off with it (no provider, 503). The body is EXACTLY
+            # {"parent": "<path>", "name": "<name>"}: there is no switch for
+            # creating missing parents, choosing a mode or replacing what is
+            # there. The provider owns the path and name rules
+            # (new_session.make_folder) and returns (ok, message, path); a
+            # refusal is ok=False (409). The reply is the folder result,
+            # which names the folder that was made.
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            if not isinstance(data, dict) or set(data) != {"parent", "name"} \
+                    or not all(isinstance(data[k], str) and data[k] for k in ("parent", "name")):
+                return _plain(400, 'expected {"parent": "<absolute path>", "name": "<folder name>"}')
+            if mkdir_provider is None:
+                return _plain(503, "new sessions unavailable")
+            ok, message, made = mkdir_provider(data["parent"], data["name"])
+            return _json(200 if ok else 409, _folder_result(ok, message, made))
+
+        if path == "/api/clone":
+            # Clone a repository into a new folder inside `parent`
+            # (crr.core.clone). The body is {"parent", "url"} and,
+            # optionally, "name": there is no field for a branch, a depth,
+            # submodules or any other git option. Off with New session or
+            # with `new_session_clone = false` (no provider, 503).
+            #
+            # This is the one picker endpoint that makes the host fetch
+            # from an address the request chose, so it needs a LOGGED-IN
+            # request: with the dashboard login pending or switched off,
+            # `authenticated` is False and the answer is 403. The provider owns
+            # every rule about the address, the name and the parent.
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            if not isinstance(data, dict) \
+                    or not {"parent", "url"} <= set(data) <= {"parent", "url", "name"} \
+                    or not all(isinstance(data[k], str) and data[k] for k in ("parent", "url")) \
+                    or not isinstance(data.get("name", ""), str):
+                return _plain(400, 'expected {"parent": "<absolute path>", '
+                                   '"url": "<repository address>", "name": "<optional folder name>"}')
+            if clone_provider is None:
+                return _plain(503, "cloning unavailable")
+            if not authenticated:
+                return _json(403, _folder_result(
+                    False,
+                    "cloning a repository needs the dashboard login: turn it on in "
+                    "Settings (set a passphrase) and log in.",
+                    None))
+            ok, message, made = clone_provider(data["parent"], data["url"],
+                                               data.get("name") or None)
+            return _json(200 if ok else 409, _folder_result(ok, message, made))
+
+        if path == "/api/pins":
+            # Pin or unpin a folder for the picker (crr.core.pins). Same
+            # CSRF posture as /api/mkdir, and off with it (no provider,
+            # 503). The body is EXACTLY {"op": "pin"|"unpin", "path":
+            # "<path>"}: one folder at a time, so a request can never
+            # replace the whole list. The provider owns the path rules and
+            # reports a refusal as ok=False (409). The pins themselves come
+            # back in GET /api/dirs (`pinned`).
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            if not isinstance(data, dict) or set(data) != {"op", "path"} \
+                    or data["op"] not in PIN_OPS \
+                    or not isinstance(data["path"], str) or not data["path"]:
+                return _plain(400, 'expected {"op": "pin"|"unpin", "path": "<absolute path>"}')
+            if pins_provider is None:
+                return _plain(503, "new sessions unavailable")
+            ok, message, degraded = pins_provider(data["op"], data["path"])
             return _json(200 if ok else 409, _action_result(ok, message, degraded))
 
         if path == "/api/pane-input":

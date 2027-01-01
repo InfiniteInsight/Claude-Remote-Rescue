@@ -130,7 +130,7 @@ allowlist above is what keeps strangers off it in the first place.
 
 The **+ New session** button (and `crr new`) is the one place the dashboard
 does more than act on sessions it already tracks. Inside the boundary above
-it adds two capabilities, both limited to what the user running the
+it adds the capabilities below, each limited to what the user running the
 dashboard service can already do in a shell:
 
 - **Listing directory names.** `GET /api/dirs?path=<absolute path>` returns
@@ -140,25 +140,166 @@ dashboard service can already do in a shell:
   It is not confined to your home directory, because projects live in other
   places (`/srv`, `/mnt/c/...`).
 - **Starting `claude` in a chosen folder.** `POST /api/new-session` takes
-  exactly one field, `cwd`. The command line is fixed by crr
-  (`claude --session-id <uuid> --remote-control <name>`, as an argv list);
-  the request cannot add flags, set a prompt, or choose a program. The
+  `cwd` and, optionally, `prompt`, and no other field. The command line is
+  fixed by crr (`claude --session-id <uuid> --remote-control <name>`, as an
+  argv list); the request cannot add flags or choose a program. The
   Remote Control name is derived from the folder's last path component.
   crr never passes a permission-skipping flag here.
+- **Giving that `claude` its first message.** `prompt` (and
+  `crr new DIR --prompt TEXT`) becomes the last argument of that command
+  line, so the session starts with it. What keeps it a message and nothing
+  else:
+  - **It needs the dashboard login.** A prompt is typing into a session.
+    The route accepts one only on a request the enabled login accepted
+    (a passphrase is set, login is on, and the request carries a valid
+    session cookie). With the login pending or switched off it answers
+    `403` and starts nothing; a start without a prompt is unaffected.
+    `crr new --prompt` in a shell on the host is not gated: you are
+    already that user.
+  - **It is one argument, never shell text.** It goes to tmux as one word
+    of an argv list and to `claude` through `"$@"`. Tests run a real tmux
+    and a stand-in `claude` and check that quotes, `$(...)`, backticks,
+    `;`, new lines, `#(...)` and 8000 bytes arrive as exactly one
+    unchanged argument and that nothing else runs.
+  - **It cannot be an option.** `claude [options] [prompt]` would read
+    `--dangerously-skip-permissions` or `--resume <id>` as a flag, so a
+    prompt whose first non-blank character is `-` is refused. crr does not
+    rely on `--` here, because it has not been verified against the real
+    `claude`.
+  - **It is bounded and plain.** At most `new_session_prompt_max_bytes`
+    (8000) bytes of UTF-8; control characters other than tab and new line
+    are refused, and so is text that is not valid UTF-8.
+  - **crr keeps no copy.** The prompt is not written to the journal, to a
+    log line or into the reply. It is still a command-line argument: other
+    local users can read it in the process list (`ps`) while that `claude`
+    runs, and Claude Code stores it in the conversation's transcript like
+    any message. Do not put a secret in it.
 
-Both requests go through the Host allowlist and the dashboard login like
-every other route, and the POST needs the JSON content type. Folder and
+- **A limit on how many.** Each start is a `claude` process, so one request
+  after another could exhaust the host. crr refuses a start while
+  `new_session_max_live` (8) sessions it started are still running, from
+  the dashboard and from `crr new` alike. It counts journal entries that
+  carry the mark crr wrote when it started them (`origin: "new-session"`)
+  and whose tmux session tmux itself lists as live; it never guesses from a
+  name. If tmux cannot say what is running, the start is refused. Sessions
+  you started in a terminal, adopted or revived are not counted and are
+  never refused by this. `0` removes the limit.
+- **Creating one folder.** `POST /api/mkdir` takes exactly `parent` and
+  `name` and makes that one directory, as a plain `mkdir` by the service
+  user (mode from its umask).
+  - `parent` must be an absolute path that is already a directory the
+    service user can enter. Nothing above the new folder is ever created,
+    and a parent crr cannot confirm is a refusal.
+  - `name` must be a single path component: no `/`, no NUL, not `.` or
+    `..`, at most 255 bytes, no control characters, no leading or trailing
+    space, and not starting with `-`. So the new folder can only be
+    directly inside `parent`; `..` and `a/b` are refused before the
+    filesystem is touched.
+  - Anything already at that path (a folder, a file, a symlink, even a
+    dangling one) is a refusal. Nothing is overwritten and no link is
+    followed.
+  - The reply says whether it worked, never the operating system's error
+    text.
+
+  Like the listing, it is not confined to your home directory, and it does
+  not need the dashboard login: with the login switched off, anyone who can
+  reach the dashboard can create empty folders wherever the service user
+  can write.
+- **Remembering pinned folders.** `POST /api/pins` takes exactly `op`
+  (`pin` or `unpin`) and `path`, one folder per request, and keeps an
+  ordered list of absolute paths in `pinned_folders.json` in crr's state
+  directory. `GET /api/dirs` returns the list as `pinned`.
+  - The only file it writes is that one, in crr's own state directory. A
+    pin is a remembered path: pinning creates, opens and changes nothing
+    at the path itself.
+  - `pin` refuses anything that is not an absolute path to a directory the
+    service user can enter, and stops at `new_session_pin_cap` (20) pins,
+    so the file cannot be grown without limit.
+  - A pinned folder that has since been deleted stays in the list, marked
+    as missing, until you unpin it. What the list reveals is therefore
+    whether each pinned path is a directory, which the listing above
+    already answers for any path.
+  - A file crr cannot read (damaged, or written by a later version) is
+    reported as unreadable and is never overwritten.
+- **Cloning a repository.** `POST /api/clone` takes `parent`, `url` and,
+  optionally, `name`, and runs one `git clone` of `url` into a new folder
+  inside `parent`. This is the only picker endpoint that makes the host
+  fetch from an address the request chooses, so it is the most restricted:
+  - **It needs the dashboard login to be on.** A request is accepted only
+    if it arrived with a valid session for a set passphrase. With the
+    login pending ("set a passphrase" not yet answered) or switched off,
+    the answer is `403` and nothing runs; the check is made on the request
+    and again on the stored login state. `new_session_clone = false`
+    removes the endpoint on its own (`503`).
+  - **Only three kinds of address are accepted:** `https://host/path`,
+    `ssh://[user@]host/path` and `user@host:path`, matched character by
+    character and passed on unchanged. Everything else is refused before
+    any process starts. That includes `ext::...` and any other
+    `transport::` form (which would run a program), `file://` and local
+    paths (which would read this machine's disk), `http://` and `git://`
+    (not encrypted), anything beginning with `-`, a host or user beginning
+    with `-` (an `ssh` option), a username or password inside the address
+    (git would store it in the clone), `%`, `?`, `#`, quotes, spaces, line
+    breaks, NUL and any non-ASCII character.
+  - **git is told the same thing twice more.** The command is an argv
+    list, never a shell line, with `--` before the address so nothing in
+    it can be an option. git's own protocol policy is pinned to https and
+    ssh (`protocol.allow=never` with only those two switched on, `ext` and
+    `file` named explicitly, and `GIT_ALLOW_PROTOCOL=https:ssh`, which
+    outranks any setting the service inherited), so a server cannot
+    redirect the clone to another transport either.
+  - **Only the repository asked for.** Submodules are not fetched
+    (`--no-recurse-submodules`). There is no field for a branch, a depth
+    or any other git option.
+  - **It cannot ask anyone anything.** stdin is closed, the process has no
+    terminal, `GIT_TERMINAL_PROMPT=0`, and askpass programs are switched
+    off, so a repository that needs a password, or an ssh host key that
+    is not yet known, fails at once instead of waiting or opening a dialog
+    on the host. Credentials the service user already has (an ssh agent,
+    a git credential helper) are used as they would be in a shell.
+  - **The destination is a new folder or nothing.** `name` follows the
+    new-folder rules above (default: the repository's own name), `parent`
+    must be an existing directory, and the folder is created first with a
+    plain `mkdir`, so a clone never lands in or over anything that exists.
+  - **Bounded.** One clone runs at a time. After
+    `new_session_clone_timeout_seconds` (90) git and everything it started
+    are killed. If a clone does not finish, the folder it created is
+    removed, and only that folder, and only if it is still the one crr
+    created.
+  - **git's output is not trusted.** Nothing git prints is passed through
+    except, on failure, the last `new_session_clone_error_chars` (300)
+    characters of its error output as one line with control and invisible
+    characters removed.
+
+  What this does not limit: which host is contacted (a logged-in user can
+  make the service fetch from any https or ssh host it can reach,
+  including ones on your private network), how much disk one clone uses
+  within the time limit, and what the repository contains. git runs with
+  the service user's own git configuration, so a `url.*.insteadOf` rewrite
+  or an ssh command you have configured applies here as it does in your
+  shell; crr's protocol policy still applies to the rewritten address.
+  A clone does not run code from the repository (no hooks are copied and
+  submodules are not fetched); a defect in git itself is outside what crr
+  can promise, so keep git up to date. The new folder is an untrusted
+  folder to Claude Code like any other (see below).
+
+All of these requests go through the Host allowlist and the dashboard login
+like every other route, and each POST needs the JSON content type. Folder and
 directory names reach the page through `textContent` only.
 
 **Folder trust stays with Claude Code.** A project folder can carry its own
 Claude Code settings and hooks, which is why Claude Code asks before it
 trusts a new one. crr reads the trust record read-only to warn you, and
 never writes it and never answers the prompt, so starting a session from
-your phone cannot by itself make an untrusted folder trusted.
+your phone cannot by itself make an untrusted folder trusted. That holds
+for a repository you have just cloned from the picker: it does not inherit
+trust from the folder it was cloned into.
 
 If you do not want this surface, set `new_session = false` in
 `config.toml` and restart the dashboard: `/api/dirs` then answers `404` and
-`/api/new-session` `503`.
+`/api/new-session`, `/api/mkdir`, `/api/pins` and `/api/clone` answer
+`503`. To keep New session and remove only cloning, set
+`new_session_clone = false`.
 
 ## Terminal and Chat: what seeing and typing into a session adds
 

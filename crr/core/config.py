@@ -154,7 +154,14 @@ from crr.core import contracts
 # session_chat_tool_summary_chars (the dashboard's Terminal and Chat views:
 # read a tmux-held session's pane and transcript, and type into the pane;
 # see crr.core.pane and crr.core.chat)
-# v38: (held by a branch being merged alongside this one; its line replaces this)
+# v38: added new_session_prompt_max_bytes (the New session picker's first
+# prompt: the most UTF-8 bytes `POST /api/new-session` and `crr new --prompt`
+# pass to claude as its first message) and new_session_max_live (how many
+# sessions started by New session or `crr new` may be running at once before
+# another start is refused; 0 = no limit), new_session_pin_cap (how many
+# folders the picker lets you pin), and for cloning a repository from the
+# picker: new_session_clone (on/off), new_session_clone_timeout_seconds and
+# new_session_clone_error_chars
 # v39: added tray_poll_interval_seconds / tray_heartbeat_fresh_polls /
 # tray_claim_timeout_seconds / tray_result_timeout_seconds /
 # tray_wait_step_seconds (#161 — the `tray` tab-spawn tier: while the Windows
@@ -410,6 +417,47 @@ DEFAULTS: dict[str, Any] = {
     # Chat: a tool call is shown as its name and one line of what it was
     # asked to do, never its full input or its result. This caps that line.
     "session_chat_tool_summary_chars": 160,
+    # The most UTF-8 bytes a first prompt may be (`POST /api/new-session`'s
+    # `prompt`, `crr new --prompt`). Bytes, not characters: the prompt is one
+    # word of a tmux command, and tmux refuses a command over 16 KiB
+    # (measured on 3.4: a 16,000-byte word started, 16,300 did not). 8000
+    # is several screens of typed text and leaves half of that limit for the
+    # folder path and the rest of the line.
+    "new_session_prompt_max_bytes": 8000,
+    # How many sessions STARTED by New session or `crr new` may be running
+    # at once; one more is refused until one ends. Each is a `claude` process
+    # (several hundred MB) that anyone who can use the dashboard can start
+    # with one request, so this is the bound on that. Counted from the
+    # journal's `origin` mark and tmux's live list; sessions you started in a
+    # terminal, adopted or revived are never counted. 8 is more than a person
+    # drives from a phone at once and small enough to be safe on a laptop.
+    # 0 = no limit.
+    "new_session_max_live": 8,
+    # How many folders the picker lets you pin (`POST /api/pins`; stored in
+    # pinned_folders.json in the state dir). Pins are a short row of the
+    # places you start in most, shown above the listing on a phone: 20 is
+    # already more than fits without scrolling. Pins made before the cap was
+    # lowered stay listed; only a new pin is refused.
+    "new_session_pin_cap": 20,
+    # Cloning a repository into a new folder from the picker (`POST
+    # /api/clone`; see SECURITY.md). It makes the host run `git clone`
+    # against an address the request names, so it also needs the dashboard
+    # login to be on, whatever this says. false removes the endpoint (503)
+    # and leaves the rest of New session as it is.
+    "new_session_clone": True,
+    # The longest one clone may run before crr stops git and removes the
+    # partial folder. The request stays open while it runs, so the default
+    # sits under the 100 s at which a reverse proxy such as Cloudflare gives
+    # up on a response; raise it for large repositories on a direct or
+    # tailnet connection. There is no "no limit": a clone that never ends
+    # would hold the one clone slot for good.
+    "new_session_clone_timeout_seconds": 90,
+    # When git fails, how many characters from the END of what it wrote are
+    # shown with the refusal (as one line, control characters removed).
+    # Enough for git's own last line ("fatal: repository '...' not found");
+    # a remote server chooses part of that text, so it is kept short.
+    # 0 = show nothing from git.
+    "new_session_clone_error_chars": 300,
     # Dropped-Remote-Control watchdog (spec 2026-08-09, Phases 1-3). Detects
     # a session whose mobile Remote Control link has gone down, by reading
     # Claude Code's OWN per-process `bridgeSessionId` state file — see
@@ -616,6 +664,12 @@ APPLY_RULES: dict[str, str] = {
     "session_chat_page_messages": "restart-web",
     "session_chat_message_max_chars": "restart-web",
     "session_chat_tool_summary_chars": "restart-web",
+    "new_session_prompt_max_bytes": "restart-web",
+    "new_session_max_live": "restart-web",
+    "new_session_pin_cap": "restart-web",
+    "new_session_clone": "restart-web",
+    "new_session_clone_timeout_seconds": "restart-web",
+    "new_session_clone_error_chars": "restart-web",
     "remote_control_watch": "restart-web",
     "launcher_tag": "restart-web",
     "reauth_success_display_ms": "restart-web",
@@ -763,6 +817,16 @@ BOUNDS: dict[str, Bounds] = {
     "session_chat_page_messages": _count(),
     "session_chat_message_max_chars": _count(),
     "session_chat_tool_summary_chars": _count(),
+    # tmux refuses a command over 16 KiB. The longest folder path takes 4096
+    # of that and the rest of the line (tmux's own words, the exit hook, the
+    # session id, the Remote Control name) stays under 1024.
+    "new_session_prompt_max_bytes": Bounds(1, 16384 - 4096 - 1024, False),
+    "new_session_max_live": _count(zero_ok=True),               # 0 = no limit
+    "new_session_pin_cap": _count(),
+    # 5 s is the least that could finish a small clone; an hour is far past
+    # any clone worth starting from a phone.
+    "new_session_clone_timeout_seconds": Bounds(5, 3600, False),
+    "new_session_clone_error_chars": Bounds(1, 2000, True),     # 0 = nothing from git
     "rescue_prompt_timeout_seconds": _seconds(),     # rescue_auto_open skips the prompt
     # 0 = never give up on an abandoned reauth (#94).
     "reauth_timeout_seconds": _seconds(zero_ok=True),

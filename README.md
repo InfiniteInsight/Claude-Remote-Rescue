@@ -100,6 +100,33 @@ under that name. Two things to know:
   off (the picker then says new sessions are off on this machine). See
   [SECURITY.md](SECURITY.md).
 
+The endpoints behind the picker take more than the picker sends yet; the
+page's controls for these are still to come, and each is described in
+[SECURITY.md](SECURITY.md):
+
+- **A first prompt.** `POST /api/new-session` accepts `"prompt"` beside
+  `"cwd"`, and the session starts with that message. From the dashboard
+  this needs the dashboard login to be on; `crr new DIR --prompt TEXT` does
+  the same from a shell.
+- **A limit.** At most `new_session_max_live` (8) sessions started this way
+  run at once; the next start is refused until one ends. Sessions you
+  started in a terminal do not count. `0` means no limit.
+- **A new folder.** `POST /api/mkdir` with `{"parent", "name"}` creates one
+  folder inside a folder that exists: no missing parents, nothing
+  overwritten, and a name that is a single plain component. The reply
+  carries the new folder's `path`.
+- **Clone a repository.** `POST /api/clone` with `{"parent", "url"}` (and
+  optionally `"name"`) runs `git clone` into a new folder and replies with
+  its `path`. It needs the dashboard login to be on, accepts only
+  `https://`, `ssh://` and `user@host:path` addresses, and is stopped after
+  `new_session_clone_timeout_seconds` (90). `new_session_clone = false`
+  turns it off.
+- **Pinned folders.** `POST /api/pins` with `{"op": "pin" | "unpin",
+  "path"}` keeps your own short list of folders (up to
+  `new_session_pin_cap`, 20) on the host, so it is the same on every
+  device. `GET /api/dirs` returns it as `pinned`; a pinned folder that has
+  been deleted stays listed, marked missing, until you unpin it.
+
 **Terminal and Chat** (dashboard service endpoints; the page's views are
 built on them). For a session crr holds in tmux, the dashboard service can
 return the text on its terminal (`GET /api/pane`), return its conversation
@@ -274,7 +301,7 @@ the Tailscale API**, so both are done by hand:
 | `crr reopen --sid ID` / `crr reopen --host-crash-loop` | Restore a session the reviver parked as `host-crash-loop` (its host kept going down shortly after each revival, so it stopped reviving it) — host-death and strike counters reset. `--sid` restores one and reopens it now; `--host-crash-loop` restores all of them and the watchdog revives them on its next pass. Strike give-ups (`gave-up`) are not eligible |
 | `crr dismiss --pid N` | Clean up a crashed session without reviving (archives it) |
 | `crr remove --pid N` | Delist a session, touch nothing else |
-| `crr new [DIR]` | Start a **new** Claude session in `DIR` (default: the current directory) in detached tmux with Remote Control on, and journal it so the dashboard and watchdog treat it like any other session. The command-line form of the dashboard's **+ New session**. Refuses a folder that is not an enterable directory; says so when Claude Code has no trust record for the folder, because the session then waits at its folder-trust prompt (`tmux attach` to answer it) |
+| `crr new [DIR] [--prompt TEXT]` | Start a **new** Claude session in `DIR` (default: the current directory) in detached tmux with Remote Control on, and journal it so the dashboard and watchdog treat it like any other session. The command-line form of the dashboard's **+ New session**. Refuses a folder that is not an enterable directory; says so when Claude Code has no trust record for the folder, because the session then waits at its folder-trust prompt (`tmux attach` to answer it). `--prompt TEXT` gives claude its first message as one argument: at most `new_session_prompt_max_bytes` (8000) bytes, and not starting with `-`, which claude would read as an option (write `--prompt="..."` for text your shell would split) |
 | `crr kick <pid>` | Restart claude in place on the same conversation |
 | `crr close <pid>` | End a live session (remote exit); no revival |
 | `crr untrack <pid>` (alias `crr detmux <pid>`) | Stop tracking a session — re-home a revived tmux session into a visible tab, archive it, and delist it (dashboard button: `Untrack` — the tab still runs tmux underneath) |

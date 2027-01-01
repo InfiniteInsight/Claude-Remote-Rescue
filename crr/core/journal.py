@@ -74,6 +74,7 @@ def new_entry(
     revived_boot: str | None = None,
     revived_at: str | None = None,
     host_deaths: int = 0,
+    origin: str | None = None,
 ) -> dict[str, Any]:
     """Build a journal entry at the current schema version, validated before return.
 
@@ -98,6 +99,7 @@ def new_entry(
         "revived_boot": revived_boot,
         "revived_at": revived_at,
         "host_deaths": host_deaths,
+        "origin": origin,
     }
     contracts.validate_journal_entry(entry)
     return entry
@@ -122,6 +124,7 @@ def upgrade_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     up.setdefault("revived_boot", None)  # v4 default: unknown -> strikes as before
     up.setdefault("revived_at", None)    # v4 default: never proven stable
     up.setdefault("host_deaths", 0)      # v4 default
+    up.setdefault("origin", None)        # v5 default: nothing recorded how it began
     return up
 
 

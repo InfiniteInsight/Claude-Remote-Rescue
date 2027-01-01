@@ -287,10 +287,67 @@ under the adopted placeholder and the watchdog re-keys it.
 - **A start is confirmed.** After `new_session_settle_seconds` crr asks
   tmux again; a session that is confirmed gone is unjournaled and reported
   as a failure. An unreadable tmux leaves the entry alone.
+- **A first prompt is one argv element, or it is refused.**
+  `new_session.clean_prompt` returns the text unchanged or raises; it never
+  trims or escapes. The text goes last in `launch_argv`, through the exit
+  hook's `"$@"`, and through the tmux adapter, which escapes the two things
+  tmux itself would read in a word (see SECURITY.md). A prompt that begins
+  with `-` is refused because `claude [options] [prompt]` would parse it as
+  an option. crr keeps no copy. On the web the route accepts a prompt only
+  when `web.handle_request` set `logged_in` for that request: the fact is
+  set where the session cookie is checked, so it cannot disagree with the
+  check that let the request in.
+- **Starts are capped by what crr can count for certain.** `start` writes
+  `origin: "new-session"` on the journal entry (journal schema v5; older
+  entries upgrade to `origin: null`, "no record of how it began"). The
+  limit, `new_session_max_live`, counts entries with that mark whose
+  `tmux_session` is in tmux's live list, which `start` has already required
+  to be known. The mark is copied with the entry through a re-key, a
+  revival and an archive round trip, so a restarted session still counts.
+- **Pins are a store, and the listing carries the picker's other facts.**
+  `crr.core.pins` keeps `pinned_folders.json` (`PINS_STORE_VERSION`) the
+  way `exclusions.json` is kept: atomic write, read whole or not at all,
+  and a file it cannot understand is "degraded" and never written over.
+  The store only remembers paths; `pins.listing` asks the
+  `DirectoryBrowser` port about each one every time, so `exists` is
+  True / False / None and a vanished folder stays listed. `/api/dirs` v2
+  returns `pinned` and `pinned_degraded`, and with them `limits`
+  (`prompt_max_bytes`, `max_live`, `live`, where `live` is null when tmux
+  could not say) and `prompt` (`available` or `login-required`), so the
+  page can offer each extra, or say why not, from the one request it
+  already makes.
+- **New folder is one `mkdir`.** `new_session.make_folder` checks the
+  parent through the `DirectoryBrowser` port (True only: "could not tell"
+  refuses), checks the name with `clean_name` (one component, returned
+  unchanged or refused), and calls the `DirectoryMaker` port, whose adapter
+  is a single `os.mkdir`: no parents, and a failure if anything is already
+  there. The write side is its own port and adapter so `dir_browser` stays
+  a read. The reply is the folder result (`validate_folder_result`): it
+  carries the new folder's `path`, which is null exactly when `ok` is
+  false.
+
+- **Clone is decided in the core and run by a port.** `crr.core.clone`
+  is pure: `clean_url` (an allowlist of three address shapes, returned
+  unchanged or refused), `clone_argv` (fixed apart from the address and
+  the destination), `clone_env`, and `error_tail` for what git printed.
+  The `GitCloner` port's adapter owns the process and the folder: it
+  claims the destination with `os.mkdir` (so "exists" is atomic and "this
+  call created it" is a recorded device and inode), runs the argv with no
+  stdin in its own session, kills the process group at the time limit,
+  and on failure removes that directory only. The allowlist, `--`, and
+  git's protocol policy (`-c protocol.*` and `GIT_ALLOW_PROTOCOL`) are
+  three independent refusals of the same addresses; the adapter tests run
+  the real git against `ext::`, `file://` and a local path with the
+  allowlist bypassed to show the last one holds on its own. The route
+  needs `logged_in`, and the provider re-checks
+  `_login_enabled_with_passphrase` (cli.py), the single answer to "is the
+  dashboard login enabled" that `/api/dirs` also reports from (`prompt`,
+  `clone`; contract v3).
 
 Deliberately absent: starting `claude` with permission-skipping flags,
-cloning a repository, creating folders, and opening a terminal tab (the
-session is for the phone; `crr untrack` re-homes it into a tab later).
+git options on a clone (branch, depth, submodules), and opening a terminal
+tab (the session is for the phone; `crr untrack` re-homes it into a tab
+later).
 
 ### Session view and input (Terminal and Chat)
 

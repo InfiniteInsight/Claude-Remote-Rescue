@@ -12,6 +12,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -1922,6 +1923,7 @@ def _live_entry(pid, boot_id):
         "revived_boot": None,
         "revived_at": None,
         "host_deaths": 0,
+        "origin": None,
     }
 
 
@@ -11138,6 +11140,113 @@ def test_web_new_session_starts_claude_in_the_folder_and_journals_it(tmp_path, m
     assert degraded is False
 
 
+def _enable_login(captured, passphrase="correct horse"):
+    ok, message = captured["dashboard_auth_provider"](
+        {"op": "enable", "passphrase": passphrase, "confirm": passphrase})
+    assert ok, message
+
+
+@_posix_paths
+def test_web_new_session_provider_itself_refuses_a_prompt_while_the_login_is_off(
+        tmp_path, monkeypatch):
+    # The route already refuses (it sees the request's cookie). The provider
+    # checks the store again, so a prompt cannot start a session by any path
+    # into it while there is no passphrase.
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+    ok, message, _degraded = captured["new_session_provider"](proj, "hello")
+    assert not ok and "login" in message
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert not captured["new_session_provider"](proj, "hello")[0]
+    assert fake.new_session_calls == [] and sleeps == []
+    assert JournalStore(sd).scan().entries == []
+    # Without a prompt nothing changes.
+    assert captured["new_session_provider"](proj)[0]
+    assert captured["new_session_provider"](proj, None)[0]
+
+
+@_posix_paths
+def test_web_new_session_hands_the_first_prompt_to_claude_and_keeps_no_copy(tmp_path, monkeypatch):
+    captured, fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    _enable_login(captured)
+    proj = str(home / "projects" / "crr")
+    prompt = 'fix "the" bug; $(touch pwned) marker-5599\nthen stop'
+    ok, message, _degraded = captured["new_session_provider"](proj, prompt)
+    assert ok, message
+    (name, _cwd, argv), = fake.new_session_calls
+    sid = name[len("crr-"):]
+    # One element, last, unchanged; not spliced into the sh script.
+    assert argv[4:] == ["--session-id", sid, "--remote-control", "crr", prompt]
+    assert "marker-5599" not in argv[2]
+    assert "first prompt" in message and "marker-5599" not in message
+    for path in sd.rglob("*"):
+        if path.is_file():
+            assert "marker-5599" not in path.read_text(encoding="utf-8")
+
+
+@_posix_paths
+def test_web_new_session_refuses_a_prompt_claude_would_read_as_a_flag(tmp_path, monkeypatch):
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    _enable_login(captured)
+    for prompt in ("--dangerously-skip-permissions", "-p hello", "x" * 8001):
+        ok, message, _degraded = captured["new_session_provider"](
+            str(home / "projects" / "crr"), prompt)
+        assert not ok and "prompt" in message
+    assert fake.new_session_calls == [] and sleeps == []
+    assert JournalStore(sd).scan().entries == []
+
+
+@_posix_paths
+def test_web_new_session_prompt_limit_is_the_configured_prior(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_prompt_max_bytes": 12})
+    _enable_login(captured)
+    proj = str(home / "projects" / "crr")
+    ok, message, _degraded = captured["new_session_provider"](proj, "thirteen chrs")
+    assert not ok and "12" in message
+    ok, _message, _degraded = captured["new_session_provider"](proj, "twelve chars")
+    assert ok and fake.new_session_calls[0][2][-1] == "twelve chars"
+
+
+@_posix_paths
+def test_web_new_session_route_needs_the_login_for_a_prompt_end_to_end(tmp_path, monkeypatch):
+    # The real closures and a real auth store: dismissed login -> a prompt
+    # is refused and nothing starts; enabled login + its cookie -> it starts.
+    from crr.core import web as web_mod
+    captured, fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+
+    def post(body, cookie=None):
+        headers = {"Host": "localhost", "Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        auth_on = bool(captured["auth_enabled_fn"]())
+        return web_mod.handle_request(
+            "POST", "/api/new-session", headers, json.dumps(body).encode(),
+            sessions_provider=captured["provider"],
+            new_session_provider=captured["new_session_provider"],
+            login_provider=captured["login_provider"],
+            auth_enabled=auth_on, auth_check=captured["auth_check"],
+            setup_mode=bool(captured["setup_mode_fn"]()),
+            allowed_hosts={"localhost"}, allowed_suffixes=(".ts.net",))
+
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    r = post({"cwd": proj, "prompt": "hello"})
+    assert r.status == 403 and fake.new_session_calls == []
+    assert post({"cwd": proj}).status == 200             # no prompt: as before
+    assert len(fake.new_session_calls) == 1
+
+    ok, _msg = captured["dashboard_auth_provider"](
+        {"op": "enable", "passphrase": "correct horse", "confirm": "correct horse"})
+    assert ok
+    assert post({"cwd": proj, "prompt": "hello"}).status == 401    # not logged in
+    ok, _err, extra = captured["login_provider"]("correct horse")
+    cookie = extra["Set-Cookie"].split(";", 1)[0]
+    r = post({"cwd": proj, "prompt": "hello"}, cookie=cookie)
+    assert r.status == 200, r.body
+    assert fake.new_session_calls[-1][2][-1] == "hello"
+
+
 @_posix_paths
 def test_web_new_session_appears_on_the_dashboard_as_a_tracked_session(tmp_path, monkeypatch):
     captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
@@ -11201,6 +11310,532 @@ def test_web_new_session_settle_zero_skips_the_wait_and_the_check(tmp_path, monk
 
 
 @_posix_paths
+def test_web_new_session_stops_at_the_configured_limit(tmp_path, monkeypatch):
+    captured, fake, home, sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_max_live": 2})
+    proj = str(home / "projects" / "crr")
+    fake._pane_pid = 4242
+    assert captured["new_session_provider"](proj)[0]
+    fake._pane_pid = 4243
+    assert captured["new_session_provider"](proj)[0]
+    fake._pane_pid = 4244
+    ok, message, _degraded = captured["new_session_provider"](proj)
+    assert not ok and "new_session_max_live" in message and "2" in message
+    assert len(fake.new_session_calls) == 2
+    entries = JournalStore(sd).scan().entries
+    assert [e["origin"] for e in entries] == ["new-session", "new-session"]
+    # One of them ends: its place is free again.
+    fake._live.discard(entries[0]["tmux_session"])
+    assert captured["new_session_provider"](proj)[0]
+
+
+@_posix_paths
+def test_web_new_session_limit_zero_is_no_limit(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_max_live": 0})
+    proj = str(home / "projects" / "crr")
+    for pane in range(5000, 5012):
+        fake._pane_pid = pane
+        assert captured["new_session_provider"](proj)[0]
+    assert len(fake.new_session_calls) == 12
+
+
+@_posix_paths
+def test_cmd_new_counts_against_the_same_limit(tmp_path, monkeypatch, capsys):
+    from crr.adapters import tmux
+    home = tmp_path / "home"
+    (home / "projects").mkdir(parents=True)
+    set_home(monkeypatch, str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sd = tmp_path / "state"
+    sd.mkdir()
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    monkeypatch.setattr(cli, "_load_config", lambda: cfg.Config({"new_session_max_live": 1}))
+    fake = FakeNewSessionTmux()
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: fake)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cli, "_resolve_service_bin", lambda _explicit: "/opt/crr/bin/crr")
+    assert cli.main(["new", str(home / "projects")]) == 0
+    capsys.readouterr()
+    fake._pane_pid = 4243
+    assert cli.main(["new", str(home / "projects")]) == 2
+    assert "new_session_max_live" in capsys.readouterr().err
+    assert len(fake.new_session_calls) == 1
+
+
+@_posix_paths
+def test_web_pins_are_stored_and_come_back_in_the_listing(tmp_path, monkeypatch):
+    from crr.core import pins
+    captured, _fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj, cache = str(home / "projects" / "crr"), str(home / ".cache")
+    assert captured["dirs_provider"]("", False)["pinned"] == []
+    assert captured["pins_provider"]("pin", proj) == (True, f"pinned {proj}", False)
+    assert captured["pins_provider"]("pin", cache + "/")[0]
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["pinned"] == [{"path": proj, "exists": True}, {"path": cache, "exists": True}]
+    assert out["pinned_degraded"] is False
+    assert json.loads((sd / pins.FILENAME).read_text()) == {
+        "v": contracts.PINS_STORE_VERSION, "dirs": [proj, cache]}
+    # Pins are the same whichever folder is being listed.
+    assert captured["dirs_provider"](proj, False)["pinned"] == out["pinned"]
+
+
+@_posix_paths
+def test_web_a_pinned_folder_that_is_deleted_stays_listed_until_unpinned(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    doomed = home / "projects" / "doomed"
+    doomed.mkdir()
+    assert captured["pins_provider"]("pin", str(doomed))[0]
+    doomed.rmdir()
+    assert captured["dirs_provider"]("", False)["pinned"] == [
+        {"path": str(doomed), "exists": False}]
+    ok, message, _degraded = captured["pins_provider"]("unpin", str(doomed))
+    assert ok and "unpinned" in message
+    assert captured["dirs_provider"]("", False)["pinned"] == []
+
+
+@_posix_paths
+def test_web_pin_refuses_what_is_not_a_folder_and_stops_at_the_cap(tmp_path, monkeypatch):
+    captured, _fake, home, sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_pin_cap": 1})
+    (home / "file.txt").write_text("x")
+    for bad in (str(home / "nope"), str(home / "file.txt"), "relative", "~"):
+        assert not captured["pins_provider"]("pin", bad)[0]
+    assert not (sd / "pinned_folders.json").exists()
+    assert captured["pins_provider"]("pin", str(home / "projects"))[0]
+    ok, message, _degraded = captured["pins_provider"]("pin", str(home / ".cache"))
+    assert not ok and "new_session_pin_cap" in message
+
+
+@_posix_paths
+def test_web_an_unreadable_pin_file_is_reported_and_left_alone(tmp_path, monkeypatch):
+    captured, _fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    (sd / "pinned_folders.json").write_text("{not json")
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["pinned"] == [] and out["pinned_degraded"] is True
+    ok, message, _degraded = captured["pins_provider"]("pin", str(home / "projects"))
+    assert not ok and "pinned_folders.json" in message
+    assert (sd / "pinned_folders.json").read_text() == "{not json"
+
+
+@_posix_paths
+def test_web_dirs_payload_reports_the_limits_and_the_live_count(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path,
+        overrides={"new_session_max_live": 3, "new_session_prompt_max_bytes": 1234})
+    out = captured["dirs_provider"]("", False)
+    assert out["limits"] == {"prompt_max_bytes": 1234, "max_live": 3, "live": 0}
+    assert captured["new_session_provider"](str(home / "projects" / "crr"))[0]
+    assert captured["dirs_provider"]("", False)["limits"]["live"] == 1
+    # tmux cannot say what is live: the count is unknown, never zero.
+    fake.list_sessions = lambda: None
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["limits"]["live"] is None
+
+
+@_posix_paths
+def test_web_dirs_payload_says_whether_a_prompt_would_be_accepted(tmp_path, monkeypatch):
+    # Pending, dismissed and "no passphrase" all mean a prompt is refused;
+    # only a set passphrase with the login on means it is accepted.
+    captured, _fake, _home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    assert captured["dirs_provider"]("", False)["prompt"] == "login-required"   # pending
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert captured["dirs_provider"]("", False)["prompt"] == "login-required"   # dismissed
+    assert captured["dashboard_auth_provider"](
+        {"op": "enable", "passphrase": "correct horse", "confirm": "correct horse"})[0]
+    assert captured["dirs_provider"]("", False)["prompt"] == "available"
+    assert captured["dashboard_auth_provider"]({"op": "disable", "current": "correct horse"})[0]
+    assert captured["dirs_provider"]("", False)["prompt"] == "login-required"   # switched off
+
+
+@_posix_paths
+def test_web_pins_are_off_with_new_session(tmp_path, monkeypatch):
+    captured, _fake, _home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session": False})
+    assert captured["pins_provider"] is None
+
+
+# --- cloning a repository from the picker ----------------------------------
+
+class FakeGitCloner:
+    """Stands in for adapters.git_clone.SubprocessGitCloner: records the
+    argv it was asked to run and creates the destination, nothing else."""
+
+    calls: list = []
+    has_git = True
+    gate = None                 # a threading.Event to hold a clone open
+    started = threading.Event()
+
+    def available(self):
+        return type(self).has_git
+
+    def clone(self, argv, dest, *, timeout):
+        from crr.core.ports import CloneRun
+        type(self).calls.append((list(argv), dest, timeout))
+        type(self).started.set()
+        if type(self).gate is not None:
+            type(self).gate.wait(10)
+        if os.path.lexists(dest):
+            return CloneRun("exists")
+        os.mkdir(dest)
+        return CloneRun("cloned")
+
+
+def _clone_web(monkeypatch, tmp_path, overrides=None, login=True):
+    from crr.adapters import git_clone
+    FakeGitCloner.calls = []
+    FakeGitCloner.has_git = True
+    FakeGitCloner.gate = None
+    FakeGitCloner.started = threading.Event()
+    monkeypatch.setattr(git_clone, "SubprocessGitCloner", FakeGitCloner)
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path,
+                                                        overrides=overrides)
+    if login:
+        _enable_login(captured)
+    return captured, home, sd
+
+
+_REPO = "https://github.com/acme/widget.git"
+
+
+@_posix_paths
+def test_web_clone_runs_the_fixed_git_command_into_a_new_folder(tmp_path, monkeypatch):
+    from crr.core import clone
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+    ok, message, path = captured["clone_provider"](parent, _REPO, None)
+    assert ok, message
+    assert path == f"{parent}/widget" and message == f"cloned into {parent}/widget"
+    assert FakeGitCloner.calls == [
+        (clone.clone_argv(_REPO, f"{parent}/widget"), f"{parent}/widget",
+         cfg.DEFAULTS["new_session_clone_timeout_seconds"])]
+    # The picker can list it straight away.
+    names = [e["name"] for e in captured["dirs_provider"](parent, False)["entries"]]
+    assert names == ["crr", "widget"]
+
+
+@_posix_paths
+def test_web_clone_uses_a_given_name_and_the_configured_time_limit(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(
+        monkeypatch, tmp_path, overrides={"new_session_clone_timeout_seconds": 7})
+    ok, _message, path = captured["clone_provider"](str(home / "projects"), _REPO, "mine")
+    assert ok and path == str(home / "projects" / "mine")
+    assert FakeGitCloner.calls[0][2] == 7
+
+
+@_posix_paths
+@pytest.mark.parametrize("url", [
+    "ext::sh -c touch% /tmp/pwned",
+    "--upload-pack=touch /tmp/pwned",
+    "-oProxyCommand=x@host.example:repo.git",
+    "git@-oProxyCommand=x:repo.git",
+    "file:///etc",
+    "/etc",
+    "https://github.com/acme/widget.git\nx",
+    "https://github.com/acme/widget.git\x00",
+    "http://github.com/acme/widget.git",
+    "https://user:secret@github.com/acme/widget.git",
+])
+def test_web_clone_refuses_a_hostile_address_and_runs_nothing(tmp_path, monkeypatch, url):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    ok, message, path = captured["clone_provider"](str(home / "projects"), url, None)
+    assert not ok and path is None and message.startswith("clone: ")
+    assert FakeGitCloner.calls == []
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+
+
+@_posix_paths
+@pytest.mark.parametrize("name", ["..", "a/b", "../../escape", "-rf", "x\x00"])
+def test_web_clone_refuses_a_name_that_is_not_one_plain_component(tmp_path, monkeypatch, name):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    ok, _message, path = captured["clone_provider"](str(home / "projects"), _REPO, name)
+    assert not ok and path is None and FakeGitCloner.calls == []
+
+
+@_posix_paths
+def test_web_clone_refuses_a_parent_that_is_not_an_existing_directory(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    (home / "file.txt").write_text("x")
+    for parent in (str(home / "nope"), str(home / "file.txt"), "relative", "~"):
+        ok, _message, path = captured["clone_provider"](parent, _REPO, None)
+        assert not ok and path is None
+    assert FakeGitCloner.calls == [] and not (home / "nope").exists()
+
+
+@_posix_paths
+def test_web_clone_never_lands_on_something_that_exists(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    (home / "projects" / "crr" / "keep.txt").write_text("keep")
+    ok, message, path = captured["clone_provider"](str(home / "projects"), _REPO, "crr")
+    assert not ok and path is None and "already exists" in message
+    assert (home / "projects" / "crr" / "keep.txt").read_text() == "keep"
+
+
+@_posix_paths
+def test_web_clone_provider_refuses_while_the_login_is_off(tmp_path, monkeypatch):
+    # Pending first, then dismissed: neither is a login.
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path, login=False)
+    parent = str(home / "projects")
+    ok, message, path = captured["clone_provider"](parent, _REPO, None)
+    assert not ok and path is None and "login" in message
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert not captured["clone_provider"](parent, _REPO, None)[0]
+    assert FakeGitCloner.calls == [] and not (home / "projects" / "widget").exists()
+    # Enabled, then disabled again.
+    _enable_login(captured)
+    assert captured["clone_provider"](parent, _REPO, None)[0]
+    assert captured["dashboard_auth_provider"]({"op": "disable", "current": "correct horse"})[0]
+    assert not captured["clone_provider"](parent, _REPO, "again")[0]
+    assert len(FakeGitCloner.calls) == 1
+
+
+@_posix_paths
+def test_web_clone_is_one_at_a_time(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+    FakeGitCloner.gate = threading.Event()
+    results = []
+    first = threading.Thread(
+        target=lambda: results.append(captured["clone_provider"](parent, _REPO, "one")))
+    first.start()
+    try:
+        # (time.sleep is stubbed in these tests; wait on the event.)
+        assert FakeGitCloner.started.wait(10), "the first clone never started"
+        ok, message, path = captured["clone_provider"](parent, _REPO, "two")
+        assert not ok and path is None and "another clone" in message
+        assert len(FakeGitCloner.calls) == 1
+    finally:
+        FakeGitCloner.gate.set()
+        first.join(10)
+    assert results and results[0][0] is True
+    # The slot is free again afterwards.
+    assert captured["clone_provider"](parent, _REPO, "two")[0]
+
+
+@_posix_paths
+def test_web_clone_slot_is_released_when_the_clone_raises(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+
+    state = {"broken": True}
+    real = FakeGitCloner.clone
+
+    def sometimes(self, argv, dest, *, timeout):
+        if state["broken"]:
+            raise RuntimeError("adapter bug")
+        return real(self, argv, dest, timeout=timeout)
+
+    monkeypatch.setattr(FakeGitCloner, "clone", sometimes)
+    with pytest.raises(RuntimeError):
+        captured["clone_provider"](parent, _REPO, None)
+    state["broken"] = False
+    ok, message, _path = captured["clone_provider"](parent, _REPO, None)
+    assert ok, message
+
+
+@_posix_paths
+def test_web_clone_can_be_switched_off_on_its_own(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path,
+                                     overrides={"new_session_clone": False})
+    assert captured["clone_provider"] is None
+    # The rest of New session is untouched.
+    assert captured["new_session_provider"] is not None
+    assert captured["mkdir_provider"] is not None
+    assert captured["dirs_provider"]("", False)["clone"] == "off"
+
+
+@_posix_paths
+def test_web_clone_is_off_with_new_session(tmp_path, monkeypatch):
+    captured, _home, _sd = _clone_web(monkeypatch, tmp_path, overrides={"new_session": False})
+    assert captured["clone_provider"] is None
+
+
+@_posix_paths
+def test_web_dirs_payload_says_whether_cloning_is_on_offer(tmp_path, monkeypatch):
+    captured, _home, _sd = _clone_web(monkeypatch, tmp_path, login=False)
+    assert captured["dirs_provider"]("", False)["clone"] == "login-required"     # pending
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert captured["dirs_provider"]("", False)["clone"] == "login-required"     # dismissed
+    _enable_login(captured)
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["clone"] == "available"
+    # No git on the host: said before the login, since logging in would not help.
+    FakeGitCloner.has_git = False
+    assert captured["dirs_provider"]("", False)["clone"] == "no-git"
+    assert captured["dashboard_auth_provider"]({"op": "disable", "current": "correct horse"})[0]
+    assert captured["dirs_provider"]("", False)["clone"] == "no-git"
+
+
+@_posix_paths
+def test_web_clone_route_end_to_end_needs_the_login(tmp_path, monkeypatch):
+    # The real closures and a real auth store, through the router.
+    from crr.core import web as web_mod
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path, login=False)
+    body = {"parent": str(home / "projects"), "url": _REPO}
+
+    def post(cookie=None):
+        headers = {"Host": "localhost", "Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        return web_mod.handle_request(
+            "POST", "/api/clone", headers, json.dumps(body).encode(),
+            sessions_provider=captured["provider"],
+            clone_provider=captured["clone_provider"],
+            login_provider=captured["login_provider"],
+            auth_enabled=bool(captured["auth_enabled_fn"]()),
+            auth_check=captured["auth_check"],
+            setup_mode=bool(captured["setup_mode_fn"]()),
+            allowed_hosts={"localhost"}, allowed_suffixes=(".ts.net",))
+
+    assert post().status == 401                          # setup pending: nothing is served
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    r = post()
+    assert r.status == 403 and FakeGitCloner.calls == []
+    contracts.validate_folder_result(json.loads(r.body))
+
+    _enable_login(captured)
+    assert post().status == 401                          # login on, not logged in
+    assert post(cookie="crr_session=forged").status == 401
+    _ok, _err, extra = captured["login_provider"]("correct horse")
+    cookie = extra["Set-Cookie"].split(";", 1)[0]
+    r = post(cookie=cookie)
+    assert r.status == 200, r.body
+    reply = json.loads(r.body)
+    contracts.validate_folder_result(reply)
+    assert reply["path"] == str(home / "projects" / "widget")
+    assert (home / "projects" / "widget").is_dir()
+    assert post(cookie=cookie).status == 409             # it exists now
+
+
+# --- _login_enabled_with_passphrase: "is the dashboard login ENABLED?" ------
+
+def _auth_store(tmp_path):
+    from crr.core import dashboard_auth
+    return dashboard_auth.DashboardAuthStore(tmp_path)
+
+
+def test_login_is_not_on_for_a_fresh_install(tmp_path):
+    assert cli._login_enabled_with_passphrase(_auth_store(tmp_path)) is False        # pending
+
+
+def test_login_is_not_on_when_the_setup_prompt_was_dismissed(tmp_path):
+    store = _auth_store(tmp_path)
+    store.dismiss_bootstrap()
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+def test_login_is_on_with_a_set_passphrase_and_the_login_enabled(tmp_path):
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    assert cli._login_enabled_with_passphrase(store) is True
+    store.change("correct horse", "battery staple", "battery staple")
+    assert cli._login_enabled_with_passphrase(store) is True
+
+
+def test_login_is_not_on_after_it_is_disabled(tmp_path):
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    store.disable("correct horse")
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+@pytest.mark.parametrize("content", [
+    "{not json",
+    json.dumps({"v": 99, "login_enabled": True, "passphrase_hash": "aa",
+                "passphrase_salt": "bb", "signing_secret": "cc"}),
+    "[]",
+])
+def test_login_is_not_on_when_the_store_is_corrupt(tmp_path, content):
+    # The gate is shut while the store is corrupt and nobody can log in, so
+    # nothing that needs a logged-in user may be offered.
+    from crr.core import dashboard_auth
+    (tmp_path / dashboard_auth.FILENAME).write_text(content)
+    assert cli._login_enabled_with_passphrase(_auth_store(tmp_path)) is False
+
+
+@pytest.mark.parametrize("missing", ["passphrase_hash", "passphrase_salt", "signing_secret"])
+def test_login_is_not_on_when_the_flag_is_set_but_there_is_nothing_to_log_in_with(
+        tmp_path, missing):
+    # A hand-edited file that says "enabled" with no passphrase behind it:
+    # the flag alone must not count.
+    from crr.core import dashboard_auth
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    path = tmp_path / dashboard_auth.FILENAME
+    data = json.loads(path.read_text())
+    del data[missing]
+    path.write_text(json.dumps(data))
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+def test_login_is_not_on_when_the_signing_secret_is_not_hex(tmp_path):
+    from crr.core import dashboard_auth
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    path = tmp_path / dashboard_auth.FILENAME
+    data = json.loads(path.read_text())
+    data["signing_secret"] = "not hex"
+    path.write_text(json.dumps(data))
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+@_posix_paths
+def test_web_mkdir_creates_one_real_folder_and_the_listing_then_shows_it(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+    ok, message, path = captured["mkdir_provider"](parent + "/", "fresh idea")
+    assert ok, message
+    assert (home / "projects" / "fresh idea").is_dir()
+    # The reply names the folder, so the picker can go straight into it.
+    assert path == f"{parent}/fresh idea"
+    assert message == f"created {parent}/fresh idea"
+    names = [e["name"] for e in captured["dirs_provider"](parent, False)["entries"]]
+    assert names == ["crr", "fresh idea"]
+
+
+@_posix_paths
+@pytest.mark.parametrize("name", ["..", ".", "a/b", "../../escape", "", "-rf",
+                                  "nul\x00", "new\nline", " pad"])
+def test_web_mkdir_refuses_a_name_that_is_not_one_plain_component(tmp_path, monkeypatch, name):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    ok, message, path = captured["mkdir_provider"](str(home / "projects"), name)
+    assert not ok and path is None and "folder name" in message
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+
+
+@_posix_paths
+def test_web_mkdir_refuses_a_parent_that_is_not_an_existing_directory(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    (home / "file.txt").write_text("x")
+    for parent in (str(home / "nope"), str(home / "file.txt"), "relative", "~"):
+        ok, _message, path = captured["mkdir_provider"](parent, "x")
+        assert not ok and path is None
+    assert not (home / "nope").exists()          # no parents were made
+
+
+@_posix_paths
+def test_web_mkdir_never_overwrites(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    (home / "projects" / "crr" / "keep.txt").write_text("keep")
+    ok, message, path = captured["mkdir_provider"](str(home / "projects"), "crr")
+    assert not ok and path is None and "already exists" in message
+    assert (home / "projects" / "crr" / "keep.txt").read_text() == "keep"
+
+
+@_posix_paths
+def test_web_mkdir_is_off_with_new_session(tmp_path, monkeypatch):
+    captured, _fake, _home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session": False})
+    assert captured["mkdir_provider"] is None
+
+
+@_posix_paths
 def test_cmd_new_starts_in_the_given_folder(tmp_path, monkeypatch, capsys):
     from crr.adapters import tmux
     home = tmp_path / "home"
@@ -11222,6 +11857,31 @@ def test_cmd_new_starts_in_the_given_folder(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(home / "projects")
     assert cli.main(["new"]) == 0
     assert fake.new_session_calls[1][1] == str(home / "projects")
+
+
+@_posix_paths
+def test_cmd_new_prompt_flag_is_claudes_first_message(tmp_path, monkeypatch, capsys):
+    from crr.adapters import tmux
+    home = tmp_path / "home"
+    (home / "projects" / "crr").mkdir(parents=True)
+    set_home(monkeypatch, str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sd = tmp_path / "state"
+    sd.mkdir()
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    fake = FakeNewSessionTmux()
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: fake)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cli, "_resolve_service_bin", lambda _explicit: "/opt/crr/bin/crr")
+    proj = str(home / "projects" / "crr")
+    assert cli.main(["new", proj, "--prompt", "summarise the README; then stop"]) == 0
+    assert fake.new_session_calls[0][2][-1] == "summarise the README; then stop"
+    out = capsys.readouterr().out
+    assert "first prompt" in out and "summarise" not in out
+    # A prompt claude would take for an option is refused, and nothing starts.
+    assert cli.main(["new", proj, "--prompt=--dangerously-skip-permissions"]) == 2
+    assert "prompt" in capsys.readouterr().err
+    assert len(fake.new_session_calls) == 1
 
 
 @_posix_paths
