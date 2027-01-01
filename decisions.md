@@ -403,6 +403,75 @@ The server side is in: `GET /api/pane`, `POST /api/pane-input`,
   journal. **Not verified:** a large real journal, or a host that has a
   previous boot.
 
+## D20. Tray app opens terminal tabs for crr (#161 step 4)
+
+While the Windows tray app is running, crr hands it the request to open a
+terminal tab instead of launching Windows Terminal itself.
+
+- **Nothing here has run on Windows.** It was written and tested on Linux
+  against fakes. `tray/OPERATOR-VERIFY.md` section L (checks 63-76) is the
+  list to run; it says so at its top. Until then treat the handoff as
+  unproven. `tray_heartbeat_fresh_polls = 0` turns it off.
+- **Its own lock, not the shared one.** I had asked for the request queue
+  to sit under crr's main lock. The worker found that every caller that
+  opens a tab already holds that lock while it waits, so the two sides
+  would deadlock. It used a separate lock. I agree with the change.
+- **Opening one tab, never two.** A request the app does not take in time
+  is withdrawn before crr opens the tab itself. Both orders of that race
+  are tested, including 200 threaded rounds on the real file queue.
+- **A third answer, "could not tell".** When the app cannot tell whether
+  the tab opened, it says so, and crr does not open a second one.
+- **What the app will run:** only a short list of program names, only for
+  the distro it is polling, with Windows Terminal's `;` separator escaped
+  in every argument. Anything else is refused with a recorded reason.
+  Arguments containing a double quote are refused outright, because the
+  worker was not sure how Windows Terminal re-quotes them.
+- **Never wakes WSL:** the app checks before each poll, each launch and
+  each report.
+- **New settings (config v39):** `tray_poll_interval_seconds` (2),
+  `tray_heartbeat_fresh_polls` (5), and three timeouts.
+
+## D21. New session picker: first prompt, new folder, limit, pins, clone (follows D13)
+
+The server side is in. The picker's controls for these are built next.
+
+- **A bug found and fixed on the way, which predates this work.** tmux
+  reads two things in a folder name as instructions even when crr passes
+  it safely: `#(command)` runs a command, and a name ending in `;` splits
+  the tmux command. Starting or reviving a session in a folder named
+  `#(touch PWNED)` ran that command (measured on tmux 3.4). Such a folder
+  could arrive inside a repository you cloned. Fixed in the one place crr
+  builds that tmux command, so New session, watchdog revivals, Reopen and
+  the reauth pane are all covered. **This affected the watchdog on `main`
+  too, so it is worth merging even if you defer the rest.**
+- **First prompt needs the login on the web** (your "chat needs login"
+  rule applied here too). `crr new DIR --prompt TEXT` from a shell does
+  not.
+- **A prompt starting with `-` is refused.** The alternative was passing
+  `--` before it, which I could not check against a real Claude Code.
+- **Session limit:** default 8 sessions started from New session or
+  `crr new` running at once; 0 means no limit. qwen-code-remote uses 3;
+  8 seemed a better fit for a host you own. Sessions you start in a
+  terminal are never counted.
+- **How they are counted costs something:** new journal entries carry an
+  `origin` mark, which makes the journal format v5. If you roll back to
+  an older crr, it will skip entries written by this one.
+- **Clone needs the login, and has no host restriction.** It accepts only
+  `https://`, `ssh://` and `user@host:path` addresses, never runs a
+  prompt or helper dialog, is stopped after 90 seconds, and removes a
+  partial folder. A logged-in user can make the host connect to any
+  address they name; SECURITY.md says so. `new_session_clone = false`
+  turns it off. Say if you want an allowlist of hosts.
+- **Pinned folders** are stored on the host (up to 20), so they are the
+  same on every device.
+- **Verified:** real tmux with a stand-in program (13 hostile prompts
+  arrived unchanged as one argument), and a real `git clone` over https
+  to a local test server. **Not verified:** ssh clones against a real
+  server, or anything against a real Claude Code.
+- **One login check for everything.** The chat backend and this work had
+  each written their own "is the login really on" check. I folded them
+  into one at merge.
+
 ---
 
 ## Issues that look done (for the owner to close)
