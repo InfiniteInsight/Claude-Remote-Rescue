@@ -1,6 +1,10 @@
 """journald diagnostics source tests (#148) — journalctl faked at ``_run``."""
 
 import re
+import subprocess
+import threading
+
+import pytest
 
 from crr.adapters import diagnostics as jd
 from crr.core import config as cfg
@@ -76,3 +80,73 @@ def test_collect_scans_with_the_configured_scan_cap(monkeypatch):
     jd.collect(cfg.Config())
     host = [a for a in calls if "-g" in a][0]
     assert host[host.index("-n") + 1] == str(cfg.DEFAULTS["diagnose_scan_cap"])
+
+
+# --- #176: the four queries run side by side -------------------------------
+
+def test_collect_runs_its_four_queries_concurrently(monkeypatch):
+    # One after another, a slow journal cost up to 4 x interop_timeout_seconds
+    # (two sources timing out made /api/diagnostics take 10s+, #176). Side by
+    # side the whole collection is bounded by ONE timeout. The barrier only
+    # releases when all four queries are in flight at once; run serially, the
+    # first one would wait alone until the barrier broke.
+    barrier = threading.Barrier(4, timeout=10)
+
+    def fake_run(args, timeout):
+        barrier.wait()
+        if "--list-boots" in args:
+            return '[{"index": 0, "boot_id": "b0", "first_entry": 1, "last_entry": 2}]'
+        if "-p" in args:
+            return "an error line\n"
+        if "-t" in args:
+            return f"{_START}\n"
+        return OOM_KILL_JOURNAL[2] + "\n"
+
+    monkeypatch.setattr(jd, "available", lambda: True)
+    monkeypatch.setattr(jd, "_run", fake_run)
+    boots, prev, events, degraded = jd.collect(cfg.Config())
+    assert degraded == []
+    assert [b["boot_id"] for b in boots] == ["b0"]
+    assert prev == ["an error line"]
+    # Host events first, then the start markers, whichever query answered first.
+    assert events == [OOM_KILL_JOURNAL[2], _START]
+
+
+def test_a_query_that_times_out_degrades_alone_and_in_payload_order(monkeypatch):
+    # The slow sources on a large journal are the two `-g` scans: they are cut
+    # off by interop_timeout_seconds and reported, and the fast ones still answer.
+    def fake_run(args, timeout):
+        if "-g" in args:
+            raise subprocess.TimeoutExpired(["journalctl"], timeout)
+        if "--list-boots" in args:
+            return '[{"index": 0, "boot_id": "b0", "first_entry": 1, "last_entry": 2}]'
+        return "an error line\n"
+
+    monkeypatch.setattr(jd, "available", lambda: True)
+    monkeypatch.setattr(jd, "_run", fake_run)
+    boots, prev, events, degraded = jd.collect(cfg.Config())
+    assert [b["boot_id"] for b in boots] == ["b0"]
+    assert prev == ["an error line"]
+    assert events == []
+    assert degraded == ["host_events", "system_starts"]
+
+
+def test_every_query_gets_the_configured_timeout(monkeypatch):
+    seen = []
+    monkeypatch.setattr(jd, "available", lambda: True)
+    monkeypatch.setattr(jd, "_run", lambda args, timeout: seen.append(timeout) or "")
+    jd.collect(cfg.Config({"interop_timeout_seconds": 7}))
+    assert seen == [7, 7, 7, 7]
+
+
+def test_an_error_that_is_not_a_degrade_error_still_surfaces(monkeypatch):
+    # Only DEGRADE_ERRORS are absorbed; a bug must not hide as "degraded".
+    def fake_run(args, timeout):
+        if "-p" in args:
+            raise KeyError("a bug")
+        return ""
+
+    monkeypatch.setattr(jd, "available", lambda: True)
+    monkeypatch.setattr(jd, "_run", fake_run)
+    with pytest.raises(KeyError):
+        jd.collect(cfg.Config())

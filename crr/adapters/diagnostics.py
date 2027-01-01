@@ -11,6 +11,7 @@ those platforms.)
 from __future__ import annotations
 
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 
 from crr.adapters._proc import run_capture
 from crr.core import config as cfg
@@ -41,36 +42,48 @@ def collect(config: cfg.Config) -> tuple[list, list, list, list]:
     Returns ``(boots, prev_boot_errors, host_events, degraded)``. A source
     that raises is recorded in ``degraded`` rather than aborting the others
     or silently emitting empties.
+
+    The four queries run side by side, each under its own
+    ``interop_timeout_seconds``, so the whole collection takes about one
+    timeout at worst, not four (#176: on a 1 GB journal two of them ran into
+    the 5s guard and ``/api/diagnostics`` took 10s+).
+
+    Concurrency bounds the wait, not the work. ``host_events`` and
+    ``system_starts`` are ``-g`` scans: ``-n`` caps the matches, not the lines
+    read, so with fewer matches than the cap journalctl reads the whole
+    previous boot. On a journal too large to scan inside the timeout they
+    are cut off and listed in ``degraded``; that is the documented reason a
+    large-journal host shows no host events, and the fast sources (``boots``,
+    ``prev_boot_errors``) still answer.
     """
     timeout = config.get("interop_timeout_seconds")
     lookback = config.get("diagnose_lookback_boots")
     event_cap = config.get("diagnose_event_cap")
     line_cap = config.get("diagnose_line_cap")
+    scan_cap = config.get("diagnose_scan_cap")
 
     if not available():
         return [], [], [], ["boots", "prev_boot_errors", "host_events"]
 
-    boots: list = []
-    prev: list = []
-    events: list = []
+    # In payload order, which is also the order `degraded` lists failures in.
+    queries = (
+        ("boots", lambda: list_boots(event_cap, timeout)),
+        ("prev_boot_errors", lambda: prev_boot_errors(lookback, line_cap, timeout)),
+        ("host_events", lambda: host_events(lookback, scan_cap, timeout)),
+        ("system_starts", lambda: system_starts(lookback, scan_cap, timeout)),
+    )
+    found: dict[str, list] = {}
     degraded: list = []
-    try:
-        boots = list_boots(event_cap, timeout)
-    except core.DEGRADE_ERRORS:
-        degraded.append("boots")
-    try:
-        prev = prev_boot_errors(lookback, line_cap, timeout)
-    except core.DEGRADE_ERRORS:
-        degraded.append("prev_boot_errors")
-    try:
-        events = host_events(lookback, config.get("diagnose_scan_cap"), timeout)
-    except core.DEGRADE_ERRORS:
-        degraded.append("host_events")
-    try:
-        events = events + system_starts(lookback, config.get("diagnose_scan_cap"), timeout)
-    except core.DEGRADE_ERRORS:
-        degraded.append("system_starts")
-    return boots, prev, events, degraded
+    with ThreadPoolExecutor(max_workers=len(queries),
+                            thread_name_prefix="crr-diagnostics") as pool:
+        running = [(name, pool.submit(query)) for name, query in queries]
+        for name, future in running:
+            try:
+                found[name] = future.result()
+            except core.DEGRADE_ERRORS:
+                degraded.append(name)
+    events = found.get("host_events", []) + found.get("system_starts", [])
+    return found.get("boots", []), found.get("prev_boot_errors", []), events, degraded
 
 
 def _run(args: list[str], timeout: float) -> str:

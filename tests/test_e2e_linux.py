@@ -8,7 +8,11 @@ the REAL cli/reviver/tmux, with zero risk to anything real:
 - a scratch tmux server via ``TMUX_TMPDIR`` (killed in teardown),
 - a throwaway ``sleep`` process as the "shell" pid (not a real session),
 - a fake ``claude`` on PATH (so the revived tmux pane has something to run),
-- an OS-assigned loopback port (never 8377 / the user's dashboard).
+- an OS-assigned loopback port (never 8377 / the user's dashboard),
+- a canned journal (never the host's: #176 — its size decided how long
+  ``/api/diagnostics`` took, so the test failed on a machine with a 1 GB
+  journal), with a tripwire ``journalctl`` on PATH that fails the test if
+  anything runs the real command.
 
 Gated to Linux + tmux; this is the local stand-in for the author-run
 hardware acceptance test (minus the actual reboot).
@@ -28,6 +32,7 @@ from http.server import ThreadingHTTPServer
 import pytest
 
 from crr import cli
+from crr.adapters import diagnostics as journald
 from crr.adapters import state_dir
 from crr.core import contracts
 from crr.core.journal import JournalStore
@@ -48,12 +53,60 @@ def _fake_claude(bindir):
     return bindir
 
 
+def _tripwire_journalctl(bindir, marker):
+    """A ``journalctl`` that records that it ran and fails. It shadows the real
+    one on PATH, so nothing in this test can read the host's journal, and the
+    test can prove that nothing tried."""
+    fake = bindir / "journalctl"
+    fake.write_text(f'#!/usr/bin/env bash\necho "$@" >> {marker}\nexit 1\n',
+                    encoding="utf-8")
+    fake.chmod(0o755)
+
+
+_OOM_LINE = ("Out of memory: Killed process 21373 (node) total-vm:95301400kB, "
+             "anon-rss:81837596kB, file-rss:0kB, shmem-rss:0kB, UID:1000 "
+             "pgtables:189128kB oom_score_adj:0")
+_START_LINE = "2026-10-09T10:00:00+0000 host systemd[1]: Startup finished in 1.2s."
+_BOOTS = [
+    {"index": -1, "boot_id": "a" * 32,
+     "first_entry": 1_790_000_000_000_000, "last_entry": 1_790_000_600_000_000},
+    {"index": 0, "boot_id": "b" * 32,
+     "first_entry": 1_790_000_700_000_000, "last_entry": 1_790_000_900_000_000},
+]
+
+
+def _canned_journal(monkeypatch):
+    """Fake journalctl at the journald adapter's ``_run``, as
+    tests/test_diagnostics_journald.py does: a fixed two-boot journal whose
+    previous boot ended in an OOM kill. Everything above that boundary (the
+    adapter's queries and parsing, gather_diagnostics, the endpoint) is real.
+    Returns the list of queries made."""
+    queries = []
+
+    def fake_run(args, timeout):
+        queries.append(list(args))
+        if "--list-boots" in args:
+            return json.dumps(_BOOTS)
+        if "-p" in args:                        # previous-boot errors
+            return f"{_OOM_LINE}\n"
+        if "-t" in args:                        # system-manager starts
+            return f"{_START_LINE}\n"
+        if "-g" in args:                        # host events, with some noise
+            return f"(CRON) info (Running @reboot jobs)\n{_OOM_LINE}\n"
+        raise AssertionError(f"unexpected journalctl query: {args}")
+
+    monkeypatch.setattr(journald, "available", lambda: True)
+    monkeypatch.setattr(journald, "_run", fake_run)
+    return queries
+
+
 @pytest.fixture
 def isolated(tmp_path, monkeypatch):
     scratch = tmp_path / "state"
     home = tmp_path / "home"
     home.mkdir()
     bindir = _fake_claude(tmp_path / "bin")
+    _tripwire_journalctl(bindir, tmp_path / "journalctl-was-run")
     monkeypatch.setattr(state_dir, "state_dir", lambda: scratch)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_STATE_HOME", str(scratch.parent))
@@ -66,8 +119,9 @@ def isolated(tmp_path, monkeypatch):
                    env={**os.environ, "TMUX_TMPDIR": str(tmp_path / "tmux")})
 
 
-def test_register_launch_crash_revive_status_web(isolated, tmp_path, capsys):
+def test_register_launch_crash_revive_status_web(isolated, tmp_path, capsys, monkeypatch):
     scratch = isolated
+    journal_queries = _canned_journal(monkeypatch)
     # 1. A throwaway process stands in for a shell that will "crash".
     sleeper = subprocess.Popen(["sleep", "300"])
     pid = sleeper.pid
@@ -130,7 +184,9 @@ def test_register_launch_crash_revive_status_web(isolated, tmp_path, capsys):
                 cli.process_probe.PsProcessProbe(config.get("interop_timeout_seconds")),
             ),
             {"localhost", "127.0.0.1"}, (".ts.net",),
-            diagnostics_provider=lambda: cli.gather_diagnostics(config),
+            # The journald source by name: on WSL the platform pick can be
+            # the Windows one, which asks the real host's event log.
+            diagnostics_provider=lambda: cli.gather_diagnostics(config, journald),
         )
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         port = server.server_address[1]
@@ -152,7 +208,20 @@ def test_register_launch_crash_revive_status_web(isolated, tmp_path, capsys):
                 assert r.status == 200
                 diag = json.loads(r.read())
                 contracts.validate_diagnostics_payload(diag)
-                assert diag["summary"]  # the plain-English verdict is present
+                # The canned journal, end to end: both boots, the OOM kill
+                # (and not the @reboot noise), the restart marker, a verdict
+                # that names the OOM, and nothing degraded.
+                assert diag["source"] == "journald"
+                assert diag["degraded"] == []
+                assert [b["boot_id"] for b in diag["boots"]] == ["a" * 32, "b" * 32]
+                assert diag["prev_boot_errors"] == [_OOM_LINE]
+                assert diag["host_events"] == [_OOM_LINE, _START_LINE]
+                assert "Out-of-memory" in diag["summary"][0]
+            assert len(journal_queries) == 4   # the four journald sources
+            # The host's journal was never read (#176).
+            assert not (tmp_path / "journalctl-was-run").exists(), (
+                "the e2e test ran journalctl: "
+                + (tmp_path / "journalctl-was-run").read_text())
         finally:
             server.shutdown()
             server.server_close()

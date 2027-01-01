@@ -250,6 +250,17 @@ No tag or release has been cut yet. This section describes everything on
 
 ### Fixed
 
+- `/api/diagnostics` and `crr diagnose` answer in about one
+  `interop_timeout_seconds`, not up to four (#176). The journald source ran
+  its four `journalctl` queries one after another, each with its own 5s
+  guard; on a 1 GB journal two of them hit it and the endpoint took 10s+.
+  They now run side by side. This bounds the wait, not the work: the two
+  `-g` scans (`host_events`, `system_starts`) still read the whole previous
+  boot, so on a journal too large to scan in `interop_timeout_seconds` they
+  are still cut off and listed in `degraded`. The end-to-end test no longer
+  reads the host's journal at all (it failed on that 1 GB journal and passed
+  in CI): it fakes `journalctl` at the adapter boundary and fails if the real
+  command is run.
 - Revived sessions find the tools on your shell's PATH again (#205). Since
   #189 a revival ran with only the PATH baked into the watchdog unit (crr's
   dir, the dirs of tmux, ps and claude, the system dirs). On 2026-12-04 a
