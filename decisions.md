@@ -472,6 +472,34 @@ The server side is in. The picker's controls for these are built next.
   each written their own "is the login really on" check. I folded them
   into one at merge.
 
+## D22. Chat and Terminal screens (follows D12, D18)
+
+Every card now has a **Chat** button. It opens the session full-screen on
+a phone, a panel on a desktop, with a Chat tab and a Terminal tab.
+
+- **Button label:** Chat (options were Chat, Open, View). It is your word
+  for the feature.
+- **Sending a message** is one request: the text, a short pause, then
+  Enter. The Terminal tab's input line does not press Enter; Enter is one
+  of the key buttons, so you can type part of an answer first.
+- **When typing is not allowed** the box and keys are replaced by the
+  reason, with an Open Settings button when the reason is the login.
+- **A card where two agents conflict** has no Chat button, like every
+  other action on that card.
+- **When the session ends** the view says so and stops polling. If the
+  session comes back under a new process it is picked up again.
+- **A line break inside a message** reaches the session as one paste, so
+  it does not submit early. Whether Claude Code's input box shows it as a
+  new line is not verified.
+- **Verified:** in a real browser at desktop and phone widths, with real
+  tmux and a stand-in program, using made-up transcripts. Hostile text in
+  a transcript or on the terminal was shown as text and ran nothing.
+- **Not verified:** a real Claude Code session, and a real phone with its
+  on-screen keyboard.
+- **Known small things:** the Terminal input's hint text is cut off at
+  phone width; the dialog does not trap keyboard focus (same as the
+  page's other dialogs).
+
 ---
 
 ## Issues that look done (for the owner to close)
