@@ -307,7 +307,7 @@ def test_most_live_sessions_unknown_is_a_warning_with_the_reasons():
 
 def test_the_warning_starts_above_half_not_at_it():
     # The default is the named config key, not a constant of this module.
-    assert cfg.DEFAULTS["autokick_blind_warn_fraction"] == 0.5
+    assert cfg.DEFAULTS["remote_control_unknown_warn_fraction"] == 0.5
     assert not hasattr(reach, "BLIND_WARN_FRACTION")
     assert reach.coverage_check(4, {reach.NO_STATE_FILE: 2})[0] is True
     assert reach.coverage_check(4, {reach.NO_STATE_FILE: 3})[0] is False
@@ -324,7 +324,7 @@ def test_the_warning_share_is_injected():
     assert ok is False
     # One of a hundred is not "most", and the line must not say it is.
     assert "most" not in detail and "every" not in detail
-    assert "autokick_blind_warn_fraction (0)" in detail
+    assert "remote_control_unknown_warn_fraction (0)" in detail
     ok, detail = reach.coverage_check(4, {reach.NO_STATE_FILE: 4}, warn_fraction=1.0)
     assert ok is True and "4 of 4 live session(s) read Remote Control unknown" in detail
     # Nothing unknown is never a warning, whatever the share.
@@ -419,12 +419,12 @@ def test_coverage_warns_at_the_configured_share():
     # has said it is not one, and doctor reads that setting.
     entries, probe, states = _seven_sessions_five_unknown()
     ok, detail = cli._autokick_coverage(
-        entries, _Boot(), probe, cfg.Config({"autokick_blind_warn_fraction": 0.9}),
+        entries, _Boot(), probe, cfg.Config({"remote_control_unknown_warn_fraction": 0.9}),
         read_session_state=lambda: states)
     assert ok is True
     assert "5 of 7 live session(s) read Remote Control unknown" in detail
     ok, _detail = cli._autokick_coverage(
-        entries, _Boot(), probe, cfg.Config({"autokick_blind_warn_fraction": 0.25}),
+        entries, _Boot(), probe, cfg.Config({"remote_control_unknown_warn_fraction": 0.25}),
         read_session_state=lambda: states)
     assert ok is False
 

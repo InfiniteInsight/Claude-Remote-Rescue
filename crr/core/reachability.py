@@ -105,7 +105,7 @@ COVERAGE_LABEL = "autokick coverage"
 
 def coverage_check(
     live: int, unknown: Mapping[str, int], *,
-    warn_fraction: float = DEFAULTS["autokick_blind_warn_fraction"],
+    warn_fraction: float = DEFAULTS["remote_control_unknown_warn_fraction"],
 ) -> tuple[bool | None, str]:
     """How many live sessions autokick cannot see, as ``(ok, detail)`` for
     doctor's renderer (#179).
@@ -119,9 +119,10 @@ def coverage_check(
     False when more than ``warn_fraction`` of the live sessions read
     unknown. Fewer than that are still reported, with the reasons, under an
     ``[ok]``: one session with no state file yet is ordinary.
-    ``warn_fraction`` is the injected prior ``autokick_blind_warn_fraction``
-    (the caller reads it from config); its default is ``config.DEFAULTS``'
-    own, so the two cannot drift.
+    ``warn_fraction`` is the injected prior
+    ``remote_control_unknown_warn_fraction`` (the caller reads it from
+    config); its default is ``config.DEFAULTS``' own, so the two cannot
+    drift.
     """
     if live <= 0:
         return True, "no live sessions"
@@ -138,7 +139,7 @@ def coverage_check(
             return False, detail + ", so it is blind to most live sessions"
         # Only a share set below one half gets here.
         return False, detail + (", which is over the share set in "
-                                f"autokick_blind_warn_fraction ({warn_fraction:g})")
+                                f"remote_control_unknown_warn_fraction ({warn_fraction:g})")
     return True, detail
 
 

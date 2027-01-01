@@ -417,7 +417,7 @@ def _autokick_coverage(
                       "(the boot identity could not be read)")
     live = [e for e in entries if e.get("claude") is not None
             and classifier.classify(e, boot, probe) == classifier.LIVE]
-    warn_fraction = config.get("autokick_blind_warn_fraction")
+    warn_fraction = config.get("remote_control_unknown_warn_fraction")
     if not live:
         return reachability.coverage_check(0, {}, warn_fraction=warn_fraction)
     claude_pids = probe.claude_pids([e["pid"] for e in live])

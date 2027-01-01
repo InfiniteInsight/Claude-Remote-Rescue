@@ -133,7 +133,7 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # v39 (2027-01-01): tray_poll_interval_seconds / tray_heartbeat_fresh_polls /
     # tray_claim_timeout_seconds / tray_result_timeout_seconds /
     # tray_wait_step_seconds (#161 — tab handoff to the Windows tray app).
-    # v40 (2027-01-01): autokick_blind_warn_fraction (#179 — the share of
+    # v40 (2027-01-01): remote_control_unknown_warn_fraction (#179 — the share of
     # live sessions reading Remote Control `unknown` above which doctor's
     # `autokick coverage` line warns; was reachability.BLIND_WARN_FRACTION).
     assert cfg.CONFIG_DEFAULTS_VERSION == 40
@@ -151,7 +151,7 @@ def test_vestigial_keys_are_gone_and_version_bumped():
 
 
 def test_blind_warn_fraction_default_bounds_and_how_it_applies():
-    key = "autokick_blind_warn_fraction"
+    key = "remote_control_unknown_warn_fraction"
     # A plain majority: doctor warns when MORE than half read unknown.
     assert cfg.DEFAULTS[key] == 0.5
     assert cfg.Config().get(key) == 0.5
