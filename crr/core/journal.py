@@ -90,7 +90,7 @@ def new_entry(
         "cwd": cwd,
         "host": host,
         "shell": shell,
-        "claude": dict(claude) if claude is not None else None,
+        "claude": _conversation(claude) if claude is not None else None,
         "last_cmd": last_cmd,
         "tmux_session": tmux_session,
         "revive_strikes": revive_strikes,
@@ -103,6 +103,18 @@ def new_entry(
     }
     contracts.validate_journal_entry(entry)
     return entry
+
+
+def _conversation(claude: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of a conversation sub-object with its v6 key filled in.
+
+    A caller that names no agent means Claude Code: every sub-object built
+    before v6 was one, and the ones carried over from an older entry on disk
+    (register, adoption, retrack) still say nothing.
+    """
+    out = dict(claude)
+    out.setdefault("agent", "claude")
+    return out
 
 
 def upgrade_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
@@ -119,6 +131,7 @@ def upgrade_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     if up.get("claude") is not None:
         claude = dict(up["claude"])
         claude.setdefault("skip_permissions", False)  # v2 default
+        claude.setdefault("agent", "claude")  # v6 default: all crr tracked before it
         up["claude"] = claude
     up.setdefault("revived_tx_mtime", None)  # v3 default
     up.setdefault("revived_boot", None)  # v4 default: unknown -> strikes as before

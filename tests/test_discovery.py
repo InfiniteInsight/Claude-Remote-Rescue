@@ -116,6 +116,8 @@ def test_build_adopted_entry_fields():
         # next status/poll pass instead of paying a permanent glob.
         "started": discovery._UNKNOWN_STARTED,
         "skip_permissions": False,
+        # (#146) Discoverable lists Claude Code's transcripts.
+        "agent": "claude",
     }
 
 

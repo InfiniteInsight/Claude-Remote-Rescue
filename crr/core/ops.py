@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Mapping, NamedTuple
 
+from crr.core import agents
 from crr.core import contracts
 from crr.core import tab_health as tab_health_module
 from crr.core.archive import ArchiveStore
@@ -235,9 +236,9 @@ def reopen(
                             degraded=tabs_expected and not landed)
         # LIVE without tmux: signal claude to restart (same as kick),
         # threading skip_permissions through the flag so the shim picks it up.
-        groups = controller.claude_groups(pid)
+        groups = _agent_groups(controller, entry, pid)
         if not groups:
-            return OpResult(False, _no_claude_group(probe, pid))
+            return OpResult(False, _no_agent_group(probe, entry, pid))
         skip_perms = entry["claude"].get("skip_permissions", False)
         flags.arm_relaunch(pid, entry["claude"]["session_id"],
                            boot_id=boot.current(), skip_permissions=skip_perms)
@@ -327,7 +328,8 @@ def _reopen_ghost(
     # A tmux-parked entry's claude sits in the reviver's `sh -c` wrapper's own
     # group (no job control, [/exit revival 2026-08-24]) — opt in so the kill-first ordering can
     # actually find and signal it, or a respawn would race a still-live claude.
-    groups = controller.claude_groups(pid, include_shell_group=bool(entry.get("tmux_session")))
+    groups = _agent_groups(controller, entry, pid,
+                           include_shell_group=bool(entry.get("tmux_session")))
     kill_suffix = ""
     if groups:
         flags.arm_close(pid, boot_id=boot.current())
@@ -378,6 +380,34 @@ def _reopen_ghost(
     )
 
 
+def _agent_groups(controller: "ProcessController", entry: Mapping[str, Any], pid: int,
+                  **kwargs: bool) -> list[int]:
+    """The process groups to signal for ``entry``'s OWN agent under ``pid``.
+
+    A Claude session asks ``claude_groups`` exactly as before. Any other
+    agent asks ``agent_groups`` with its kind, and a controller that has no
+    such method finds nothing: a claude running under the same shell is not
+    this session's process and must never be signalled for it (#146).
+    """
+    kind = agents.kind_of(entry)
+    if kind == agents.CLAUDE:
+        return controller.claude_groups(pid, **kwargs)
+    finder = getattr(controller, "agent_groups", None)
+    if finder is None:
+        return []
+    return finder(pid, kind, **kwargs)
+
+
+def _no_agent_group(probe: ProcessProbe, entry: Mapping[str, Any], pid: int) -> str:
+    """Why there is no process group to signal for ``entry`` (any agent)."""
+    agent = agents.of(entry)
+    if agent.kind == agents.CLAUDE:
+        return _no_claude_group(probe, pid)
+    return (f"session {pid}: no running {agent.binary} process found under its shell "
+            f"(crr looks for a command named {agent.binary}; one started through a "
+            "wrapper under another name is not recognised) — end it in its own terminal")
+
+
 def _no_claude_group(probe: ProcessProbe, pid: int) -> str:
     """Why there is no claude group to signal under ``pid``.
 
@@ -422,9 +452,10 @@ def close(
     # Parked-wrapper opt-in, same as kick/reopen: a tmux-parked session's
     # claude shares the reviver's `sh -c` wrapper's group [/exit revival 2026-08-24], so remote
     # exit must be allowed to find it there.
-    groups = controller.claude_groups(pid, include_shell_group=bool(entry.get("tmux_session")))
+    groups = _agent_groups(controller, entry, pid,
+                           include_shell_group=bool(entry.get("tmux_session")))
     if not groups:
-        return OpResult(False, _no_claude_group(probe, pid))
+        return OpResult(False, _no_agent_group(probe, entry, pid))
     flags.arm_close(pid, boot_id=boot.current())
     landed, errors = _signal_groups(controller, groups, grace)
     if landed == 0:
@@ -465,9 +496,9 @@ def kick(
     # group. This is safe ONLY because the wrapper is disposable, never a
     # user's shell; a live shim shell (no tmux_session) never opts in.
     parked = bool(entry.get("tmux_session"))
-    groups = controller.claude_groups(pid, include_shell_group=parked)
+    groups = _agent_groups(controller, entry, pid, include_shell_group=parked)
     if not groups:
-        return OpResult(False, _no_claude_group(probe, pid))
+        return OpResult(False, _no_agent_group(probe, entry, pid))
     flags.arm_relaunch(pid, entry["claude"]["session_id"], boot_id=boot.current(),
                        skip_permissions=entry["claude"].get("skip_permissions", False))
     landed, errors = _signal_groups(controller, groups, grace)
@@ -605,11 +636,11 @@ def tracked_resume_argv(entry: Mapping[str, Any]) -> list[str]:
     unknown/filler shell falls back to bash rather than exec a shell named
     ``""``.
     """
-    sid = entry["claude"]["session_id"]
     shell = entry.get("shell") or "bash"
-    command = f"claude --resume {sid}"
-    if entry["claude"].get("skip_permissions", False):
-        command += " --dangerously-skip-permissions"
+    # The entry's own agent's resume command (#146); for Claude Code the
+    # same words as ever: `claude --resume <sid>` and, when the journal says
+    # so, ` --dangerously-skip-permissions`.
+    command = agents.tracked_command(entry)
     if shell == "fish":
         return ["fish", "-i", "-C", FISH_OWN_JOB_GROUP + command]
     if shell not in ("bash", "zsh"):
@@ -661,6 +692,13 @@ def untmux(
     name = entry.get("tmux_session")
     if not name:
         return OpResult(False, f"session {pid} is not tmux-parked")
+    if entry.get("claude") is not None and not agents.of(entry).untmux:
+        # (#146) Refused before anything is touched. The way back from a
+        # failed un-tmux is Discoverable, which lists Claude Code's
+        # transcripts only, so this session could be left with no card at all.
+        return OpResult(False, f"session {pid} is a {agents.kind_of(entry)} session: Un-tmux "
+                               "is not available for it (its fallback, Discoverable, lists "
+                               "Claude conversations only) — use Untrack to attach it in a tab")
     live = tmux.list_sessions()
     if live is None:
         return OpResult(False, f"untmux {pid}: cannot determine tmux state — is tmux responding?")
@@ -879,6 +917,14 @@ def set_skip_permissions(
                if (e.get("claude") or {}).get("session_id") == sid]
     if not entries:
         return OpResult(False, f"no session {sid[:8]}")
+    for entry in entries:
+        agent = agents.of(entry)
+        if agent.skip_permissions_flag is None:
+            # (#146) The switch is one of Claude Code's own flags. Recording
+            # it for another agent would show a setting nothing applies.
+            return OpResult(False, f"session {sid[:8]} is a {agent.kind} session: "
+                                   "--dangerously-skip-permissions is a Claude Code flag, "
+                                   "and crr keeps no such setting for it")
     for entry in entries:
         updated = journal_module.upgrade_entry(entry)
         claude = dict(updated["claude"])

@@ -41,6 +41,7 @@ import shlex
 from datetime import datetime
 from typing import Any, Mapping, NamedTuple, Sequence
 
+from crr.core import agents
 from crr.core import contracts
 from crr.core import tab_health as tab_health_module
 from crr.core.archive import ArchiveStore
@@ -213,11 +214,16 @@ def revival_argv(entry: Mapping[str, Any], *, remote_control: bool) -> list[str]
     from the ``remote_control`` config key. Required, not defaulted: a
     forgotten wire-up at the call site should fail loudly, not silently
     revive sessions unreachable from the phone.
+
+    The program and its resume arguments are the entry's own agent's
+    (#146, ``crr.core.agents``). Remote Control is Claude Code's, so the
+    machine-wide switch adds nothing to another agent's command line.
     """
-    argv = ["claude", "--resume", entry["claude"]["session_id"]]
-    if entry["claude"].get("skip_permissions", False):
-        argv.append("--dangerously-skip-permissions")
-    if remote_control:
+    agent = agents.of(entry)
+    argv = agent.resume_argv(
+        entry["claude"]["session_id"],
+        skip_permissions=entry["claude"].get("skip_permissions", False))
+    if remote_control and agent.remote_control:
         # Appended last so nothing on the line can follow (and be swallowed
         # by) the name — belt-and-suspenders on top of the explicit name
         # remote_control_flag_argv already guarantees.
@@ -627,7 +633,24 @@ def revive_crashed(
     host_death_stable_seconds: float | None = None,
     running_sids: set[str] | None = None,
     exits: ExitLog | None = None,
+    agent_transcripts: Mapping[str, TranscriptSource] | None = None,
+    agent_running_sids: Mapping[str, set[str]] | None = None,
+    skip_agents: frozenset[str] = frozenset(),
 ) -> RevivalOutcome:
+    """One revival pass over the journal and the archive.
+
+    ``transcripts``, ``running_sids`` and ``exits`` are Claude Code's: its
+    transcript files, the conversations a live claude is running, and its
+    command history. They are consulted for Claude sessions only (#146). A
+    session of another agent uses ``agent_transcripts[kind]`` and
+    ``agent_running_sids[kind]``; where the caller passes none, its
+    transcript reads "unknown" (never "absent", which would archive it as
+    unresumable) and nothing is known to be running it.
+
+    ``skip_agents`` names agents whose sessions this pass must not look at:
+    no strike, no write, no archive change. The caller uses it when Claude
+    Code's login has expired, which says nothing about another agent.
+    """
     live = tmux.list_sessions()
     if live is None:
         # F16 tri-state: an unknown tmux liveness must never be treated as
@@ -656,6 +679,8 @@ def revive_crashed(
         nonlocal exit_times
         if action not in _ASSUMES_NOT_RUNNING or exits is None or transcripts is None:
             return False
+        if not agents.of(e).claude_state_files:
+            return False  # the history read is Claude Code's, and so are its ids
         if exit_times is None:
             try:
                 exit_times = exits.last_exits()
@@ -675,17 +700,49 @@ def revive_crashed(
         # degrades to reviving, as it did before this check existed. Nothing
         # is written for these sessions: they take no strike, and neither cap
         # can pass a verdict on a conversation that is up.
-        return (action in _ASSUMES_NOT_RUNNING
-                and (e.get("claude") or {}).get("session_id") in (running_sids or ()))
+        if action not in _ASSUMES_NOT_RUNNING:
+            return False
+        sid = (e.get("claude") or {}).get("session_id")
+        kind = agents.kind_of(e)
+        if kind == agents.CLAUDE:
+            return sid in (running_sids or ())
+        # Another agent (#146): its own process list, and the journal. A
+        # process crr cannot recognise (a wrapper under another name) is
+        # still known to be running when a LIVE entry holds its conversation.
+        return (sid in (agent_running_sids or {}).get(kind, ())
+                or (kind, sid) in _held_by_a_live_entry())
+
+    live_holders: set[tuple[str, str]] | None = None
+
+    def _held_by_a_live_entry() -> set[tuple[str, str]]:
+        nonlocal live_holders
+        if live_holders is None:
+            live_holders = {
+                (agents.kind_of(e), e["claude"]["session_id"])
+                for e in entries
+                if e.get("claude") is not None
+                and classify(e, boot_identity, process_probe) == LIVE}
+        return live_holders
 
     def _tx_probe(e: Mapping[str, Any]) -> "TranscriptProbe | None":
-        if transcripts is None:
+        kind = agents.kind_of(e)
+        if kind != agents.CLAUDE:
+            source = (agent_transcripts or {}).get(kind)
+            if source is None:
+                # Never Claude's source: it would CONFIRM this id absent, and
+                # the pre-flight archives a confirmed-absent conversation.
+                # Unknown where the caller tracks transcripts at all; None
+                # (the stampless legacy behaviour) where it tracks none.
+                return None if transcripts is None else TranscriptProbe(None, None)
+        else:
+            source = transcripts
+        if source is None:
             return None
         sid = (e.get("claude") or {}).get("session_id")
         if not sid:
             return None
         try:
-            return transcripts.probe(sid)
+            return source.probe(sid)
         except Exception:
             # The port promises not to raise; if an adapter does anyway,
             # degrade to "unknown" — never let a probe break the pass.
@@ -704,6 +761,8 @@ def revive_crashed(
     # 1. Active crashed-with-claude entries.
     for entry in entries:
         if entry.get("claude") is None:
+            continue
+        if agents.kind_of(entry) in skip_agents:
             continue
         state = classify(entry, boot_identity, process_probe)
         if state == LIVE:
@@ -858,6 +917,8 @@ def revive_crashed(
         if record["reason"] in TERMINAL_ARCHIVE_REASONS:
             continue
         entry = record["entry"]
+        if agents.kind_of(entry) in skip_agents:
+            continue
         tx = _tx_probe(entry)
         action, updated, name = _decide(entry, live, max_strikes, now,
                                         tx=tx, attached=attached,
