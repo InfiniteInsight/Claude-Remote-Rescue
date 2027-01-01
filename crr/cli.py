@@ -1612,17 +1612,25 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
 
     if args.no_restart:
         print("skipping service restart (--no-restart)")
-    elif systemd.web_unit_spares_sessions(Path.home()) is False:
-        # #140: this unit predates KillMode=process — restarting it kills
-        # every session a dashboard Reopen/Restore started. Deployed, but
-        # the running dashboard keeps the old code until it's safe.
+        return 0
+    # #140: restarting a crr-web without KillMode=process kills every session
+    # a dashboard Reopen/Restore started. #181: decided from the unit systemd
+    # has LOADED, like `crr service stop`, because that is what a restart acts
+    # on; the unit file can be newer (no daemon-reload yet). Unknown is
+    # refused too: a restart crr cannot vouch for must not run. Deployed
+    # either way, but the running dashboard keeps the old code until it's safe.
+    kill_mode = _web_kill_mode(_load_config().get("interop_timeout_seconds"))
+    if kill_mode != "process":
         print(_web_unit_refusal("crr deploy", "restarting", "restart",
-                                "systemctl --user restart crr-web.service"),
+                                "systemctl --user restart crr-web.service",
+                                unknown=kill_mode is None),
               file=sys.stderr)
     else:
         err = deploy_io.restart_service()
         if err:
             print(f"crr deploy: {err}", file=sys.stderr)
+            # Only reached with the loaded KillMode just read as `process`,
+            # so this restart is as safe as the one that was attempted.
             print("restart it manually: "
                   "systemctl --user restart crr-web.service")
         else:

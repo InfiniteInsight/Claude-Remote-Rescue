@@ -266,6 +266,17 @@ No tag or release has been cut yet. This section describes everything on
   reads the host's journal at all (it failed on that 1 GB journal and passed
   in CI): it fakes `journalctl` at the adapter boundary and fails if the real
   command is run.
+- `crr deploy` decides whether restarting crr-web is safe from the unit
+  systemd has loaded, as `crr service stop` does (#181). It read the unit
+  file, which can say `KillMode=process` while the loaded unit is still the
+  old one (a hand edit with no `daemon-reload`); the restart then ended every
+  session a dashboard Reopen or Restore had started. It now restarts only
+  when the loaded KillMode reads `process`. When the loaded KillMode cannot
+  be read (no answer from the user manager, or no crr-web unit loaded) it no
+  longer restarts either: the deploy still completes and exits 0, and it
+  prints the same "NOT restarting crr-web.service" message `crr service
+  stop` uses, which says to run `crr systemd --install` first. Before, a host
+  with no unit file got a restart attempt that failed with "unit not found".
 - `crr tunnel up` points the tunnel at the port the dashboard really answers
   on (#182). It used `dashboard_port` from settings, which only reaches the
   dashboard after `crr systemd --install` and a crr-web restart; in between,

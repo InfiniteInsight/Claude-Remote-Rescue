@@ -263,25 +263,11 @@ def stop_awake_command() -> list[str]:
     return ["systemctl", "--user", "stop", AWAKE_SERVICE_NAME]
 
 
-def web_unit_spares_sessions(home: Path) -> bool | None:
-    """Does the INSTALLED crr-web unit use KillMode=process (#140)?
-
-    None when no unit is installed (not a systemd host, or never
-    installed); False when it's an older unit whose restart would kill the
-    tmux sessions dashboard Reopen/Restore started in its cgroup.
-    """
-    try:
-        text = (unit_dir(home) / WEB_SERVICE_NAME).read_text(encoding="utf-8")
-    except OSError:
-        return None
-    return any(line.strip() == "KillMode=process" for line in text.splitlines())
-
-
-# crr-web as the user manager has it LOADED (#161). `crr service stop` and
-# `crr config set`'s restart hint read KillMode; the dashboard port reads
-# MainPID. The loaded values, not the unit file: the file on disk can be newer
-# than what systemd loaded (no daemon-reload yet), and the loaded unit is what
-# a stop or restart acts on.
+# crr-web as the user manager has it LOADED (#161). `crr service stop`,
+# `crr deploy` (#181) and `crr config set`'s restart hint read KillMode; the
+# dashboard port reads MainPID. The loaded values, not the unit file: the
+# file on disk can be newer than what systemd loaded (no daemon-reload yet),
+# and the loaded unit is what a stop or restart acts on.
 WEB_RUNTIME_PROPS = ("LoadState", "ActiveState", "KillMode", "MainPID")
 
 
