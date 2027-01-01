@@ -361,6 +361,91 @@ def _reachability_by_sid(
     return out
 
 
+class _KnownBoot:
+    """A boot identity already read once, for a caller that must not read it
+    again (`crr doctor`, which has reported whether the read worked)."""
+
+    def __init__(self, boot_id: str) -> None:
+        self._boot_id = boot_id
+
+    def current(self) -> str:
+        return self._boot_id
+
+
+def _autokick_coverage(
+    entries: Sequence[Mapping[str, Any]],
+    boot: ports.BootIdentity | None,
+    probe: ports.ProcessProbe,
+    config: cfg.Config,
+    *,
+    read_session_state: Callable[[], Mapping[str, Any]] | None = None,
+) -> tuple[bool | None, str]:
+    """doctor's `autokick coverage` line (#179): how many LIVE sessions read
+    Remote Control `unknown` right now, and why.
+
+    `unknown` is the one reading `_kick_dropped_bridges` never acts on. For a
+    month doctor printed `[ok] bridge drops observed — 63 ...` while 5 of 7
+    live sessions read it: a count from the past said nothing about whether
+    the watchdog could see anything today.
+
+    Counted from the watchdog's own facts, so the number is the number of
+    cards that read unknown: the sessions it would look at (journaled with a
+    conversation, classified LIVE), one `session_state.read_all`, one
+    `claude_pids` snapshot, and the `pid_matched` test of
+    `_reachability_by_sid`. A conversation journaled under two shells counts
+    once, by its best reading, as the card does.
+
+    Tri-state. None when the question cannot be asked: no boot identity to
+    tell live from crashed, or a `ps` that answered nothing (an empty
+    snapshot is "could not say", and counting it as pid-not-matched would
+    blame the state files). With `remote_control_watch` off nothing is read,
+    as everywhere else that flag gates, and the line says so under `[ok]`:
+    the setting is the owner's, and autokick is off with it.
+    """
+    # Call-time lookup, so patching `cli.session_state.read_all` works.
+    read_session_state = read_session_state or session_state.read_all
+    if not config.get("remote_control_watch"):
+        return True, ("remote_control_watch is off, so nothing is read and "
+                      "autokick acts on nothing")
+    if boot is None:
+        return None, ("cannot tell which sessions are live "
+                      "(the boot identity could not be read)")
+    live = [e for e in entries if e.get("claude") is not None
+            and classifier.classify(e, boot, probe) == classifier.LIVE]
+    if not live:
+        return reachability.coverage_check(0, {})
+    claude_pids = probe.claude_pids([e["pid"] for e in live])
+    sids = {e["claude"]["session_id"] for e in live}
+    if not claude_pids:
+        return None, (f"{len(sids)} live session(s), but the process table could "
+                      "not be read (ps), so none could be matched to a state file")
+    states = read_session_state()
+    rank = {reason: i for i, reason in enumerate(reachability.UNKNOWN_REASONS)}
+    # Per sid, the reading furthest along: readable (None) beats any reason,
+    # and a later reason beats an earlier one.
+    best: dict[str, str | None] = {}
+    for entry in live:
+        sid = entry["claude"]["session_id"]
+        state = states.get(sid)
+        matched = (state is not None and state.pid is not None
+                   and state.pid in claude_pids.get(entry["pid"], ()))
+        reason = reachability.unknown_reason(
+            state is not None,
+            state.bridge_session_id if state is not None else None,
+            pid_matched=matched,
+            field_present=state.field_present if state is not None else False,
+        )
+        if sid not in best:
+            best[sid] = reason
+        elif best[sid] is not None and (reason is None or rank[reason] > rank[best[sid]]):
+            best[sid] = reason
+    unknown: dict[str, int] = {}
+    for reason in best.values():
+        if reason is not None:
+            unknown[reason] = unknown.get(reason, 0) + 1
+    return reachability.coverage_check(len(best), unknown)
+
+
 def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
     """The tmux adapter, set to start sessions under the installed
     watchdog's PATH (#189). Every RealTmux in crr.cli is built here.
@@ -2640,6 +2725,12 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
                 "this 0 is not evidence" if not seen else
                 " — remote_control_watch is off; nothing is adding to this count")
         _check("bridge drops observed", True, detail)
+    # The count above is history. This is now: how many live sessions the
+    # watchdog cannot read at all (#179). Printed whatever the line above
+    # said; a readable kick history says nothing about the state files.
+    _check(reachability.COVERAGE_LABEL, *_autokick_coverage(
+        cards, _KnownBoot(current_boot_id) if current_boot_id is not None else None,
+        process_probe.PsProcessProbe(config.get("interop_timeout_seconds")), config))
 
     # systemd units (installed? enabled?).
     ud = systemd.unit_dir(Path.home())

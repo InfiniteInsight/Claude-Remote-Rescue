@@ -251,6 +251,17 @@ No tag or release has been cut yet. This section describes everything on
   `claude` on your shell's PATH to compare with, reads `unkn`. Neither binary
   is run. Nothing noticed this before: a host installed before #165, or one
   where Claude Code moved, kept reviving into the old binary.
+- `crr doctor` has an `autokick coverage` line (#179): how many live
+  sessions read Remote Control `unknown` right now, and why (`no state
+  file`, `state file pid not matched`, `bridgeSessionId unreadable`).
+  `unknown` is the one reading autokick never acts on, and doctor's only
+  related line was `bridge drops observed`, a count of past drops that went
+  on printing `[ok]` for a month while 5 of 7 live sessions were unreadable.
+  The new line is a `WARN` when more than half the live sessions read
+  unknown; fewer are reported under `[ok]`. It reads `unkn` when doctor
+  cannot tell which sessions are live or `ps` answers nothing, and says so
+  under `[ok]` when `remote_control_watch` is off. Live means what the
+  watchdog means: this boot, process alive, with a terminal.
 
 ### Changed
 
