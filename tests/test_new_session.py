@@ -26,6 +26,8 @@ from crr.core.ports import DirListing
 _NOW = "2026-12-31T00:00:00+00:00"
 _SID = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 _NAME = f"crr-{_SID}"
+# The limits ``start`` requires from its caller (config keys in production).
+_LIMITS = {"prompt_max_bytes": 8000}
 
 
 class FakeBrowser:
@@ -284,12 +286,105 @@ def test_launch_argv_without_remote_control():
         "claude", "--session-id", _SID]
 
 
+def test_launch_argv_puts_a_first_prompt_last_as_one_element():
+    prompt = 'fix "it"; $(rm -rf ~) `id`\nsecond line'
+    argv = new_session.launch_argv(_SID, "/home/u/projects/crr", remote_control=True,
+                                   prompt=prompt)
+    assert argv == ["claude", "--session-id", _SID, "--remote-control", "crr", prompt]
+    assert new_session.launch_argv(_SID, "/p", remote_control=False, prompt=prompt) == [
+        "claude", "--session-id", _SID, prompt]
+
+
+# --- clean_prompt ----------------------------------------------------------
+
+@pytest.mark.parametrize("prompt", [
+    "hello",
+    'quotes "double" and \'single\'',
+    "$(id) `id` ${HOME} ; rm -rf / && true | cat > /dev/null",
+    "two\nlines\r\nand\ta tab",
+    "  leading and trailing space  ",
+    "ends with a semicolon;",
+    "ends with a backslash\\",
+    "#{pane_pid} #(date) %s %%",
+    "unicode: naïve 日本語 🙂",
+    "a - b (a dash that is not first)",
+])
+def test_clean_prompt_returns_the_text_unchanged(prompt):
+    assert new_session.clean_prompt(prompt, max_bytes=8000) == prompt
+
+
+@pytest.mark.parametrize("prompt", [None, "", "   ", "\n\t \r\n"])
+def test_clean_prompt_reads_an_absent_or_blank_prompt_as_none(prompt):
+    assert new_session.clean_prompt(prompt, max_bytes=8000) is None
+
+
+@pytest.mark.parametrize("prompt", [
+    "-p",
+    "--dangerously-skip-permissions",
+    "--resume 8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+    "- a markdown bullet",
+    "  --permission-mode bypassPermissions",     # a parser that trims must not see a flag
+    "\n-p",
+])
+def test_clean_prompt_refuses_text_claude_would_read_as_an_option(prompt):
+    with pytest.raises(new_session.PromptError) as exc:
+        new_session.clean_prompt(prompt, max_bytes=8000)
+    assert "-" in str(exc.value) and "option" in str(exc.value)
+
+
+@pytest.mark.parametrize("prompt", [
+    "has\x00nul",
+    "escape \x1b[2J sequence",
+    "bell\x07",
+    "backspace\x08",
+    "delete\x7f",
+    "c1 csi \x9b31m",
+])
+def test_clean_prompt_refuses_control_characters(prompt):
+    with pytest.raises(new_session.PromptError):
+        new_session.clean_prompt(prompt, max_bytes=8000)
+
+
+@pytest.mark.parametrize("prompt", [5, True, ["hello"], {"text": "hello"}, b"hello"])
+def test_clean_prompt_refuses_anything_but_text(prompt):
+    with pytest.raises(new_session.PromptError):
+        new_session.clean_prompt(prompt, max_bytes=8000)
+
+
+def test_clean_prompt_refuses_text_that_is_not_encodable():
+    # A lone surrogate reaches Python from JSON ("\\ud800") and cannot be
+    # an argv element; the surrogateescape range would smuggle raw bytes.
+    for bad in ("lone \ud800 surrogate", "escaped \udc80 byte"):
+        with pytest.raises(new_session.PromptError):
+            new_session.clean_prompt(bad, max_bytes=8000)
+
+
+def test_clean_prompt_caps_the_length_in_bytes_not_characters():
+    assert new_session.clean_prompt("a" * 10, max_bytes=10) == "a" * 10
+    with pytest.raises(new_session.PromptError) as exc:
+        new_session.clean_prompt("a" * 11, max_bytes=10)
+    assert "11" in str(exc.value) and "10" in str(exc.value)
+    # Four characters, twelve bytes: the limit is what tmux and the kernel
+    # count, which is bytes.
+    with pytest.raises(new_session.PromptError):
+        new_session.clean_prompt("日本語🙂"[:3] + "é", max_bytes=10)
+
+
+def test_a_prompt_error_never_repeats_the_prompt():
+    secret = "-the-secret-plan " + "x" * 50
+    with pytest.raises(new_session.PromptError) as exc:
+        new_session.clean_prompt(secret, max_bytes=8000)
+    assert "secret" not in str(exc.value)
+
+
 # --- start -----------------------------------------------------------------
 
 def _start(tmp_path, tmux, *, cwd="/home/u/projects/crr", browser=None, **kw):
     store = JournalStore(tmp_path)
     kw.setdefault("remote_control", True)
     kw.setdefault("crr_bin", "/opt/crr/bin/crr")
+    for key, value in _LIMITS.items():
+        kw.setdefault(key, value)
     res = new_session.start(
         store, tmux, FakeBoot(), browser or FakeBrowser(_TREE),
         cwd=cwd, sid=_SID, now=_NOW, shell="zsh", **kw)
@@ -353,6 +448,60 @@ def test_start_normalizes_the_folder_before_using_it(tmp_path):
     assert store.read(7)["cwd"] == "/home/u/projects/crr"
 
 
+_HOSTILE_PROMPT = 'say "hi"; $(touch /tmp/pwned) `id` && rm -rf ~ #{pane_pid}\nline two;'
+
+
+def test_start_hands_claude_the_first_prompt_as_its_last_argument(tmp_path):
+    tmux = FakeTmux(session_pids={_NAME: 4242})
+    _store, res = _start(tmp_path, tmux, prompt=_HOSTILE_PROMPT)
+    assert res.ok, res.message
+    (_name, _cwd, argv), = tmux.created
+    # One element, unchanged, after the flags; never part of the sh script.
+    assert argv[4:] == ["--session-id", _SID, "--remote-control", "crr", _HOSTILE_PROMPT]
+    assert "pwned" not in argv[2]
+    bare = FakeTmux(session_pids={_NAME: 4242})
+    _store, res = _start(tmp_path / "bare", bare, prompt=_HOSTILE_PROMPT, crr_bin=None)
+    assert bare.created[0][2] == ["claude", "--session-id", _SID, "--remote-control", "crr",
+                                  _HOSTILE_PROMPT]
+
+
+def test_start_without_a_prompt_runs_the_same_command_as_before(tmp_path):
+    for prompt in (None, "", "  \n"):
+        tmux = FakeTmux(session_pids={_NAME: 4242})
+        _store, res = _start(tmp_path / repr(prompt), tmux, prompt=prompt)
+        assert res.ok
+        assert tmux.created[0][2][4:] == ["--session-id", _SID, "--remote-control", "crr"]
+
+
+def test_start_never_journals_or_echoes_the_prompt(tmp_path):
+    marker = "zebra-crossing-7731"
+    tmux = FakeTmux(session_pids={_NAME: 4242})
+    store, res = _start(tmp_path, tmux, prompt=f"remember {marker}")
+    assert res.ok
+    assert marker not in res.message
+    assert "first prompt" in res.message        # it says one was sent, not what
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            assert marker not in path.read_text(encoding="utf-8")
+    assert store.read(4242)["last_cmd"] == ""
+
+
+@pytest.mark.parametrize("prompt", ["-p", "--dangerously-skip-permissions", "has\x00nul",
+                                    "x" * 8001, 5, ["a"]])
+def test_start_refuses_a_bad_prompt_before_any_spawn(tmp_path, prompt):
+    tmux = FakeTmux()
+    store, res = _start(tmp_path, tmux, prompt=prompt)
+    assert not res.ok and "prompt" in res.message
+    assert tmux.created == []
+    assert store.scan().entries == []
+
+
+def test_start_takes_the_prompt_limit_from_its_caller(tmp_path):
+    tmux = FakeTmux()
+    _store, res = _start(tmp_path, tmux, prompt="x" * 21, prompt_max_bytes=20)
+    assert not res.ok and "20" in res.message and tmux.created == []
+
+
 @pytest.mark.parametrize("cwd", ["relative", "", "/no/such/dir"])
 def test_start_refuses_a_bad_folder_before_any_spawn(tmp_path, cwd):
     tmux = FakeTmux()
@@ -382,7 +531,7 @@ def test_start_refuses_an_invalid_session_id(tmp_path):
     tmux = FakeTmux()
     res = new_session.start(store, tmux, FakeBoot(), FakeBrowser(_TREE),
                             cwd="/home/u", sid="not-a-uuid", now=_NOW, shell="zsh",
-                            remote_control=True, crr_bin=None)
+                            remote_control=True, crr_bin=None, **_LIMITS)
     assert not res.ok and tmux.created == []
 
 
@@ -393,7 +542,7 @@ def test_start_refuses_a_session_id_that_is_already_journaled(tmp_path):
     tmux = FakeTmux()
     res = new_session.start(store, tmux, FakeBoot(), FakeBrowser(_TREE),
                             cwd="/home/u", sid=_SID, now=_NOW, shell="zsh",
-                            remote_control=True, crr_bin=None)
+                            remote_control=True, crr_bin=None, **_LIMITS)
     assert not res.ok and tmux.created == []
 
 
@@ -421,7 +570,7 @@ def test_start_does_not_clobber_a_live_entry_already_on_the_pane_pid(tmp_path):
     tmux = FakeTmux(session_pids={_NAME: 4242})
     res = new_session.start(store, tmux, FakeBoot(), FakeBrowser(_TREE),
                             cwd="/home/u", sid=_SID, now=_NOW, shell="zsh",
-                            remote_control=True, crr_bin=None)
+                            remote_control=True, crr_bin=None, **_LIMITS)
     assert res.ok
     assert store.read(4242)["claude"]["session_id"] == other
     sids = {e["claude"]["session_id"] for e in store.scan().entries}
@@ -435,7 +584,7 @@ def test_start_takes_over_a_stale_shell_slot_from_an_earlier_boot(tmp_path):
     tmux = FakeTmux(session_pids={_NAME: 4242})
     res = new_session.start(store, tmux, FakeBoot(), FakeBrowser(_TREE),
                             cwd="/home/u", sid=_SID, now=_NOW, shell="zsh",
-                            remote_control=True, crr_bin=None)
+                            remote_control=True, crr_bin=None, **_LIMITS)
     assert res.ok
     assert store.read(4242)["claude"]["session_id"] == _SID
 

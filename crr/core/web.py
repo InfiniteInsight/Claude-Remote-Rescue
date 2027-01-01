@@ -313,7 +313,7 @@ def handle_request(
     tunnel_writer: Callable[[Any], dict[str, Any]] | None = None,
     tunnel_action_provider: Callable[[str], dict[str, Any]] | None = None,
     dirs_provider: Callable[[str, bool], dict[str, Any]] | None = None,
-    new_session_provider: Callable[[str], tuple[bool, str, bool]] | None = None,
+    new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode: bool = False,
@@ -350,6 +350,15 @@ def handle_request(
     # setup one — see cli.py's auth_enabled_fn/setup_mode_fn). Placed after
     # the host allowlist (that gate always wins) but before all routing, so
     # no branch below ever runs unauthenticated.
+    #
+    # `logged_in` is the fact the login-only routes below ask for: THIS
+    # request carried a session cookie that the ENABLED login accepted. It is
+    # set in exactly one place, after that check, so it cannot be true while
+    # the login is off, pending, dismissed or corrupt (a corrupt store's
+    # auth_check never succeeds), and it is read from the same answer that
+    # let the request through, never from a second look at the store that
+    # could disagree with the first.
+    logged_in = False
     if auth_enabled and auth_check is not None:
         # ENABLED (or CORRUPT, which is ENABLED with an auth_check that can
         # never succeed): every request except the exemptions above must
@@ -365,6 +374,7 @@ def handle_request(
                     page = dashboard_auth.login_page()
                     return _resp(200, "text/html; charset=utf-8", page.encode("utf-8"))
                 return _json(401, {"error": "unauthorized"})
+            logged_in = True
     elif setup_mode:
         # UNDECIDED: a fresh install (or one where the prompt was never
         # resolved) serves a blocking setup page instead of the dashboard —
@@ -700,12 +710,14 @@ def handle_request(
             # Start a fresh claude in a chosen folder. Same CSRF posture as
             # /api/action (host allowlist already ran; JSON content-type
             # gate; no CORS headers are ever emitted). The body is EXACTLY
-            # {"cwd": "<path>"}: the folder is the only thing a caller
+            # {"cwd": "<path>"}, or that plus {"prompt": "<text>"}: the
+            # folder and claude's first message are the only things a caller
             # chooses. The command line, the session id and every flag are
             # crr's, so nothing here can carry an argv or switch a permission
-            # mode. The provider owns path validation and reports a refusal
-            # as ok=False (409), in the same stamped envelope the two action
-            # endpoints return.
+            # mode (the provider refuses a prompt claude would read as an
+            # option). The provider owns path and prompt validation and
+            # reports a refusal as ok=False (409), in the same stamped
+            # envelope the two action endpoints return.
             ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
                 return _plain(415, "content-type must be application/json")
@@ -714,12 +726,31 @@ def handle_request(
             except (ValueError, TypeError):
                 return _plain(400, "invalid JSON")
             cwd = data.get("cwd") if isinstance(data, dict) else None
-            if not isinstance(data, dict) or set(data) != {"cwd"} \
-                    or not isinstance(cwd, str) or not cwd:
-                return _plain(400, 'expected {"cwd": "<absolute path>"}')
+            if not isinstance(data, dict) or not {"cwd"} <= set(data) <= {"cwd", "prompt"} \
+                    or not isinstance(cwd, str) or not cwd \
+                    or not isinstance(data.get("prompt", ""), str):
+                return _plain(400, 'expected {"cwd": "<absolute path>"}, '
+                                   'optionally with "prompt": "<text>"')
             if new_session_provider is None:
                 return _plain(503, "new sessions unavailable")
-            ok, message, degraded = new_session_provider(cwd)
+            # A blank prompt is no prompt: the picker posts its text box as
+            # it is.
+            prompt = data.get("prompt") or ""
+            prompt = prompt if prompt.strip() else None
+            if prompt is not None and not logged_in:
+                # A first prompt is typing into a session, so it needs what
+                # session input needs: a request the dashboard login
+                # accepted. Without one, anyone who can reach the page could
+                # start claude with an instruction of their choosing. A
+                # start with no prompt is unchanged. The refusal never
+                # repeats the prompt.
+                return _json(403, _action_result(
+                    False,
+                    "a first prompt needs the dashboard login: turn it on in "
+                    "Settings (set a passphrase) and log in. You can still "
+                    "start the session without a prompt.",
+                    False))
+            ok, message, degraded = new_session_provider(cwd, prompt)
             return _json(200 if ok else 409, _action_result(ok, message, degraded))
 
         if path == "/api/reauth":

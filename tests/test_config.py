@@ -121,7 +121,10 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # new_session_settle_seconds (the dashboard's "New session" folder picker).
     # v33 (2027-01-01): reauth_timeout_seconds (#94 — a dashboard reauth
     # nobody finishes is given up after this long).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 33
+    # v34-v37: held by branches developed alongside this one.
+    # v38 (2027-01-01): new_session_prompt_max_bytes (the New session picker's
+    # first prompt).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 38
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
     assert cfg.APPLY_RULES["logs_default_lines"] == "live"
@@ -565,6 +568,18 @@ def test_new_session_defaults_and_how_they_apply():
                 "new_session_settle_seconds"):
         # `crr web` reads them from the config it loads once.
         assert cfg.APPLY_RULES[key] == "restart-web"
+
+
+def test_new_session_prompt_limit_default_and_range():
+    assert cfg.DEFAULTS["new_session_prompt_max_bytes"] == 8000
+    assert cfg.APPLY_RULES["new_session_prompt_max_bytes"] == "restart-web"
+    # The ceiling is what tmux can carry: its 16 KiB command limit, less the
+    # longest folder path and the rest of the command line.
+    assert cfg.BOUNDS["new_session_prompt_max_bytes"] == cfg.Bounds(1, 11264, False)
+    cfg.check_value("new_session_prompt_max_bytes", 11264)
+    for bad in (0, 11265, -1):
+        with pytest.raises(cfg.ConfigError):
+            cfg.check_value("new_session_prompt_max_bytes", bad)
 
 
 # --------------------------------------------------------------------------

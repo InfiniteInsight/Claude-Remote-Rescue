@@ -246,6 +246,16 @@ under the adopted placeholder and the watchdog re-keys it.
 - **A start is confirmed.** After `new_session_settle_seconds` crr asks
   tmux again; a session that is confirmed gone is unjournaled and reported
   as a failure. An unreadable tmux leaves the entry alone.
+- **A first prompt is one argv element, or it is refused.**
+  `new_session.clean_prompt` returns the text unchanged or raises; it never
+  trims or escapes. The text goes last in `launch_argv`, through the exit
+  hook's `"$@"`, and through the tmux adapter, which escapes the two things
+  tmux itself would read in a word (see SECURITY.md). A prompt that begins
+  with `-` is refused because `claude [options] [prompt]` would parse it as
+  an option. crr keeps no copy. On the web the route accepts a prompt only
+  when `web.handle_request` set `logged_in` for that request: the fact is
+  set where the session cookie is checked, so it cannot disagree with the
+  check that let the request in.
 
 Deliberately absent: starting `claude` with permission-skipping flags,
 cloning a repository, creating folders, and opening a terminal tab (the

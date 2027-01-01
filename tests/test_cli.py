@@ -10754,6 +10754,85 @@ def test_web_new_session_starts_claude_in_the_folder_and_journals_it(tmp_path, m
 
 
 @_posix_paths
+def test_web_new_session_hands_the_first_prompt_to_claude_and_keeps_no_copy(tmp_path, monkeypatch):
+    captured, fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+    prompt = 'fix "the" bug; $(touch pwned) marker-5599\nthen stop'
+    ok, message, _degraded = captured["new_session_provider"](proj, prompt)
+    assert ok, message
+    (name, _cwd, argv), = fake.new_session_calls
+    sid = name[len("crr-"):]
+    # One element, last, unchanged; not spliced into the sh script.
+    assert argv[4:] == ["--session-id", sid, "--remote-control", "crr", prompt]
+    assert "marker-5599" not in argv[2]
+    assert "first prompt" in message and "marker-5599" not in message
+    for path in sd.rglob("*"):
+        if path.is_file():
+            assert "marker-5599" not in path.read_text(encoding="utf-8")
+
+
+@_posix_paths
+def test_web_new_session_refuses_a_prompt_claude_would_read_as_a_flag(tmp_path, monkeypatch):
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    for prompt in ("--dangerously-skip-permissions", "-p hello", "x" * 8001):
+        ok, message, _degraded = captured["new_session_provider"](
+            str(home / "projects" / "crr"), prompt)
+        assert not ok and "prompt" in message
+    assert fake.new_session_calls == [] and sleeps == []
+    assert JournalStore(sd).scan().entries == []
+
+
+@_posix_paths
+def test_web_new_session_prompt_limit_is_the_configured_prior(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_prompt_max_bytes": 12})
+    proj = str(home / "projects" / "crr")
+    ok, message, _degraded = captured["new_session_provider"](proj, "thirteen chrs")
+    assert not ok and "12" in message
+    ok, _message, _degraded = captured["new_session_provider"](proj, "twelve chars")
+    assert ok and fake.new_session_calls[0][2][-1] == "twelve chars"
+
+
+@_posix_paths
+def test_web_new_session_route_needs_the_login_for_a_prompt_end_to_end(tmp_path, monkeypatch):
+    # The real closures and a real auth store: dismissed login -> a prompt
+    # is refused and nothing starts; enabled login + its cookie -> it starts.
+    from crr.core import web as web_mod
+    captured, fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+
+    def post(body, cookie=None):
+        headers = {"Host": "localhost", "Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        auth_on = bool(captured["auth_enabled_fn"]())
+        return web_mod.handle_request(
+            "POST", "/api/new-session", headers, json.dumps(body).encode(),
+            sessions_provider=captured["provider"],
+            new_session_provider=captured["new_session_provider"],
+            login_provider=captured["login_provider"],
+            auth_enabled=auth_on, auth_check=captured["auth_check"],
+            setup_mode=bool(captured["setup_mode_fn"]()),
+            allowed_hosts={"localhost"}, allowed_suffixes=(".ts.net",))
+
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    r = post({"cwd": proj, "prompt": "hello"})
+    assert r.status == 403 and fake.new_session_calls == []
+    assert post({"cwd": proj}).status == 200             # no prompt: as before
+    assert len(fake.new_session_calls) == 1
+
+    ok, _msg = captured["dashboard_auth_provider"](
+        {"op": "enable", "passphrase": "correct horse", "confirm": "correct horse"})
+    assert ok
+    assert post({"cwd": proj, "prompt": "hello"}).status == 401    # not logged in
+    ok, _err, extra = captured["login_provider"]("correct horse")
+    cookie = extra["Set-Cookie"].split(";", 1)[0]
+    r = post({"cwd": proj, "prompt": "hello"}, cookie=cookie)
+    assert r.status == 200, r.body
+    assert fake.new_session_calls[-1][2][-1] == "hello"
+
+
+@_posix_paths
 def test_web_new_session_appears_on_the_dashboard_as_a_tracked_session(tmp_path, monkeypatch):
     captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
     ok, _message, _degraded = captured["new_session_provider"](str(home / "projects" / "crr"))
@@ -10837,6 +10916,31 @@ def test_cmd_new_starts_in_the_given_folder(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(home / "projects")
     assert cli.main(["new"]) == 0
     assert fake.new_session_calls[1][1] == str(home / "projects")
+
+
+@_posix_paths
+def test_cmd_new_prompt_flag_is_claudes_first_message(tmp_path, monkeypatch, capsys):
+    from crr.adapters import tmux
+    home = tmp_path / "home"
+    (home / "projects" / "crr").mkdir(parents=True)
+    set_home(monkeypatch, str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sd = tmp_path / "state"
+    sd.mkdir()
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    fake = FakeNewSessionTmux()
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: fake)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cli, "_resolve_service_bin", lambda _explicit: "/opt/crr/bin/crr")
+    proj = str(home / "projects" / "crr")
+    assert cli.main(["new", proj, "--prompt", "summarise the README; then stop"]) == 0
+    assert fake.new_session_calls[0][2][-1] == "summarise the README; then stop"
+    out = capsys.readouterr().out
+    assert "first prompt" in out and "summarise" not in out
+    # A prompt claude would take for an option is refused, and nothing starts.
+    assert cli.main(["new", proj, "--prompt=--dangerously-skip-permissions"]) == 2
+    assert "prompt" in capsys.readouterr().err
+    assert len(fake.new_session_calls) == 1
 
 
 @_posix_paths

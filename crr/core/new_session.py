@@ -16,7 +16,8 @@ Two halves:
   detached tmux session, wrapped in the same exit hook a revival gets and
   journaled under its live pane pid. From there it is an ordinary
   tmux-parked session: the card, Kick, Close, Reopen, the watchdog and the
-  login restore all treat it exactly like a revived one.
+  login restore all treat it exactly like a revived one. An optional first
+  prompt rides as the command line's last argument (``clean_prompt``).
 
 Pure core: the filesystem and Claude Code's trust record arrive through the
 ``DirectoryBrowser`` and ``FolderTrust`` ports, the session id and the clock
@@ -41,6 +42,7 @@ both are reported rather than hidden:
 from __future__ import annotations
 
 import posixpath
+import unicodedata
 from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
@@ -181,7 +183,66 @@ def suggested_dirs(
     return out
 
 
-def launch_argv(sid: str, cwd: str, *, remote_control: bool) -> list[str]:
+class PromptError(ValueError):
+    """A first prompt ``start`` will not pass on. ``str()`` is safe to show
+    and to log: it says what was wrong and never repeats the prompt."""
+
+
+# The control characters a prompt may carry: the three a person types into a
+# multi-line text box. Every other one (NUL, ESC, BEL, the C1 range with its
+# one-byte CSI) has no use in a typed message and is what a terminal escape
+# sequence is made of.
+_PROMPT_CONTROLS_OK = frozenset("\t\n\r")
+
+
+def clean_prompt(prompt: Any, *, max_bytes: int) -> str | None:
+    """The first prompt to hand claude, or None when there is none.
+
+    The text is returned EXACTLY as given or refused; it is never trimmed,
+    escaped or rewritten, because it becomes one argv element and claude
+    must read what the user wrote. None, an empty string and whitespace
+    alone all mean "no prompt". Refused (``PromptError``):
+
+    - anything that is not text, or text that is not encodable as UTF-8 (a
+      lone surrogate from a JSON escape cannot be an argv element);
+    - control characters other than tab and newline;
+    - more than ``max_bytes`` of UTF-8: bytes, because that is what tmux's
+      16 KiB command limit and the kernel's argument limit count;
+    - text whose first non-blank character is ``-``. claude's command line
+      is ``claude [options] [prompt]``, so such a prompt would be parsed as
+      an option (``--dangerously-skip-permissions``, ``--resume <id>``)
+      and not as a message. Refused outright rather than passed after a
+      ``--``: whether claude's parser honours ``--`` is not something crr
+      can establish without running it, and a wrong guess here is a flag
+      injection.
+    """
+    if prompt is None:
+        return None
+    if not isinstance(prompt, str):
+        raise PromptError("first prompt must be text")
+    if not prompt.strip():
+        return None
+    try:
+        size = len(prompt.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise PromptError("first prompt is not valid text") from None
+    if size > max_bytes:
+        raise PromptError(
+            f"first prompt is too long ({size} bytes; the limit is {max_bytes})")
+    if any(unicodedata.category(ch) == "Cc" and ch not in _PROMPT_CONTROLS_OK
+           for ch in prompt):
+        raise PromptError(
+            "first prompt has a control character in it (only tabs and new "
+            "lines are allowed)")
+    if prompt.lstrip().startswith("-"):
+        raise PromptError(
+            "first prompt cannot begin with '-': claude would read it as a "
+            "command-line option, not as a message")
+    return prompt
+
+
+def launch_argv(sid: str, cwd: str, *, remote_control: bool,
+                prompt: str | None = None) -> list[str]:
     """Word-form argv for a FRESH claude: the same line the shims build.
 
     ``--session-id`` makes the conversation identifiable from its first
@@ -190,10 +251,17 @@ def launch_argv(sid: str, cwd: str, *, remote_control: bool) -> list[str]:
     (``reviver.remote_control_flag_argv`` explains why a bare flag is
     unsafe). No ``--dangerously-skip-permissions``: a new session starts
     with the permission prompts on, and they surface over Remote Control.
+
+    ``prompt`` (already through ``clean_prompt``) goes LAST, as one element:
+    ``claude [options] "prompt"`` starts an interactive session with that
+    first message. After the explicit Remote Control name, so the name's
+    optional-value parsing cannot swallow it.
     """
     argv = ["claude", "--session-id", sid]
     if remote_control:
         argv += remote_control_flag_argv(cwd)
+    if prompt is not None:
+        argv.append(prompt)
     return argv
 
 
@@ -223,6 +291,8 @@ def start(
     now: str,
     shell: str,
     remote_control: bool,
+    prompt_max_bytes: int,
+    prompt: Any = None,
     crr_bin: str | None = None,
     trust: FolderTrust | None = None,
 ) -> StartResult:
@@ -230,8 +300,13 @@ def start(
 
     Every refusal happens BEFORE the spawn, so a failed start leaves nothing
     behind: a folder that is not (or cannot be confirmed to be) a directory,
-    an unknown tmux state (F16 — never act on "can't tell"), a session id
-    already journaled or already live in tmux.
+    a first prompt ``clean_prompt`` rejects, an unknown tmux state (F16 —
+    never act on "can't tell"), a session id already journaled or already
+    live in tmux.
+
+    ``prompt`` is claude's first message. It reaches claude as one argv
+    element and is recorded NOWHERE by crr: not in the journal entry, not in
+    the result message, not in a log line.
 
     After the spawn the conversation is journaled under the pane's live pid
     with the current boot id — the shape ``reviver._rekey_onto_live_pid``
@@ -248,6 +323,10 @@ def start(
     try:
         folder = normalize_dir(cwd)
     except PathError as exc:
+        return _refused(f"new session: {exc}")
+    try:
+        first_prompt = clean_prompt(prompt, max_bytes=prompt_max_bytes)
+    except PromptError as exc:
         return _refused(f"new session: {exc}")
     is_dir = browser.is_dir(folder)
     if is_dir is False:
@@ -275,7 +354,7 @@ def start(
     else:
         return _refused(f"new session: journal slot {placeholder} is taken, refusing to overwrite")
 
-    argv = launch_argv(sid, folder, remote_control=remote_control)
+    argv = launch_argv(sid, folder, remote_control=remote_control, prompt=first_prompt)
     if crr_bin:
         # A clean /exit deregisters itself, exactly as for a revival.
         argv = exit_hook_argv(argv, crr_bin)
@@ -307,18 +386,20 @@ def start(
     ))
 
     attach = f"tmux attach -t {name}"
+    # Says a prompt was sent, never what it said.
+    sent = " with your first prompt" if first_prompt is not None else ""
     if trust is not None and trust.trusted(folder) is False:
         return StartResult(
             True,
-            f"started a new session in {folder}, but Claude Code has not been trusted "
-            "in this folder: it shows its folder-trust prompt first and nobody is at "
-            f"the pane to answer it. Answer it on the host with {attach}",
+            f"started a new session in {folder}{sent}, but Claude Code has not been "
+            "trusted in this folder: it shows its folder-trust prompt first and nobody "
+            f"is at the pane to answer it. Answer it on the host with {attach}",
             degraded=True, session_id=sid, tmux_session=name, cwd=folder,
         )
     rc = f' (Remote Control name "{remote_control_name(folder)}")' if remote_control else ""
     return StartResult(
         True,
-        f"started a new session in {folder}{rc} — attach on the host with {attach}",
+        f"started a new session in {folder}{sent}{rc} — attach on the host with {attach}",
         session_id=sid, tmux_session=name, cwd=folder,
     )
 

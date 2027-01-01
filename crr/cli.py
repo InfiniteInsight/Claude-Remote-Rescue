@@ -491,6 +491,12 @@ def _build_parser() -> argparse.ArgumentParser:
     new.add_argument(
         "dir", nargs="?", default=None,
         help="folder to start in (default: the current directory)")
+    new.add_argument(
+        "--prompt", default=None, metavar="TEXT",
+        help="claude's first message, passed as one argument (never through a "
+             "shell). Refused if it begins with '-' (claude would read it as an "
+             "option) or is longer than new_session_prompt_max_bytes. Other "
+             "users on this host can see it in the process list")
     new.set_defaults(func=_cmd_new)
 
     kick = sub.add_parser("kick", help="restart claude in place on the same conversation")
@@ -4992,9 +4998,10 @@ def _new_session_dirs(config: cfg.Config, store: JournalStore, archive: ArchiveS
 
 
 def _start_new_session(config: cfg.Config, sd: Path, cwd: str, *, boot,
-                       tmux_spawner) -> new_session.StartResult:
+                       tmux_spawner, prompt: str | None = None) -> new_session.StartResult:
     """Start a fresh claude in ``cwd`` — the one implementation behind the
-    dashboard's New session and ``crr new``.
+    dashboard's New session and ``crr new``. ``prompt`` is claude's first
+    message; it is validated in ``new_session.start`` and kept nowhere.
 
     Two short critical sections with the settle wait between them, never
     one lock held across the sleep: the spawn and its journal write are
@@ -5007,6 +5014,8 @@ def _start_new_session(config: cfg.Config, sd: Path, cwd: str, *, boot,
             store, tmux_spawner, boot, dir_browser.OsDirectoryBrowser(),
             cwd=cwd, sid=str(uuid.uuid4()), now=_now(), shell=host.login_shell(),
             remote_control=config.get("remote_control"),
+            prompt=prompt,
+            prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
             crr_bin=_resolve_service_bin(None), trust=_folder_trust(),
         )
     settle = config.get("new_session_settle_seconds")
@@ -5034,7 +5043,7 @@ def _cmd_new(args: argparse.Namespace) -> int:
     # know; the web surface accepts absolute paths only.
     cwd = os.path.abspath(args.dir) if args.dir else os.getcwd()
     res = _start_new_session(config, state_dir.state_dir(), cwd, boot=boot,
-                             tmux_spawner=tmux_spawner)
+                             tmux_spawner=tmux_spawner, prompt=args.prompt)
     print(res.message, file=sys.stdout if res.ok else sys.stderr)
     return 0 if res.ok else 2
 
@@ -5062,7 +5071,7 @@ def make_web_handler(
     tunnel_writer: Callable[[object], dict] | None = None,
     tunnel_action_provider: Callable[[str], dict] | None = None,
     dirs_provider: Callable[[str, bool], dict] | None = None,
-    new_session_provider: Callable[[str], tuple[bool, str, bool]] | None = None,
+    new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode_fn: Callable[[], bool] | None = None,
@@ -6100,11 +6109,14 @@ def _cmd_web(args: argparse.Namespace) -> int:
         # plus the journal and archive for the "recent folders" row.
         return _new_session_dirs(config, store, archive, path, show_hidden)
 
-    def new_session_provider(cwd: str) -> tuple[bool, str, bool]:
+    def new_session_provider(cwd: str, prompt: str | None = None) -> tuple[bool, str, bool]:
         # `_start_new_session` takes its own mutation_lock, twice, and sleeps
         # between them — do NOT wrap it (the settle wait must not stall the
         # revive timer or another handler thread).
-        res = _start_new_session(config, sd, cwd, boot=boot, tmux_spawner=tmux_spawner)
+        # `prompt` arrives here only from a request the dashboard login
+        # accepted (web.handle_request's `logged_in`); it is not logged.
+        res = _start_new_session(config, sd, cwd, boot=boot, tmux_spawner=tmux_spawner,
+                                 prompt=prompt)
         return res.ok, res.message, res.degraded
 
     # `new_session = false` removes BOTH endpoints: with no provider the

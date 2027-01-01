@@ -130,7 +130,7 @@ allowlist above is what keeps strangers off it in the first place.
 
 The **+ New session** button (and `crr new`) is the one place the dashboard
 does more than act on sessions it already tracks. Inside the boundary above
-it adds two capabilities, both limited to what the user running the
+it adds the capabilities below, each limited to what the user running the
 dashboard service can already do in a shell:
 
 - **Listing directory names.** `GET /api/dirs?path=<absolute path>` returns
@@ -140,11 +140,40 @@ dashboard service can already do in a shell:
   It is not confined to your home directory, because projects live in other
   places (`/srv`, `/mnt/c/...`).
 - **Starting `claude` in a chosen folder.** `POST /api/new-session` takes
-  exactly one field, `cwd`. The command line is fixed by crr
-  (`claude --session-id <uuid> --remote-control <name>`, as an argv list);
-  the request cannot add flags, set a prompt, or choose a program. The
+  `cwd` and, optionally, `prompt`, and no other field. The command line is
+  fixed by crr (`claude --session-id <uuid> --remote-control <name>`, as an
+  argv list); the request cannot add flags or choose a program. The
   Remote Control name is derived from the folder's last path component.
   crr never passes a permission-skipping flag here.
+- **Giving that `claude` its first message.** `prompt` (and
+  `crr new DIR --prompt TEXT`) becomes the last argument of that command
+  line, so the session starts with it. What keeps it a message and nothing
+  else:
+  - **It needs the dashboard login.** A prompt is typing into a session.
+    The route accepts one only on a request the enabled login accepted
+    (a passphrase is set, login is on, and the request carries a valid
+    session cookie). With the login pending or switched off it answers
+    `403` and starts nothing; a start without a prompt is unaffected.
+    `crr new --prompt` in a shell on the host is not gated: you are
+    already that user.
+  - **It is one argument, never shell text.** It goes to tmux as one word
+    of an argv list and to `claude` through `"$@"`. Tests run a real tmux
+    and a stand-in `claude` and check that quotes, `$(...)`, backticks,
+    `;`, new lines, `#(...)` and 8000 bytes arrive as exactly one
+    unchanged argument and that nothing else runs.
+  - **It cannot be an option.** `claude [options] [prompt]` would read
+    `--dangerously-skip-permissions` or `--resume <id>` as a flag, so a
+    prompt whose first non-blank character is `-` is refused. crr does not
+    rely on `--` here, because it has not been verified against the real
+    `claude`.
+  - **It is bounded and plain.** At most `new_session_prompt_max_bytes`
+    (8000) bytes of UTF-8; control characters other than tab and new line
+    are refused, and so is text that is not valid UTF-8.
+  - **crr keeps no copy.** The prompt is not written to the journal, to a
+    log line or into the reply. It is still a command-line argument: other
+    local users can read it in the process list (`ps`) while that `claude`
+    runs, and Claude Code stores it in the conversation's transcript like
+    any message. Do not put a secret in it.
 
 Both requests go through the Host allowlist and the dashboard login like
 every other route, and the POST needs the JSON content type. Folder and

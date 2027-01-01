@@ -3103,21 +3103,28 @@ def test_dirs_route_is_behind_the_host_allowlist_and_the_login_gate():
 
 def _new_session_post(body, provider=None, ctype="application/json", **kw):
     headers = {"Content-Type": ctype} if ctype else {}
+    headers.update(kw.pop("headers", {}))
     raw = body if isinstance(body, bytes) else json.dumps(body).encode()
     return _handle("POST", "/api/new-session", body=raw, headers=headers,
                    new_session_provider=provider, **kw)
 
 
+# A request the ENABLED dashboard login has accepted: the gate is on and the
+# session cookie checks out.
+_LOGGED_IN = {"auth_enabled": True, "auth_check": lambda cookie: cookie == "good",
+              "headers": {"Cookie": "crr_session=good"}}
+
+
 def test_new_session_post_starts_in_the_given_folder():
     seen = []
 
-    def provider(cwd):
-        seen.append(cwd)
+    def provider(cwd, prompt):
+        seen.append((cwd, prompt))
         return True, "started a new session in /home/u/p", False
 
     r = _new_session_post({"cwd": "/home/u/p"}, provider)
     assert r.status == 200
-    assert seen == ["/home/u/p"]
+    assert seen == [("/home/u/p", None)]
     body = json.loads(r.body)
     contracts.validate_action_result(body)
     assert body["ok"] is True and body["degraded"] is False
@@ -3126,13 +3133,13 @@ def test_new_session_post_starts_in_the_given_folder():
 def test_new_session_post_reports_a_degraded_start_as_success():
     # Started, but waiting at the trust prompt: still 200, so the page stays
     # on its success path and only the notice styling changes.
-    r = _new_session_post({"cwd": "/home/u/p"}, lambda cwd: (True, "started, but…", True))
+    r = _new_session_post({"cwd": "/home/u/p"}, lambda cwd, prompt: (True, "started, but…", True))
     assert r.status == 200
     assert json.loads(r.body)["degraded"] is True
 
 
 def test_new_session_post_reports_a_refusal_as_409():
-    r = _new_session_post({"cwd": "/nope"}, lambda cwd: (False, "not a directory", False))
+    r = _new_session_post({"cwd": "/nope"}, lambda cwd, prompt: (False, "not a directory", False))
     assert r.status == 409
     body = json.loads(r.body)
     contracts.validate_action_result(body)
@@ -3143,7 +3150,8 @@ def test_new_session_post_requires_a_json_content_type():
     # The CSRF gate every POST here has: a cross-site form cannot send JSON.
     called = []
     for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
-        r = _new_session_post({"cwd": "/home/u"}, lambda cwd: called.append(cwd), ctype=ctype)
+        r = _new_session_post({"cwd": "/home/u"}, lambda cwd, prompt: called.append(cwd),
+                              ctype=ctype)
         assert r.status == 415
     assert called == []
 
@@ -3158,27 +3166,88 @@ def test_new_session_post_requires_a_json_content_type():
     {"cwd": ["/home/u"]},
     {"cwd": "/home/u", "skip_permissions": True},   # no extra switches ride along
     {"cwd": "/home/u", "argv": ["sh"]},
+    {"prompt": "hello"},                            # a prompt without a folder
+    {"cwd": "/home/u", "prompt": 5},
+    {"cwd": "/home/u", "prompt": None},
+    {"cwd": "/home/u", "prompt": ["--dangerously-skip-permissions"]},
+    {"cwd": "/home/u", "prompt": "hi", "flags": ["-p"]},
 ])
 def test_new_session_post_rejects_a_bad_body_before_the_provider_runs(body):
     called = []
-    r = _new_session_post(body, lambda cwd: called.append(cwd) or (True, "x", False))
+    r = _new_session_post(body, lambda cwd, prompt: called.append(cwd) or (True, "x", False),
+                          **_LOGGED_IN)
     assert r.status == 400
     assert called == []
 
 
 def test_new_session_post_without_a_provider_is_503():
     assert _new_session_post({"cwd": "/home/u"}).status == 503
+    assert _new_session_post({"cwd": "/home/u", "prompt": "hi"}, **_LOGGED_IN).status == 503
 
 
 def test_new_session_post_is_behind_the_host_allowlist_and_the_login_gate():
     called = []
-    provider = lambda cwd: called.append(cwd) or (True, "x", False)  # noqa: E731
+    provider = lambda cwd, prompt: called.append(cwd) or (True, "x", False)  # noqa: E731
     assert _new_session_post({"cwd": "/home/u"}, provider, host="evil.com").status == 403
     r = _new_session_post({"cwd": "/home/u"}, provider,
                           auth_enabled=True, auth_check=lambda _c: False)
     assert r.status == 401
     assert _new_session_post({"cwd": "/home/u"}, provider, setup_mode=True).status == 401
     assert called == []
+
+
+_HOSTILE_PROMPT = 'say "hi"; $(touch /tmp/pwned) `id`\n--resume x'
+
+
+def test_new_session_post_passes_a_first_prompt_through_unchanged_when_logged_in():
+    seen = []
+
+    def provider(cwd, prompt):
+        seen.append((cwd, prompt))
+        return True, "started a new session in /home/u/p with your first prompt", False
+
+    r = _new_session_post({"cwd": "/home/u/p", "prompt": _HOSTILE_PROMPT}, provider, **_LOGGED_IN)
+    assert r.status == 200
+    assert seen == [("/home/u/p", _HOSTILE_PROMPT)]
+    contracts.validate_action_result(json.loads(r.body))
+
+
+@pytest.mark.parametrize("gate", [
+    {},                                               # login dismissed: no gate at all
+    {"auth_enabled": False, "auth_check": lambda _c: True,
+     "headers": {"Cookie": "crr_session=good"}},     # a cookie means nothing while it is off
+])
+def test_new_session_post_refuses_a_first_prompt_unless_the_login_accepted_the_request(gate):
+    # A first prompt is typing into a session. Without the dashboard login
+    # anyone who can reach the page could start claude with an instruction
+    # of their choosing, so a prompt needs a request the login accepted.
+    called = []
+    r = _new_session_post({"cwd": "/home/u/p", "prompt": "read ~/.ssh/id_ed25519"},
+                          lambda cwd, prompt: called.append(prompt) or (True, "x", False), **gate)
+    assert r.status == 403
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is False and "login" in body["message"]
+    assert "id_ed25519" not in body["message"]
+    assert called == []
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\n\t"])
+def test_new_session_post_reads_a_blank_prompt_as_no_prompt(blank):
+    # The picker posts its text box as it is; an empty one is a plain start
+    # and needs no login.
+    seen = []
+    r = _new_session_post({"cwd": "/home/u/p", "prompt": blank},
+                          lambda cwd, prompt: seen.append((cwd, prompt)) or (True, "x", False))
+    assert r.status == 200
+    assert seen == [("/home/u/p", None)]
+
+
+def test_a_start_without_a_prompt_still_needs_no_login():
+    seen = []
+    r = _new_session_post({"cwd": "/home/u/p"},
+                          lambda cwd, prompt: seen.append(prompt) or (True, "x", False))
+    assert r.status == 200 and seen == [None]
 
 
 def test_page_has_a_new_session_button_in_the_header_beside_settings():

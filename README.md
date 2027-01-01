@@ -100,6 +100,15 @@ under that name. Two things to know:
   off (the picker then says new sessions are off on this machine). See
   [SECURITY.md](SECURITY.md).
 
+The endpoints behind the picker take more than the picker sends yet; the
+page's controls for these are still to come, and each is described in
+[SECURITY.md](SECURITY.md):
+
+- **A first prompt.** `POST /api/new-session` accepts `"prompt"` beside
+  `"cwd"`, and the session starts with that message. From the dashboard
+  this needs the dashboard login to be on; `crr new DIR --prompt TEXT` does
+  the same from a shell.
+
 ![Discoverable sessions, each with Adopt and Take over](docs/screenshots/discovery.png)
 
 **Discovery** surfaces `claude` transcripts on disk that crr never tracked.
@@ -249,7 +258,7 @@ the Tailscale API**, so both are done by hand:
 | `crr reopen --sid ID` / `crr reopen --host-crash-loop` | Restore a session the reviver parked as `host-crash-loop` (its host kept going down shortly after each revival, so it stopped reviving it) — host-death and strike counters reset. `--sid` restores one and reopens it now; `--host-crash-loop` restores all of them and the watchdog revives them on its next pass. Strike give-ups (`gave-up`) are not eligible |
 | `crr dismiss --pid N` | Clean up a crashed session without reviving (archives it) |
 | `crr remove --pid N` | Delist a session, touch nothing else |
-| `crr new [DIR]` | Start a **new** Claude session in `DIR` (default: the current directory) in detached tmux with Remote Control on, and journal it so the dashboard and watchdog treat it like any other session. The command-line form of the dashboard's **+ New session**. Refuses a folder that is not an enterable directory; says so when Claude Code has no trust record for the folder, because the session then waits at its folder-trust prompt (`tmux attach` to answer it) |
+| `crr new [DIR] [--prompt TEXT]` | Start a **new** Claude session in `DIR` (default: the current directory) in detached tmux with Remote Control on, and journal it so the dashboard and watchdog treat it like any other session. The command-line form of the dashboard's **+ New session**. Refuses a folder that is not an enterable directory; says so when Claude Code has no trust record for the folder, because the session then waits at its folder-trust prompt (`tmux attach` to answer it). `--prompt TEXT` gives claude its first message as one argument: at most `new_session_prompt_max_bytes` (8000) bytes, and not starting with `-`, which claude would read as an option (write `--prompt="..."` for text your shell would split) |
 | `crr kick <pid>` | Restart claude in place on the same conversation |
 | `crr close <pid>` | End a live session (remote exit); no revival |
 | `crr untrack <pid>` (alias `crr detmux <pid>`) | Stop tracking a session — re-home a revived tmux session into a visible tab, archive it, and delist it (dashboard button: `Untrack` — the tab still runs tmux underneath) |

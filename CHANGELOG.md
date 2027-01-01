@@ -220,6 +220,28 @@ No tag or release has been cut yet. This section describes everything on
   watchdog stop at logout and do not start at boot until someone logs in,
   which doctor could previously only report after a reboot that did not come
   back. When `loginctl` cannot answer, the line reads `unkn`, not off.
+- **A new session can start with a first prompt.** `POST /api/new-session`
+  accepts an optional `"prompt"` beside `"cwd"`, and `crr new DIR --prompt
+  TEXT` does the same from a shell: the text becomes the last argument of
+  the `claude` command line, so the session opens with that message. The
+  page has no control for it yet.
+  - From the dashboard it needs the dashboard login: the route accepts a
+    prompt only on a request the enabled login accepted, and answers `403`
+    otherwise. A start without a prompt works as before.
+  - The text is passed as one argv element and never through a shell. It is
+    refused when its first non-blank character is `-` (claude would read an
+    option), when it is over `new_session_prompt_max_bytes` (8000) bytes of
+    UTF-8, or when it holds a control character other than tab or new line.
+  - crr does not journal, log or echo the prompt. It is visible in the
+    host's process list while that `claude` runs.
+  - Config defaults v38 adds `new_session_prompt_max_bytes` (range 1 to
+    11264: tmux refuses a command over 16 KiB). It applies on a dashboard
+    restart.
+  - Verified with a real tmux and a stand-in `claude` (quotes, `$(...)`,
+    `;`, new lines and 8000 bytes arrive as one unchanged argument). Not
+    verified against the real Claude Code: that it treats a trailing
+    argument as the first message is taken from its documented
+    `claude "query"` form.
 
 ### Changed
 

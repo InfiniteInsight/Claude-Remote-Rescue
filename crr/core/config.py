@@ -141,7 +141,14 @@ from crr.core import contracts
 # activity for this long is given up: its tmux pane is closed and a new one
 # can start. Before it, one abandoned flow refused every later attempt for
 # the life of the web process. 0 turns the timeout off)
-CONFIG_DEFAULTS_VERSION = 33
+# v34: (held by a branch developed alongside this one; reconciled at merge)
+# v35: (held by a branch developed alongside this one; reconciled at merge)
+# v36: (held by a branch developed alongside this one; reconciled at merge)
+# v37: (held by a branch developed alongside this one; reconciled at merge)
+# v38: added new_session_prompt_max_bytes (the New session picker's first
+# prompt: the most UTF-8 bytes `POST /api/new-session` and `crr new --prompt`
+# pass to claude as its first message)
+CONFIG_DEFAULTS_VERSION = 38
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -322,6 +329,13 @@ DEFAULTS: dict[str, Any] = {
     # one second catches that without making every start feel slow. 0 skips
     # the check.
     "new_session_settle_seconds": 1.0,
+    # The most UTF-8 bytes a first prompt may be (`POST /api/new-session`'s
+    # `prompt`, `crr new --prompt`). Bytes, not characters: the prompt is one
+    # word of a tmux command, and tmux refuses a command over 16 KiB
+    # (measured on 3.4: a 16,000-byte word started, 16,300 did not). 8000
+    # is several screens of typed text and leaves half of that limit for the
+    # folder path and the rest of the line.
+    "new_session_prompt_max_bytes": 8000,
     # Dropped-Remote-Control watchdog (spec 2026-08-09, Phases 1-3). Detects
     # a session whose mobile Remote Control link has gone down, by reading
     # Claude Code's OWN per-process `bridgeSessionId` state file — see
@@ -510,6 +524,7 @@ APPLY_RULES: dict[str, str] = {
     "new_session_dir_cap": "restart-web",
     "new_session_suggest_cap": "restart-web",
     "new_session_settle_seconds": "restart-web",
+    "new_session_prompt_max_bytes": "restart-web",
     "remote_control_watch": "restart-web",
     "launcher_tag": "restart-web",
     "reauth_success_display_ms": "restart-web",
@@ -648,6 +663,10 @@ BOUNDS: dict[str, Bounds] = {
     "new_session_dir_cap": _count(),
     "new_session_suggest_cap": _count(zero_ok=True),            # 0 = offer no recent folders
     "new_session_settle_seconds": _float_seconds(zero_ok=True), # 0 = skip the check
+    # tmux refuses a command over 16 KiB. The longest folder path takes 4096
+    # of that and the rest of the line (tmux's own words, the exit hook, the
+    # session id, the Remote Control name) stays under 1024.
+    "new_session_prompt_max_bytes": Bounds(1, 16384 - 4096 - 1024, False),
     "rescue_prompt_timeout_seconds": _seconds(),     # rescue_auto_open skips the prompt
     # 0 = never give up on an abandoned reauth (#94).
     "reauth_timeout_seconds": _seconds(zero_ok=True),
