@@ -408,6 +408,65 @@ class TranscriptSource(Protocol):
         ...
 
 
+class ChatMark(NamedTuple):
+    """A place in one session's transcript: a byte ``offset`` on a line
+    boundary, and a ``guard`` that identifies the bytes just before it.
+
+    The guard is what makes a mark safe to hand back later: a transcript
+    that was replaced, truncated or belongs to another session no longer
+    produces the same guard at that offset, and the source then starts over
+    from the tail instead of reading from the middle of some other line.
+    """
+
+    offset: int
+    guard: str
+
+
+class ChatRead(NamedTuple):
+    """One page of a conversation, as a ChatSource read it.
+
+    ``state`` is TRI-STATE about the transcript itself: ``"ok"`` (read),
+    ``"missing"`` (CONFIRMED absent: the projects directory is readable and
+    holds no file for this session) or ``"unknown"`` (could not tell).
+    ``messages`` is oldest first and empty unless ``state`` is ``"ok"``.
+
+    ``newest`` is where a later read continues FORWARD (set on a tail or a
+    forward page); ``oldest`` is where one continues BACKWARD (set on a
+    tail or a backward page, None once the start of the file was reached).
+    ``more``: a forward page stopped at its cap with complete lines still
+    unread. ``reset``: a mark was given and did not fit the file, so this
+    is a fresh tail page and whatever the caller holds should be dropped.
+    """
+
+    state: str
+    messages: tuple[Mapping[str, Any], ...] = ()
+    newest: ChatMark | None = None
+    oldest: ChatMark | None = None
+    more: bool = False
+    reset: bool = False
+
+
+class ChatSource(Protocol):
+    """Reads a session's transcript as chat messages, a page at a time (the
+    dashboard's Chat view). Never raises: failures are ``state="unknown"``."""
+
+    def read(
+        self,
+        session_id: str,
+        *,
+        after: ChatMark | None,
+        before: ChatMark | None,
+        limit: int,
+        message_cap: int,
+        tool_cap: int,
+    ) -> ChatRead:
+        """With neither mark: the newest ``limit`` messages. ``after``: the
+        messages written since that mark, oldest first, at most ``limit``.
+        ``before``: the ``limit`` messages just before that mark. A mark
+        that does not fit the file gives the tail page with ``reset``."""
+        ...
+
+
 class ExitLog(Protocol):
     """When the user last typed ``/exit`` in each conversation (#167).
 

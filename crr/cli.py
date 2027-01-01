@@ -65,6 +65,7 @@ from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
 from crr.core import artifact_stamp, revive_path, terminal_reopen
 from crr.core import new_session
+from crr.core import chat
 from crr.core import pane
 from crr.core import service as service_core
 from crr.core.service import UnitState
@@ -5333,6 +5334,7 @@ def make_web_handler(
     pane_input_provider: (
         Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
     ) = None,
+    chat_provider: Callable[[int, str | None, str | None], dict] | None = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode_fn: Callable[[], bool] | None = None,
@@ -5414,6 +5416,7 @@ def make_web_handler(
                 new_session_provider=new_session_provider,
                 pane_provider=pane_provider,
                 pane_input_provider=pane_input_provider,
+                chat_provider=chat_provider,
                 auth_enabled=auth_enabled and auth_check is not None,
                 auth_check=auth_check,
                 # web.handle_request's gate checks auth_enabled first (elif
@@ -6416,6 +6419,20 @@ def _cmd_web(args: argparse.Namespace) -> int:
             **_session_input_flags(),
         )
 
+    chat_source = transcript_source.RealChatSource()
+
+    def chat_provider(pid: int, after: str | None, before: str | None) -> dict:
+        # The transcript read is the journaled session id's file under
+        # ~/.claude/projects (the same lookup as the last-prompt read);
+        # `after` / `before` only ever pick an offset inside that file.
+        return chat.page(
+            store, chat_source, tmux_spawner, pid, after=after, before=before,
+            limit=config.get("session_chat_page_messages"),
+            message_cap=config.get("session_chat_message_max_chars"),
+            tool_cap=config.get("session_chat_tool_summary_chars"),
+            **_session_input_flags(),
+        )
+
     # One input at a time, so a "text then Enter" from one request is never
     # interleaved with another request's keys. In-process only, and held
     # across the pause between the text and the key; it guards no file, so
@@ -6506,6 +6523,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         new_session_provider=new_session_provider if new_session_on else None,
         pane_provider=pane_provider if session_view_on else None,
         pane_input_provider=pane_input_provider if session_view_on else None,
+        chat_provider=chat_provider if session_view_on else None,
         # Fail-closed on a corrupt store (spec 2026-08-26 revision): the
         # gate must activate even though `login_enabled()` itself stays
         # False on corrupt (see dashboard_auth.DashboardAuthStore._read).

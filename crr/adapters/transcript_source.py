@@ -12,14 +12,16 @@ is near the tail, so this stays cheap even on a multi-megabyte transcript
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
 
 from crr.core import contracts, discovery, transcript
 from crr.core.config import DEFAULTS
-from crr.core.ports import TranscriptProbe
+from crr.core.ports import ChatMark, ChatRead, TranscriptProbe
 
 
 class RealTranscriptSource:
@@ -118,6 +120,198 @@ class RealExitLog:
         except OSError:
             return {}
         return exits
+
+
+class RealChatSource:
+    """ChatSource over Claude Code's transcripts: one session's conversation
+    as chat messages, a page at a time (the dashboard's Chat view).
+
+    Tri-state like ``RealTranscriptSource.probe``, and for the same reason:
+    ``missing`` only when the projects directory is readable and holds no
+    transcript for the session; anything that could not be determined (no
+    projects directory, an unreadable file, a session id that is not one,
+    any I/O error) is ``unknown``. Never raises.
+    """
+
+    def __init__(self, home: Path | None = None):
+        self._home = home
+
+    def read(
+        self,
+        session_id: str,
+        *,
+        after: ChatMark | None,
+        before: ChatMark | None,
+        limit: int,
+        message_cap: int,
+        tool_cap: int,
+    ) -> ChatRead:
+        try:
+            # The id becomes a glob pattern in find_transcript; only a real
+            # session id may.
+            if not contracts.valid_session_id(session_id):
+                return ChatRead("unknown")
+            home = self._home or Path.home()
+            if not (home / ".claude" / "projects").is_dir():
+                return ChatRead("unknown")
+            path = find_transcript(session_id, home=home)
+            if path is None:
+                return ChatRead("missing")
+            return _chat_read(path, session_id, after=after, before=before, limit=limit,
+                              message_cap=message_cap, tool_cap=tool_cap)
+        except Exception:
+            return ChatRead("unknown")
+
+
+# How many bytes before a mark its guard covers. The guard answers one
+# question, "is this still the file, and the place in it, the mark was made
+# for"; the bytes just before the offset (the end of the last line read,
+# with its uuid and timestamp) answer it without hashing the whole file on
+# every poll.
+_CHAT_GUARD_BYTES = 256
+
+
+def _chat_mark(fh: BinaryIO, session_id: str, offset: int) -> ChatMark:
+    """The mark for ``offset`` in this session's transcript: a hash of the
+    session id, the offset and the bytes just before it."""
+    start = max(0, offset - _CHAT_GUARD_BYTES)
+    fh.seek(start)
+    window = fh.read(offset - start)
+    digest = hashlib.sha256(f"{session_id}\0{offset}\0".encode() + window)
+    return ChatMark(offset, digest.hexdigest()[:16])
+
+
+def _chat_mark_fits(fh: BinaryIO, session_id: str, mark: ChatMark, size: int) -> bool:
+    """Whether ``mark`` still names a line boundary of THIS file: inside it,
+    just after a newline (or at the very start), and with the same bytes
+    before it as when the mark was made. A file that was cut, replaced or
+    rewritten, or a mark made for another session, does not fit."""
+    if mark.offset < 0 or mark.offset > size:
+        return False
+    if mark.offset > 0:
+        fh.seek(mark.offset - 1)
+        if fh.read(1) != b"\n":
+            return False
+    return _chat_mark(fh, session_id, mark.offset) == mark
+
+
+def _chat_line_messages(line: bytes, message_cap: int, tool_cap: int) -> list[dict]:
+    if not line.strip():
+        return []
+    try:
+        record = json.loads(line.decode("utf-8", "replace"))
+    except (ValueError, TypeError, RecursionError):
+        return []
+    return transcript.chat_messages(record, message_cap=message_cap, tool_cap=tool_cap)
+
+
+def _complete_end(fh: BinaryIO, size: int) -> int:
+    """The offset just past the last newline in the file: everything before
+    it is whole lines. Claude Code appends a line at a time, so bytes after
+    the last newline are a line still being written."""
+    pos = size
+    while pos > 0:
+        step = min(_SCAN_BLOCK, pos)
+        pos -= step
+        fh.seek(pos)
+        found = fh.read(step).rfind(b"\n")
+        if found >= 0:
+            return pos + found + 1
+    return 0
+
+
+def _lines_before(fh: BinaryIO, end: int) -> Iterator[tuple[int, bytes]]:
+    """Yield ``(start offset, line)`` for each line of ``fh[:end]``, last
+    line first. ``end`` must be 0 or just past a newline."""
+    pos = end
+    buf = b""
+    stop = 0           # buf[:stop] is not yet yielded; buf[stop - 1] is a newline
+    while True:
+        cut = buf.rfind(b"\n", 0, stop - 1) if stop > 0 else -1
+        if cut >= 0:
+            yield pos + cut + 1, buf[cut + 1:stop - 1]
+            stop = cut + 1
+            continue
+        if pos == 0:
+            if stop > 0:
+                yield 0, buf[:stop - 1]
+            return
+        step = min(_SCAN_BLOCK, pos)
+        pos -= step
+        fh.seek(pos)
+        buf = fh.read(step) + buf[:stop]
+        stop = len(buf)
+
+
+def _chat_back(fh: BinaryIO, session_id: str, end: int, limit: int,
+               message_cap: int, tool_cap: int) -> tuple[list[dict], ChatMark | None]:
+    """The last ``limit`` messages of ``fh[:end]``, oldest first, and the
+    mark an earlier page continues from (None: the start was reached).
+
+    A record's messages stay together: one that would overflow the page is
+    left for the next, unless the page is still empty."""
+    messages: list[dict] = []
+    for start, line in _lines_before(fh, end):
+        found = _chat_line_messages(line, message_cap, tool_cap)
+        if messages and len(messages) + len(found) > limit:
+            return messages, _chat_mark(fh, session_id, start + len(line) + 1)
+        messages[:0] = found
+        if len(messages) >= limit:
+            return messages, (_chat_mark(fh, session_id, start) if start > 0 else None)
+    return messages, None
+
+
+def _chat_read(
+    path: Path,
+    session_id: str,
+    *,
+    after: ChatMark | None,
+    before: ChatMark | None,
+    limit: int,
+    message_cap: int,
+    tool_cap: int,
+) -> ChatRead:
+    """One page of ``path`` (see ``ChatSource.read``). Raises OSError; the
+    caller turns that into ``unknown``."""
+    limit = max(1, limit)
+    with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        given = after if after is not None else before
+        fits = given is not None and _chat_mark_fits(fh, session_id, given, size)
+
+        if after is not None and fits:
+            # Forward: whole lines from the mark on, until the page is full.
+            messages: list[dict] = []
+            offset = after.offset
+            more = False
+            fh.seek(offset)
+            while True:
+                line = fh.readline()
+                if not line.endswith(b"\n"):
+                    break                      # end of file, or a line still being written
+                found = _chat_line_messages(line, message_cap, tool_cap)
+                if messages and len(messages) + len(found) > limit:
+                    more = True
+                    break
+                messages += found
+                offset += len(line)
+                if len(messages) >= limit:
+                    # Full. "More" only if a whole line is already waiting.
+                    more = fh.readline().endswith(b"\n")
+                    break
+            newest = after if offset == after.offset else _chat_mark(fh, session_id, offset)
+            return ChatRead("ok", tuple(messages), newest=newest, more=more)
+
+        if before is not None and fits:
+            messages, oldest = _chat_back(fh, session_id, before.offset, limit,
+                                          message_cap, tool_cap)
+            return ChatRead("ok", tuple(messages), oldest=oldest)
+
+        # No mark, or one that no longer fits this file: the newest page.
+        end = _complete_end(fh, size)
+        messages, oldest = _chat_back(fh, session_id, end, limit, message_cap, tool_cap)
+        return ChatRead("ok", tuple(messages), newest=_chat_mark(fh, session_id, end),
+                        oldest=oldest, reset=given is not None)
 
 
 def find_transcript(session_id: str, home: Path | None = None) -> Path | None:

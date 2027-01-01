@@ -103,12 +103,17 @@ class Target(NamedTuple):
 
     ``tmux_session`` is set only to a name that passed ``own_session_name``;
     it may be read or typed into only when ``state`` is ``OK``.
+
+    ``tracked`` is the journal's own answer, apart from tmux's: True (the
+    entry was read), False (CONFIRMED absent) or None (unreadable). The chat
+    read needs it: a conversation whose tmux session ended is still on disk.
     """
 
     state: str
     detail: str
     session_id: str | None
     tmux_session: str | None
+    tracked: bool | None = True
 
 
 def resolve(store: JournalStore, tmux: PaneIO, pid: int) -> Target:
@@ -121,10 +126,10 @@ def resolve(store: JournalStore, tmux: PaneIO, pid: int) -> Target:
     try:
         entry = store.read(pid)
     except KeyError:
-        return Target(GONE, f"session {pid} is no longer tracked", None, None)
+        return Target(GONE, f"session {pid} is no longer tracked", None, None, tracked=False)
     except (contracts.ContractError, OSError):
         return Target(UNKNOWN, f"the journal entry for session {pid} could not be read",
-                      None, None)
+                      None, None, tracked=None)
     sid = (entry.get("claude") or {}).get("session_id")
     name = entry.get("tmux_session")
     if not name:

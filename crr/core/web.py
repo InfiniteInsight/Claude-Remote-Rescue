@@ -348,6 +348,7 @@ def handle_request(
     pane_input_provider: (
         Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
     ) = None,
+    chat_provider: Callable[[int, str | None, str | None], dict[str, Any]] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode: bool = False,
@@ -592,6 +593,29 @@ def handle_request(
             if pid is None:
                 return _plain(400, "pane: pid must be a positive integer")
             return _json(200, pane_provider(pid))
+        if path == "/api/chat":
+            # The Chat view's read (crr.core.chat): one page of the
+            # conversation in the session's transcript. Lazy like /api/pane,
+            # and off with it (no provider: 404).
+            # From the request: the pid, as an int, and at most one cursor.
+            # `after=<cursor>` is "what was written since", `before=<cursor>`
+            # is "the page before this one"; neither is the newest page. A
+            # cursor is an opaque string the provider checks against the
+            # file (it can only ever select an offset inside the transcript
+            # the JOURNAL names for this pid); one that does not parse or no
+            # longer fits gets the newest page with `reset`, not an error,
+            # so a page left open across a restart heals itself.
+            if chat_provider is None:
+                return _plain(404, "not found")
+            params = parse_qs(query)
+            pid = _query_pid(params)
+            if pid is None:
+                return _plain(400, "chat: pid must be a positive integer")
+            after = params.get("after", [None])[0]
+            before = params.get("before", [None])[0]
+            if after is not None and before is not None:
+                return _plain(400, "chat: give after or before, not both")
+            return _json(200, chat_provider(pid, after, before))
         if path == "/manifest.webmanifest":
             # Web app manifest: install prompt metadata (name, icons,
             # standalone display). Pure/static — no provider needed.

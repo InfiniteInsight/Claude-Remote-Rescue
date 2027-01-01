@@ -157,6 +157,7 @@ class Web:
             sessions_provider=c["provider"],
             pane_provider=c.get("pane_provider"),
             pane_input_provider=c.get("pane_input_provider"),
+            chat_provider=c.get("chat_provider"),
             dashboard_auth_provider=c.get("dashboard_auth_provider"),
             login_provider=c.get("login_provider"),
             auth_enabled=auth_enabled and c.get("auth_check") is not None,
@@ -314,6 +315,8 @@ def test_session_view_false_removes_every_endpoint(make_web):
     w.auth.dismiss_bootstrap()
     w.journal()
     assert w.request("GET", "/api/pane", query=f"pid={_PID}").status == 404
+    assert w.captured["chat_provider"] is None
+    assert w.request("GET", "/api/chat", query=f"pid={_PID}").status == 404
 
 
 def test_the_page_gets_the_view_poll_interval_from_config(make_web):
@@ -559,3 +562,164 @@ def test_input_reports_a_send_tmux_rejected(make_web, capsys):
     assert resp.status == 409 and "did not accept" in _message(resp)
     assert w.fake.pressed == []                       # no Enter after a failed text
     assert "FAILED at text" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# GET /api/chat through the real closures, over a real transcript file
+# --------------------------------------------------------------------------
+
+def _transcript(w, records, sid=_SID, mode="wb"):
+    d = w.home / ".claude" / "projects" / "-home-u-proj"
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / f"{sid}.jsonl", mode) as fh:
+        for r in records:
+            fh.write(json.dumps(r).encode() + b"\n")
+
+
+def _u(text):
+    return {"type": "user", "timestamp": "2027-01-01T10:00:00Z",
+            "message": {"role": "user", "content": text}}
+
+
+def _a(*blocks):
+    content = [{"type": "text", "text": b} if isinstance(b, str) else b for b in blocks]
+    return {"type": "assistant", "timestamp": "2027-01-01T10:00:05Z",
+            "message": {"role": "assistant", "model": "claude-opus-4-8", "content": content}}
+
+
+def _chat(w, query=f"pid={_PID}", **kw):
+    out = w.get_json("/api/chat", query, **kw)
+    contracts.validate_chat_payload(out)
+    return out
+
+
+def test_chat_reads_the_journaled_sessions_conversation(make_web):
+    w = make_web()
+    w.auth.dismiss_bootstrap()
+    w.journal()
+    _transcript(w, [
+        _u("fix the flaky test"),
+        _a("Looking.", {"type": "tool_use", "name": "Bash",
+                        "input": {"command": "pytest -q", "description": "Run the tests"}}),
+        {"type": "user", "toolUseResult": {}, "message": {"role": "user", "content": [
+            {"type": "tool_result", "content": "SECRET-TOOL-OUTPUT"}]}},
+        _u("<system-reminder>injected</system-reminder>"),
+        _a("Fixed."),
+    ])
+    out = _chat(w)
+    assert out["state"] == "ok" and out["session_id"] == _SID and out["reset"] is False
+    assert [(m["role"], m["tool"], m["text"]) for m in out["messages"]] == [
+        ("user", "", "fix the flaky test"), ("assistant", "", "Looking."),
+        ("tool", "Bash", "Run the tests"), ("assistant", "", "Fixed.")]
+    assert "SECRET-TOOL-OUTPUT" not in json.dumps(out)
+    assert out["messages"][0]["timestamp"] == "2027-01-01T10:00:00Z"
+    assert out["earlier"] is None and out["cursor"]
+    # The composer's state rides along: open dashboard, so no typing.
+    assert out["pane"] == "ok" and out["input"] == "login-required"
+    assert w.fake.read_calls == [] and w.fake.nothing_typed()
+
+
+def test_chat_cursor_returns_only_new_messages_and_survives_appends(make_web):
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    _transcript(w, [_u("one"), _a("two")])
+    first = _chat(w)
+    assert first["input"] == "allowed"
+    idle = _chat(w, f"pid={_PID}&after={first['cursor']}")
+    assert idle["messages"] == [] and idle["cursor"] == first["cursor"]
+    _transcript(w, [_u("three"), _a("four")], mode="ab")
+    fresh = _chat(w, f"pid={_PID}&after={first['cursor']}")
+    assert [m["text"] for m in fresh["messages"]] == ["three", "four"]
+    assert fresh["reset"] is False and fresh["cursor"] != first["cursor"]
+
+
+def test_chat_pages_by_the_configured_cap_forward_and_back(make_web):
+    w = make_web(overrides={"session_chat_page_messages": 2,
+                            "session_chat_message_max_chars": 5})
+    w.auth.dismiss_bootstrap()
+    w.journal()
+    _transcript(w, [_u(f"msg-{i}-tail") for i in range(5)])
+    tail = _chat(w)
+    assert [(m["text"], m["truncated"]) for m in tail["messages"]] == [
+        ("msg-3", True), ("msg-4", True)]
+    back = _chat(w, f"pid={_PID}&before={tail['earlier']}")
+    assert [m["text"] for m in back["messages"]] == ["msg-1", "msg-2"]
+    assert back["cursor"] is None                     # a backward page moves no forward cursor
+    start = _chat(w, f"pid={_PID}&before={back['earlier']}")
+    assert [m["text"] for m in start["messages"]] == ["msg-0"] and start["earlier"] is None
+
+
+def test_chat_restarts_from_the_tail_when_the_transcript_was_replaced(make_web):
+    w = make_web()
+    w.auth.dismiss_bootstrap()
+    w.journal()
+    _transcript(w, [_u("old one"), _a("old two"), _u("old three")])
+    cursor = _chat(w)["cursor"]
+    _transcript(w, [_u("new")])                       # rewritten, shorter
+    out = _chat(w, f"pid={_PID}&after={cursor}")
+    assert out["reset"] is True and [m["text"] for m in out["messages"]] == ["new"]
+
+
+@pytest.mark.parametrize("cursor", ["garbage", "12.zzzzzzzzzzzzzzzz", "../../etc/passwd",
+                                    "5.0000000000000000", "%00", "1" * 400])
+def test_chat_with_a_cursor_crr_did_not_write_restarts_from_the_tail(make_web, cursor):
+    w = make_web()
+    w.auth.dismiss_bootstrap()
+    w.journal()
+    _transcript(w, [_u("one"), _a("two")])
+    out = _chat(w, f"pid={_PID}&after={cursor}")
+    assert out["reset"] is True and [m["text"] for m in out["messages"]] == ["one", "two"]
+
+
+def test_chat_before_the_first_message_is_no_transcript_not_an_error(make_web):
+    w = make_web()
+    w.auth.dismiss_bootstrap()
+    w.journal()
+    _transcript(w, [_u("someone else")], sid="11111111-2222-4333-8444-555555555555")
+    out = _chat(w)
+    assert out["state"] == "no-transcript" and out["messages"] == [] and out["pane"] == "ok"
+
+
+def test_chat_is_unknown_when_the_projects_directory_cannot_be_seen(make_web):
+    w = make_web()
+    w.auth.dismiss_bootstrap()
+    w.journal()
+    out = _chat(w)
+    assert out["state"] == "unknown" and out["reset"] is False
+
+
+def test_chat_of_an_untracked_pid_is_gone(make_web):
+    w = make_web()
+    w.auth.dismiss_bootstrap()
+    out = _chat(w, "pid=999")
+    assert out["state"] == "gone" and out["pane"] == "gone"
+
+
+def test_chat_reads_a_session_that_is_not_held_in_tmux(make_web):
+    w = make_web()
+    w.auth.dismiss_bootstrap()
+    w.journal(tmux_session=None)
+    _transcript(w, [_u("hello")])
+    out = _chat(w)
+    assert out["state"] == "ok" and out["pane"] == "not-in-tmux"
+    assert [m["text"] for m in out["messages"]] == ["hello"]
+
+
+def test_chat_needs_the_session_cookie_once_the_login_is_enabled(make_web):
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    _transcript(w, [_u("private")])
+    resp = w.request("GET", "/api/chat", query=f"pid={_PID}", cookie=False)
+    assert resp.status == 401 and b"private" not in resp.body
+    resp = w.request("GET", "/api/pane", query=f"pid={_PID}", cookie=False)
+    assert resp.status == 401
+
+
+def test_chat_and_pane_are_closed_on_a_fresh_install_until_the_setup_choice(make_web):
+    w = make_web()
+    w.journal()
+    _transcript(w, [_u("private")])
+    assert w.request("GET", "/api/chat", query=f"pid={_PID}").status == 401
+    assert w.request("GET", "/api/pane", query=f"pid={_PID}").status == 401

@@ -313,6 +313,89 @@ def rank_matches(
     return out
 
 
+# What a tool call was asked to do, in one line: the first of these its input
+# carries as a string. Each is short and names the target; none is a payload
+# (`old_string`, `new_string`, `content` and results never reach the chat).
+_TOOL_SUMMARY_KEYS = (
+    "description", "command", "file_path", "notebook_path", "pattern", "query",
+    "url", "path", "prompt", "subject", "skill",
+)
+
+
+def _chat_message(role: str, text: str, record: Mapping[str, Any], cap: int,
+                  tool: str = "") -> dict[str, Any]:
+    return {
+        "role": role,
+        "text": text[:cap],
+        "timestamp": extract_timestamp(record) or "",
+        "tool": tool,
+        "truncated": len(text) > cap,
+    }
+
+
+def _tool_marker(block: Mapping[str, Any], record: Mapping[str, Any], cap: int) -> dict[str, Any]:
+    name = block.get("name")
+    name = name.strip() if isinstance(name, str) and name.strip() else "tool"
+    summary = ""
+    tool_input = block.get("input")
+    if isinstance(tool_input, Mapping):
+        for key in _TOOL_SUMMARY_KEYS:
+            value = tool_input.get(key)
+            if isinstance(value, str) and value.strip():
+                summary = " ".join(value.split())
+                break
+    return _chat_message("tool", summary, record, cap, tool=name[:64])
+
+
+def chat_messages(
+    record: Mapping[str, Any], *, message_cap: int, tool_cap: int,
+) -> list[dict[str, Any]]:
+    """The chat-view messages ONE transcript record holds, in order (usually
+    none or one).
+
+    The same reading as the rest of this module, not a second parser: a
+    user record is a message only when ``extract_prompt`` calls it a real
+    prompt (so tool results, command wrappers, injected reminders, meta
+    lines and compaction continuations are out), and an assistant record
+    follows ``_assistant_text``'s rules (a real role, not ``<synthetic>``).
+
+    Unlike ``_assistant_text`` the blocks are kept apart and in order, and a
+    ``tool_use`` block becomes a compact marker: ``role="tool"``, ``tool``
+    the tool's name, ``text`` one line of what it was asked to do (or "").
+    Thinking blocks and tool results are never shown.
+
+    ``text`` keeps its line breaks and is cut to ``message_cap`` characters
+    (``tool_cap`` for a marker) with ``truncated`` set. ``timestamp`` is the
+    record's own, or "". Malformed input is no messages, never an error.
+    """
+    prompt = extract_prompt(record)
+    if prompt is not None:
+        return [_chat_message("user", prompt, record, message_cap)]
+    if not isinstance(record, Mapping) or record.get("type") != "assistant":
+        return []
+    message = record.get("message")
+    if not isinstance(message, Mapping) or message.get("role") != "assistant":
+        return []
+    if message.get("model") == "<synthetic>":
+        return []
+    content = message.get("content")
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for block in content:
+        if not isinstance(block, Mapping):
+            continue
+        if block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str) and text.strip():
+                out.append(_chat_message("assistant", text.strip(), record, message_cap))
+        elif block.get("type") == "tool_use":
+            out.append(_tool_marker(block, record, tool_cap))
+    return out
+
+
 def turn_boundary(record: Mapping[str, Any]) -> str:
     """Classify a single JSONL record as a turn boundary (`crr adopt
     --takeover`'s safety signal).

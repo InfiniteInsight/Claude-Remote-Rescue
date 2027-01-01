@@ -477,3 +477,92 @@ def test_input_types_only_into_the_journaled_name_whatever_else_is_live(tmp_path
     resp = _input({"pid": 4242, "text": "hi"}, provider=_core_provider(tmp_path, tmux, log))
     assert resp.status == 200
     assert {name for _kind, name, _val in tmux.sent} == {"crr-" + _SID}
+
+
+# --------------------------------------------------------------------------
+# GET /api/chat
+# --------------------------------------------------------------------------
+
+def _chat_payload(pid=4242):
+    return {"contract": contracts.CHAT_CONTRACT_VERSION, "pid": pid, "session_id": _SID,
+            "state": "ok", "detail": "",
+            "messages": [{"role": "user", "text": "hi", "timestamp": "", "tool": "",
+                          "truncated": False}],
+            "cursor": "12.0123456789abcdef", "earlier": None, "more": False, "reset": False,
+            "pane": "ok", "pane_detail": "", "input": "allowed", "input_detail": "",
+            "input_max_chars": 10000}
+
+
+class ChatRecorder:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, pid, after, before):
+        self.calls.append((pid, after, before))
+        return _chat_payload(pid)
+
+
+def test_chat_get_passes_pid_and_cursor_to_the_provider():
+    rec = ChatRecorder()
+    resp = _handle(path="/api/chat", query="pid=4242", chat_provider=rec)
+    assert resp.status == 200 and resp.headers["Content-Type"] == "application/json"
+    out = json.loads(resp.body)
+    contracts.validate_chat_payload(out)
+    assert out == _chat_payload()
+    _handle(path="/api/chat", query="pid=4242&after=12.0123456789abcdef", chat_provider=rec)
+    _handle(path="/api/chat", query="pid=4242&before=9.0123456789abcdef", chat_provider=rec)
+    assert rec.calls == [(4242, None, None), (4242, "12.0123456789abcdef", None),
+                         (4242, None, "9.0123456789abcdef")]
+
+
+def test_chat_get_without_a_provider_is_404():
+    assert _handle(path="/api/chat", query="pid=4242").status == 404
+
+
+@pytest.mark.parametrize("query", [
+    "", "pid=", "pid=0", "pid=-1", "pid=abc", "pid=1.5", "pid=%D9%A1%D9%A2", "pid=1e3",
+    "pid=0x10", "pid=+5", "pid=%205", "pid=9999999999999", "sid=" + _SID,
+    "tmux_session=main", "after=12.0123456789abcdef",
+])
+def test_chat_get_rejects_a_pid_that_is_not_a_positive_integer(query):
+    rec = ChatRecorder()
+    resp = _handle(path="/api/chat", query=query, chat_provider=rec)
+    assert resp.status == 400 and rec.calls == []
+
+
+def test_chat_get_rejects_both_cursors_at_once():
+    rec = ChatRecorder()
+    resp = _handle(path="/api/chat", query="pid=1&after=1.0123456789abcdef&before=2.0123456789abcdef",
+                   chat_provider=rec)
+    assert resp.status == 400 and rec.calls == []
+
+
+def test_chat_get_hands_an_odd_cursor_to_the_provider_to_reset_not_a_400():
+    rec = ChatRecorder()
+    resp = _handle(path="/api/chat", query="pid=1&after=garbage%3Brm", chat_provider=rec)
+    assert resp.status == 200 and rec.calls == [(1, "garbage;rm", None)]
+
+
+def test_chat_get_takes_no_session_or_path_from_the_request():
+    rec = ChatRecorder()
+    _handle(path="/api/chat", chat_provider=rec,
+            query="pid=7&sid=" + _SID + "&path=/etc/passwd&session_id=x&tmux_session=main")
+    assert rec.calls == [(7, None, None)]
+
+
+def test_chat_get_respects_the_host_allowlist_and_the_login():
+    rec = ChatRecorder()
+    assert _handle(path="/api/chat", query="pid=1", host="evil.example",
+                   chat_provider=rec).status == 403
+    assert _handle(path="/api/chat", query="pid=1", **_logged_in(chat_provider=rec)).status == 401
+    assert _handle(path="/api/chat", query="pid=1", setup_mode=True,
+                   chat_provider=rec).status == 401
+    assert rec.calls == []
+    assert _handle(path="/api/chat", query="pid=1", headers=_COOKIE,
+                   **_logged_in(chat_provider=rec)).status == 200
+
+
+def test_chat_post_is_not_a_route():
+    rec = ChatRecorder()
+    resp = _handle("POST", "/api/chat", body=b"{}", headers=_JSON, chat_provider=rec)
+    assert resp.status == 404 and rec.calls == []

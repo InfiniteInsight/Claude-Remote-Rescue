@@ -148,6 +148,14 @@ DIRS_CONTRACT_VERSION = 1
 # text was capped, and `input` says whether this dashboard may type at all,
 # so a page can explain a refusal before the user meets it.
 PANE_CONTRACT_VERSION = 1
+# The Chat view's conversation page (`GET /api/chat`).
+# v1: brand new, no prior shape. `state` keeps "no transcript" (confirmed)
+# apart from "could not read it" (`unknown`); `reset` says the cursor the
+# client sent no longer fits the transcript and the page is a fresh tail;
+# `more` says the page stopped at its cap; each message says `truncated`
+# when its text was cut. `pane` and `input` are the Terminal view's own
+# answers, carried here so the composer needs no second request.
+CHAT_CONTRACT_VERSION = 1
 # The Settings modal's tunnel-provider row (spec 2026-09-08, tunnel slice 2).
 # Brand new: no prior unversioned shape to backfill.
 # v2 adds override_tunnel_name/override_hostname (UX rework 2026-09-09): the
@@ -809,6 +817,14 @@ PANE_PAYLOAD_KEYS = (
     "text", "truncated", "cols", "rows",
     "input", "input_detail", "input_max_chars", "keys",
 )
+CHAT_PAYLOAD_KEYS = (
+    "contract", "pid", "session_id", "state", "detail", "messages",
+    "cursor", "earlier", "more", "reset",
+    "pane", "pane_detail", "input", "input_detail", "input_max_chars",
+)
+CHAT_MESSAGE_KEYS = ("role", "text", "timestamp", "tool", "truncated")
+CHAT_STATES = ("ok", "no-transcript", "gone", "unknown")
+CHAT_ROLES = ("user", "assistant", "tool")
 PANE_STATES = ("ok", "not-in-tmux", "gone", "unknown")
 PANE_INPUT_STATES = ("allowed", "login-required", "disabled")
 TUNNEL_PAYLOAD_KEYS = (
@@ -1194,6 +1210,54 @@ def validate_pane_payload(payload: Any) -> None:
     _require_type(payload["keys"], list, f"{what} 'keys'")
     for key in payload["keys"]:
         _require_type(key, str, f"{what} 'keys' item")
+
+
+_CHAT_CURSOR_RE = re.compile(r"[0-9]{1,15}\.[0-9a-f]{16}")
+
+
+def validate_chat_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid /api/chat body."""
+    what = "/api/chat"
+    payload = _require_mapping(payload, f"{what} payload")
+    _require_exact_keys(payload, CHAT_PAYLOAD_KEYS, f"{what} payload")
+    _require_contract(payload, CHAT_CONTRACT_VERSION, what)
+    _require_pid(payload["pid"], f"{what} 'pid'")
+    if payload["session_id"] is not None:
+        _require_type(payload["session_id"], str, f"{what} 'session_id'")
+    _require_enum(payload["state"], CHAT_STATES, f"{what} 'state'")
+    _require_type(payload["detail"], str, f"{what} 'detail'")
+    _require_type(payload["messages"], list, f"{what} 'messages'")
+    for message in payload["messages"]:
+        message = _require_mapping(message, f"{what} message")
+        _require_exact_keys(message, CHAT_MESSAGE_KEYS, f"{what} message")
+        _require_enum(message["role"], CHAT_ROLES, f"{what} message 'role'")
+        for key in ("text", "timestamp", "tool"):
+            _require_type(message[key], str, f"{what} message '{key}'")
+        _require_type(message["truncated"], bool, f"{what} message 'truncated'")
+        # A tool marker names its tool; nothing else carries one.
+        if (message["role"] == "tool") != bool(message["tool"]):
+            raise ContractError(f"{what} message 'tool' must be set exactly for role 'tool'")
+    for key in ("cursor", "earlier"):
+        value = payload[key]
+        if value is not None and not (
+                isinstance(value, str) and _CHAT_CURSOR_RE.fullmatch(value)):
+            raise ContractError(f"{what} '{key}' must be a cursor or null, got {value!r}")
+    _require_type(payload["more"], bool, f"{what} 'more'")
+    _require_type(payload["reset"], bool, f"{what} 'reset'")
+    if payload["state"] != "ok":
+        # Only a transcript that was read has messages, and every other
+        # state says why.
+        if payload["messages"] or payload["more"] or payload["earlier"] is not None:
+            raise ContractError(f"{what} carries messages in state {payload['state']!r}")
+        if not payload["detail"]:
+            raise ContractError(f"{what} state {payload['state']!r} needs a 'detail'")
+    if payload["state"] == "unknown" and payload["reset"]:
+        raise ContractError(f"{what} must not reset the client on an unknown state")
+    _require_enum(payload["pane"], PANE_STATES, f"{what} 'pane'")
+    _require_type(payload["pane_detail"], str, f"{what} 'pane_detail'")
+    if (payload["pane"] == "ok") != (payload["pane_detail"] == ""):
+        raise ContractError(f"{what} 'pane_detail' must be empty exactly when pane is ok")
+    _require_input_fields(payload, what)
 
 
 # --------------------------------------------------------------------------
