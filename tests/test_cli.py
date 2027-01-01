@@ -4908,6 +4908,102 @@ def test_rescue_check_revives_archived_sessions_before_scanning(tmp_path, monkey
     assert "reopened 99" in out
 
 
+class _FakeTmuxReviveWithPane(_FakeTmuxRevive):
+    """Like the real adapter once a session is up: the pane pid is known."""
+
+    def session_pid(self, name):
+        return 7000 if name in self._live else None
+
+
+def test_reboot_pid_reuse_without_the_watchdog_ends_visible_everywhere(
+        tmp_path, monkeypatch, capsys):
+    """#100 and #101 as one chain, driven through the real commands and with
+    NO `crr revive` (the watchdog) anywhere in it:
+
+    1. before the reboot a conversation is journaled on pid 4242;
+    2. after it, a new shell comes up on the SAME pid and registers, which
+       archives the old entry as superseded-on-register;
+    3. that shell's startup `crr rescue-check` is the only thing that runs.
+
+    The conversation must come back in tmux, get a journal entry of its own
+    (beside the new shell's, not over it), leave the archive, and be offered —
+    which is what puts it on the dashboard and in `crr rescued`."""
+    monkeypatch.setattr(cli.transcript_source, "RealTranscriptSource", _UnknownTranscripts)
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.boot_identity, "detect", lambda: _FakeBoot())
+    fake_tmux = _FakeTmuxReviveWithPane()
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda *a, **k: fake_tmux)
+    monkeypatch.setattr(cli.process_probe, "PsProcessProbe",
+                        lambda t: type("P", (), {
+                            "is_alive": lambda s, pid: pid == 4242,
+                            "has_controlling_tty": lambda s, pid: pid == 4242,
+                            "controlling_ttys": lambda s, pids: {4242} & set(pids),
+                            "claude_pids": lambda s, pids: {},
+                        })())
+    monkeypatch.setattr(cli.process_probe, "PsProcessController",
+                        lambda t: type("C", (), {"resume_session_ids": lambda s: set()})())
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    sid = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    store, archive = JournalStore(tmp_path), ArchiveStore(tmp_path)
+    store.write(new_entry(
+        pid=4242, cwd="/home/u/proj", host="tab", shell="zsh",
+        boot_id="pre-reboot-boot", now="2026-07-23T00:00:00Z",
+        claude=_claude_field(sid),
+    ))
+
+    # 2. The new shell registers on the reused pid.
+    assert cli.main(["register", "--pid", "4242", "--cwd", "/home/u/other",
+                     "--shell", "zsh", "--host", "tab"]) == 0
+    assert archive.read(sid)["reason"] == "superseded-on-register"
+    assert store.read(4242)["claude"] is None
+
+    # 3. Its startup check — no watchdog has run, and none will.
+    class _FakeTab:
+        def available(self):
+            return True
+
+    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (_FakeTab(), True))
+    reopen_calls = []
+
+    def fake_reopen(store, archive, tmux_spawner, controller, flags, boot, probe,
+                    pid, now, *, grace, remote_control, tab_spawner, tabs_expected,
+                    crr_bin=None, tab_health=None, restart=True):
+        reopen_calls.append(pid)
+        return SimpleNamespace(ok=True, degraded=False, message=f"reopened {pid}")
+
+    monkeypatch.setattr(cli.ops, "reopen", fake_reopen)
+    assert cli.main(["rescue-check"]) == 0
+    capsys.readouterr()
+
+    name = f"crr-{sid}"
+    assert [c[0] for c in fake_tmux.created] == [name]  # revived, once
+    revived = store.read(7000)  # journaled on its own live pane pid
+    assert revived["claude"]["session_id"] == sid
+    assert revived["tmux_session"] == name
+    assert revived["boot_id"] == "current-boot"
+    assert revived["cwd"] == "/home/u/proj"
+    fresh = store.read(4242)  # the shell that reused the pid is untouched
+    assert fresh["claude"] is None and fresh["cwd"] == "/home/u/other"
+    with pytest.raises(KeyError):
+        archive.read(sid)  # one home, not two
+    assert reopen_calls == [7000]  # the rescue prompt offered it
+
+    # `crr rescued` lists it (same journal scan the dashboard reads) ...
+    assert cli.main(["rescued"]) == 0
+    assert f"#7000 · {sid[:8]} /home/u/proj → {name}" in capsys.readouterr().out
+    # ... and so does the status payload the dashboard is built from.
+    monkeypatch.setattr(cli, "_live_tmux_sessions", lambda config: {name})
+    monkeypatch.setattr(cli, "_attached_tmux_sessions", lambda config: set())
+    _no_tail_facts(monkeypatch)
+    assert cli.main(["status", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    contracts.validate_sessions_payload(payload)
+    cards = {c["pid"]: c for c in payload["sessions"]}
+    assert cards[7000]["sid8"] == sid[:8]
+
+
 def test_rescue_check_fires_after_deregister_clears_markers(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli.transcript_source, "RealTranscriptSource", _UnknownTranscripts)
     """End-to-end: a claude-bearing shell exits (deregister), clearing rescue
