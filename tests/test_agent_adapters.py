@@ -11,11 +11,12 @@ files under a tmp directory laid out as Qwen Code's documentation describes
 
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
-import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -120,26 +121,32 @@ def test_the_claude_layout_is_described_the_same_way(tmp_path):
 def shell_with_agents(tmp_path):
     """A shell with three children: a `qwen`, a `node .../qwen`, a `claude`.
 
-    Each is a sleeping Python under another argv0, in its own process group
+    Each is a sleeping bash under another argv0, in its own process group
     (the shell runs with job control, as an interactive one does). Yields
     ``(shell pid, {name: pid})``.
+
+    The stand-in is bash and not this Python: the macOS framework build's
+    `python3` is a launcher that execs the real interpreter again and so
+    drops the argv0 it was given (seen on the macOS CI runners). bash keeps
+    it; `tests/test_proc.py` stands in for claude the same way.
     """
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    # The stand-ins are this Python, sleeping, under another argv0. The
-    # script a "node" runs is a file called qwen, as an npm-installed qwen is.
-    sleeper = bindir / "sleeper.py"
-    sleeper.write_text("import time\ntime.sleep(300)\n", encoding="utf-8")
+    # `sleep; :` and not a bare `sleep`: with one command bash would exec it
+    # and the argv0 would become sleep's. The script a "node" runs is a file
+    # called qwen, as an npm-installed qwen is.
+    body = "sleep 300; :\n"
+    sleeper = bindir / "sleeper.sh"
+    sleeper.write_text(body, encoding="utf-8")
     qwen_js = bindir / "qwen"
-    qwen_js.write_text("import time\ntime.sleep(300)\n", encoding="utf-8")
-    py = sys.executable
+    qwen_js.write_text(body, encoding="utf-8")
     script = (
         "set -m\n"
-        f"(exec -a qwen {py} {sleeper} --session-id {SID}) &\n"
+        f"(exec -a qwen bash {sleeper} --session-id {SID}) &\n"
         'echo "qwen $!"\n'
-        f"(exec -a node {py} {qwen_js} --resume {OTHER}) &\n"
+        f"(exec -a node bash {qwen_js} --resume {OTHER}) &\n"
         'echo "node $!"\n'
-        f"(exec -a claude {py} {sleeper} --resume {SID}) &\n"
+        f"(exec -a claude bash {sleeper} --resume {SID}) &\n"
         'echo "claude $!"\n'
         "echo ready\n"
         "wait\n"
@@ -156,10 +163,15 @@ def shell_with_agents(tmp_path):
         yield proc.pid, pids
     finally:
         for pid in pids.values():
+            # The whole job (each is its own group under `set -m`), so the
+            # stand-in's `sleep` goes with it.
             try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         proc.kill()
         proc.wait(timeout=10)
 
@@ -238,6 +250,11 @@ def test_an_agent_crr_does_not_know_matches_no_process():
     assert process_probe._agent_child_pids(rows, 10, "gemini") == []
 
 
-def test_the_stand_ins_are_python_never_an_agent_binary():
-    # Guard: the fixture above execs sys.executable and nothing else.
-    assert os.path.basename(sys.executable).startswith("python")
+def test_the_stand_ins_are_bash_never_an_agent_binary():
+    # Guard: every process the fixture above starts under an agent's name is
+    # bash. Nothing here runs a real claude or qwen.
+    source = Path(__file__).read_text(encoding="utf-8")
+    fixture = source[source.index("def shell_with_agents"):source.index("def _wait_for_argv")]
+    started = re.findall(r"exec -a (\w+) (\w+) ", fixture)
+    assert [name for name, _ in started] == ["qwen", "node", "claude"]
+    assert {program for _, program in started} == {"bash"}
