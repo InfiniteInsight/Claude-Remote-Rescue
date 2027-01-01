@@ -440,9 +440,14 @@ config unset -- KEY`, and never touches crr's files or `config.toml`.
     no "to apply" button, and `crr config --effective | grep tunnel_provider`
     unchanged. Then type `1.5` into `dashboard port` and Save. *Expected:*
     `Enter a whole number.` under the field, and Process Monitor shows no
-    `wsl.exe -d ... config set` call for it. Once crr has range checks (#183),
-    also try `dashboard port` 80: crr's range message shows under the field
-    and the port stays as it was. Clear each by typing the old value back.
+    `wsl.exe -d ... config set` call for it. Then type `70000` into `dashboard
+    port` and Save. *Expected:* `Enter a value from 1 to 65535.` under the
+    field, again with no `config set` call: the tab checks a number against
+    the range crr publishes (`crr config --effective --json`, `range`) before
+    asking crr. Last, type `0` into `watchdog interval seconds` (*Expected:*
+    `Enter a value from 1 to 2147483.`) and `0` into `archive retention days`
+    (*Expected:* it saves, because 0 is allowed there; Reset it afterwards).
+    Clear each refused field by typing the old value back.
 
 51. **Read-only rows.** `harden active hours start` and `boot holder rearm
     minutes` have a greyed field, no Save button, and a note naming `crr

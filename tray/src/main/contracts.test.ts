@@ -223,9 +223,9 @@ describe('parseSessionCounts', () => {
 
 describe('parseConfig', () => {
   // test_parse_config_fixture
-  it('reads crr config --effective --json as this branch prints it', () => {
+  it('reads crr config --effective --json as crr prints it (contract 2)', () => {
     const c = parseConfig(fixture('config'));
-    expect(c.contract).toBe(1);
+    expect(c.contract).toBe(2);
     expect(c.degraded).toBe(false);
     expect(c.keys.zombie_strikes).toEqual({
       value: 7,
@@ -233,13 +233,32 @@ describe('parseConfig', () => {
       origin: 'override',
       type: 'int',
       apply: 'restart-web',
+      range: { min: 1, max: 2147483647, zero_ok: false },
     });
     expect(c.keys.dashboard_poll_seconds.origin).toBe('configured');
     expect(c.keys.discover_exclude_dirs.value).toEqual(['.claude-mem', 'node_modules']);
     expect(c.keys.dashboard_port.apply).toBe('reinstall');
   });
 
-  // test_config_v1_is_the_contract_crr_serves (the plan expected v2; crr is on v1)
+  // test_config_ranges_as_crr_serves_them: the fixture is crr's own output, untouched.
+  it('reads the range crr serves: {min, max, zero_ok} for a number, null for the rest', () => {
+    const c = parseConfig(fixture('config'));
+    expect(c.keys.archive_retention_days.range).toEqual({ min: 1, max: 36500, zero_ok: true });
+    expect(c.keys.watchdog_interval_seconds.range).toEqual({
+      min: 1,
+      max: 2147483,
+      zero_ok: false,
+    });
+    expect(c.keys.context_tight_fraction.range).toEqual({ min: 0.01, max: 100, zero_ok: false });
+    expect(c.keys.tunnel_provider.range).toBeNull();
+    expect(c.keys.remote_control.range).toBeNull();
+    expect(c.keys.discover_exclude_dirs.range).toBeNull();
+    for (const [name, k] of Object.entries(c.keys)) {
+      const numeric = k.type === 'int' || k.type === 'float';
+      expect(k.range === null, name).toBe(!numeric);
+    }
+  });
+
   it('rejects a contract version it does not know', () => {
     expect(() => parseConfig(edited('config', (o) => (o.contract = 3)))).toThrow(ContractError);
     expect(() => parseConfig(edited('config', (o) => (o.contract = 0)))).toThrow(ContractError);
@@ -293,36 +312,94 @@ describe('parseConfig', () => {
     ).toBe(1);
   });
 
-  describe('contract v2 (planned with #183: each setting gains a range)', () => {
-    const v2 = (edit: (o: any) => void = () => {}): string =>
-      edited('config', (o) => {
-        o.contract = 2;
-        for (const k of Object.values<any>(o.keys)) {
-          k.range = k.type === 'int' || k.type === 'float' ? [0, 100000] : null;
-        }
-        edit(o);
-      });
+  describe('range (contract 2, as crr/core/contracts.py validates it)', () => {
+    const withRange = (key: string, range: unknown): string =>
+      edited('config', (o) => (o.keys[key].range = range));
 
-    it('reads a [min, max] range per numeric setting and null for the rest', () => {
-      const c = parseConfig(v2((o) => (o.keys.dashboard_port.range = [1024, 65535])));
-      expect(c.contract).toBe(2);
-      expect(c.keys.dashboard_port.range).toEqual([1024, 65535]);
-      expect(c.keys.terminal.range).toBeNull();
-    });
-
-    it('rejects a v2 payload without ranges, and a v1 payload with them', () => {
-      expect(() => parseConfig(v2((o) => delete o.keys.dashboard_port.range))).toThrow(/missing/);
+    it('rejects a payload where a setting has no range', () => {
       expect(() =>
-        parseConfig(edited('config', (o) => (o.keys.dashboard_port.range = [1, 2]))),
-      ).toThrow(/unknown/);
+        parseConfig(edited('config', (o) => delete o.keys.dashboard_port.range)),
+      ).toThrow(/missing/);
     });
 
-    it('rejects a malformed range', () => {
-      for (const range of [[1], [1, 2, 3], ['1', '2'], 5, [2, 1], [null, 5]]) {
-        expect(() => parseConfig(v2((o) => (o.keys.dashboard_port.range = range))), JSON.stringify(range)).toThrow(
-          ContractError,
-        );
+    it('rejects a number without a range, and anything else with one', () => {
+      expect(() => parseConfig(withRange('dashboard_port', null))).toThrow(ContractError);
+      for (const key of ['tunnel_provider', 'remote_control', 'discover_exclude_dirs']) {
+        expect(
+          () => parseConfig(withRange(key, { min: 1, max: 2, zero_ok: false })),
+          key,
+        ).toThrow(/must be null/);
       }
+    });
+
+    // test_malformed_range_is_a_contract_error
+    it.each([
+      ['the [min, max] list the plan assumed', [1, 65535]],
+      ['a number', 5],
+      ['a string', '1-65535'],
+      ['no min', { max: 65535, zero_ok: false }],
+      ['no max', { min: 1, zero_ok: false }],
+      ['no zero_ok', { min: 1, max: 65535 }],
+      ['an extra key', { min: 1, max: 65535, zero_ok: false, step: 1 }],
+      ['a string min', { min: '1', max: 65535, zero_ok: false }],
+      ['a null max', { min: 1, max: null, zero_ok: false }],
+      ['a boolean min', { min: true, max: 65535, zero_ok: false }],
+      ['a fractional bound on a whole-number setting', { min: 1.5, max: 65535, zero_ok: false }],
+      ['zero_ok as a number', { min: 1, max: 65535, zero_ok: 0 }],
+      ['zero_ok as a string', { min: 1, max: 65535, zero_ok: 'false' }],
+      ['min above max', { min: 65535, max: 1, zero_ok: false }],
+      ['min of 0 (0 is zero_ok, never min)', { min: 0, max: 65535, zero_ok: false }],
+      ['a negative min', { min: -5, max: 65535, zero_ok: false }],
+    ])('rejects %s', (_name, range) => {
+      expect(() => parseConfig(withRange('dashboard_port', range))).toThrow(ContractError);
+    });
+
+    it('takes a fractional bound on a float setting, and min equal to max', () => {
+      const f = parseConfig(
+        withRange('context_tight_fraction', { min: 0.5, max: 0.75, zero_ok: false }),
+      );
+      expect(f.keys.context_tight_fraction.range).toEqual({ min: 0.5, max: 0.75, zero_ok: false });
+      const one = parseConfig(withRange('dashboard_port', { min: 8377, max: 8377, zero_ok: false }));
+      expect(one.keys.dashboard_port.range).toEqual({ min: 8377, max: 8377, zero_ok: false });
+    });
+
+    it('rejects a value or default outside its own range, as crr does', () => {
+      const port = (edit: (k: any) => void) =>
+        edited('config', (o) => edit(o.keys.dashboard_port));
+      expect(() => parseConfig(port((k) => (k.value = 70000)))).toThrow(/outside its range/);
+      expect(() => parseConfig(port((k) => (k.default = 70000)))).toThrow(/outside its range/);
+      expect(() => parseConfig(port((k) => (k.value = 0)))).toThrow(/outside its range/);
+      // 0 is inside when zero_ok says so.
+      const zero = parseConfig(
+        edited('config', (o) => (o.keys.archive_retention_days.value = 0)),
+      );
+      expect(zero.keys.archive_retention_days.value).toBe(0);
+    });
+  });
+
+  describe('contract 1 (a crr from before the range checks)', () => {
+    // The fixture is that crr's own output.
+    it('still reads it: no setting has a range', () => {
+      const c = parseConfig(fixture('config-v1'));
+      expect(c.contract).toBe(1);
+      expect(c.keys.zombie_strikes).toEqual({
+        value: 7,
+        default: 5,
+        origin: 'override',
+        type: 'int',
+        apply: 'restart-web',
+      });
+      for (const k of Object.values(c.keys)) expect('range' in k).toBe(false);
+    });
+
+    it('rejects a contract 1 payload with a range, and a contract 2 one without', () => {
+      expect(() =>
+        parseConfig(
+          edited('config-v1', (o) => (o.keys.dashboard_port.range = { min: 1, max: 2, zero_ok: false })),
+        ),
+      ).toThrow(/unknown/);
+      expect(() => parseConfig(edited('config-v1', (o) => (o.contract = 2)))).toThrow(/missing/);
+      expect(() => parseConfig(edited('config', (o) => (o.contract = 1)))).toThrow(/unknown/);
     });
   });
 });

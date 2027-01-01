@@ -295,6 +295,28 @@ describe('SettingsController: saving', () => {
     expect(s.crr.calls).toEqual([['effective']]);
   });
 
+  // test_out_of_range_is_caught_before_crr
+  it("catches a number outside crr's published range before anything is sent, and lets an allowed 0 through", async () => {
+    const s = setup();
+    await s.controller.load();
+    await s.controller.save('dashboard_port', '70000');
+    expect(row(s.controller.view(), 'dashboard_port').error).toBe('Enter a value from 1 to 65535.');
+    await s.controller.save('watchdog_interval_seconds', '0');
+    expect(row(s.controller.view(), 'watchdog_interval_seconds').error).toBe(
+      'Enter a value from 1 to 2147483.',
+    );
+    expect(s.crr.calls).toEqual([['effective']]);
+    // archive_retention_days: {min: 1, max: 36500, zero_ok: true}.
+    await s.controller.save('archive_retention_days', '0');
+    expect(s.crr.calls).toEqual([
+      ['effective'],
+      ['set', 'archive_retention_days', '0'],
+      ['effective'],
+    ]);
+    expect(row(s.controller.view(), 'archive_retention_days')).toMatchObject({ value: '0' });
+    expect(row(s.controller.view(), 'archive_retention_days').error).toBeUndefined();
+  });
+
   // test_refused_write_keeps_old_value
   it('a write crr refuses (an unreadable store, exit 1) keeps the old value and says so', async () => {
     const message =

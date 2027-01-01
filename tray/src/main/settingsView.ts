@@ -1,4 +1,11 @@
-import type { ConfigApply, ConfigKey, ConfigPayload, ConfigValueType } from './contracts.js';
+import {
+  inConfigRange,
+  type ConfigApply,
+  type ConfigKey,
+  type ConfigPayload,
+  type ConfigRange,
+  type ConfigValueType,
+} from './contracts.js';
 import type { CrrResult } from './crrClient.js';
 
 /**
@@ -38,8 +45,8 @@ export interface SettingRow {
   editable: boolean;
   /** Whether there is a change made through crr to drop. */
   resettable: boolean;
-  /** The inclusive range crr accepts, when crr publishes one. */
-  range?: [number, number];
+  /** What crr accepts for a numeric setting (min to max, or 0 when `zero_ok`), when crr publishes it. */
+  range?: ConfigRange;
   /** What a change needs, or why the row is read-only. */
   note?: string;
   /** Why the last change to this row was not made: the tab's own check, or crr's refusal. */
@@ -231,8 +238,10 @@ export function validateInput(key: ConfigKey, raw: string): string | undefined {
         return key.type === 'int' ? 'Enter a whole number.' : 'Enter a number.';
       }
       const range = key.range;
-      if (range !== undefined && range !== null && (n < range[0] || n > range[1])) {
-        return `Enter a value from ${range[0]} to ${range[1]}.`;
+      if (range !== undefined && range !== null && !inConfigRange(n, range)) {
+        return range.zero_ok
+          ? `Enter a value from ${range.min} to ${range.max}, or 0.`
+          : `Enter a value from ${range.min} to ${range.max}.`;
       }
       return undefined;
     }

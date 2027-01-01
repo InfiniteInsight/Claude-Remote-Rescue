@@ -1,6 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { parseConfig, type ConfigKey, type ConfigPayload } from './contracts.js';
+import {
+  parseConfig,
+  type ConfigKey,
+  type ConfigPayload,
+  type ConfigRange,
+} from './contracts.js';
 import type { CrrResult } from './crrClient.js';
 import {
   DEGRADED_BANNER,
@@ -16,6 +21,8 @@ import {
 
 const payload = (): ConfigPayload =>
   parseConfig(readFileSync(new URL('./fixtures/config.json', import.meta.url), 'utf8'));
+const payloadV1 = (): ConfigPayload =>
+  parseConfig(readFileSync(new URL('./fixtures/config-v1.json', import.meta.url), 'utf8'));
 const ok = (value: ConfigPayload): CrrResult<ConfigPayload> => ({ ok: true, value });
 
 function view(over: Partial<SettingsViewInput> = {}) {
@@ -199,14 +206,22 @@ describe('settingsView', () => {
     expect(view().notice).toBeUndefined();
   });
 
-  it('carries a v2 range onto the row, and leaves it off without one', () => {
-    const p = payload();
-    p.keys.dashboard_port.range = [1024, 65535];
-    p.keys.terminal.range = null;
-    const v = view({ payload: ok(p) });
-    expect(row(v, 'dashboard_port').range).toEqual([1024, 65535]);
+  it("carries crr's range onto a numeric row, and leaves it off the rest", () => {
+    const v = view();
+    expect(row(v, 'dashboard_port').range).toEqual({ min: 1, max: 65535, zero_ok: false });
+    expect(row(v, 'archive_retention_days').range).toEqual({
+      min: 1,
+      max: 36500,
+      zero_ok: true,
+    });
     expect('range' in row(v, 'terminal')).toBe(false);
-    expect('range' in row(v, 'zombie_strikes')).toBe(false);
+    expect('range' in row(v, 'remote_control')).toBe(false);
+  });
+
+  it('has no range on any row from a crr that serves contract 1', () => {
+    const v = view({ payload: ok(payloadV1()) });
+    expect('range' in row(v, 'dashboard_port')).toBe(false);
+    expect(row(v, 'dashboard_port').editable).toBe(true);
   });
 });
 
@@ -223,7 +238,7 @@ describe('displayValue', () => {
 });
 
 describe('validateInput', () => {
-  const key = (type: ConfigKey['type'], range?: [number, number]): ConfigKey => ({
+  const key = (type: ConfigKey['type'], range?: ConfigRange): ConfigKey => ({
     value: null,
     default: null,
     origin: 'default',
@@ -265,19 +280,52 @@ describe('validateInput', () => {
     expect(validateInput(key(type), raw)).toBe(want);
   });
 
-  it('checks a numeric value against the range crr publishes, when there is one', () => {
-    const port = key('int', [1024, 65535]);
+  // test_validate_input_range
+  it('checks a numeric value against the range crr publishes', () => {
+    const port = key('int', { min: 1024, max: 65535, zero_ok: false });
     expect(validateInput(port, '8377')).toBeUndefined();
     expect(validateInput(port, '1024')).toBeUndefined();
     expect(validateInput(port, '65535')).toBeUndefined();
     expect(validateInput(port, '80')).toBe('Enter a value from 1024 to 65535.');
     expect(validateInput(port, '70000')).toBe('Enter a value from 1024 to 65535.');
-    const fraction = key('float', [0, 1]);
-    expect(validateInput(fraction, '1.5')).toBe('Enter a value from 0 to 1.');
+    expect(validateInput(port, '0')).toBe('Enter a value from 1024 to 65535.');
+    expect(validateInput(port, '-1')).toBe('Enter a value from 1024 to 65535.');
+    const fraction = key('float', { min: 0.01, max: 100, zero_ok: false });
+    expect(validateInput(fraction, '100.5')).toBe('Enter a value from 0.01 to 100.');
+    expect(validateInput(fraction, '0.001')).toBe('Enter a value from 0.01 to 100.');
+    expect(validateInput(fraction, '0')).toBe('Enter a value from 0.01 to 100.');
     expect(validateInput(fraction, '0.5')).toBeUndefined();
-    // No range published (contract v1, or null): crr decides.
+  });
+
+  // test_validate_input_zero_ok
+  it('lets 0 through when the range says 0 is allowed, and says so in the message', () => {
+    const days = key('int', { min: 1, max: 36500, zero_ok: true });
+    expect(validateInput(days, '0')).toBeUndefined();
+    expect(validateInput(days, '1')).toBeUndefined();
+    expect(validateInput(days, '36500')).toBeUndefined();
+    expect(validateInput(days, '36501')).toBe('Enter a value from 1 to 36500, or 0.');
+    expect(validateInput(days, '-1')).toBe('Enter a value from 1 to 36500, or 0.');
+    const settle = key('float', { min: 0.01, max: 2147483, zero_ok: true });
+    expect(validateInput(settle, '0')).toBeUndefined();
+    expect(validateInput(settle, '0.0')).toBeUndefined();
+    expect(validateInput(settle, '0.005')).toBe('Enter a value from 0.01 to 2147483, or 0.');
+  });
+
+  it('leaves the range to crr when none is published (contract 1)', () => {
     expect(validateInput(key('int'), '70000')).toBeUndefined();
     expect(validateInput({ ...key('int'), range: null }, '70000')).toBeUndefined();
+  });
+
+  it('agrees with the real ranges in crr\'s own output', () => {
+    const keys = payload().keys;
+    expect(validateInput(keys.archive_retention_days, '0')).toBeUndefined();
+    expect(validateInput(keys.watchdog_interval_seconds, '0')).toBe(
+      'Enter a value from 1 to 2147483.',
+    );
+    expect(validateInput(keys.watchdog_interval_seconds, '2147484')).toBe(
+      'Enter a value from 1 to 2147483.',
+    );
+    expect(validateInput(keys.dashboard_port, '65536')).toBe('Enter a value from 1 to 65535.');
   });
 });
 

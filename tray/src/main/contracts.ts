@@ -14,10 +14,11 @@
 export const SERVICE_CONTRACT = 1;
 export const QR_CONTRACT = 1;
 /**
- * The config contracts this app reads. v1 is what crr serves. v2 is the shape
- * planned with crr's range checks (#183): v1 plus a `range` per setting,
- * `[min, max]` for a numeric one and null otherwise. Reading both means the
- * Settings tab keeps working across that bump; any other shape is a mismatch.
+ * The config contracts this app reads. v2 is what crr serves: each setting
+ * carries a `range`, `{min, max, zero_ok}` for a numeric one and null for the
+ * rest (#183). v1 is a crr from before the range checks: the same payload
+ * with no `range`. The Settings tab works against both; against v1 it has no
+ * range to show and crr alone decides. Any other shape is a mismatch.
  */
 export const CONFIG_CONTRACTS = [1, 2] as const;
 export const SESSIONS_MIN_CONTRACT = 19;
@@ -80,6 +81,22 @@ export type ConfigApply =
   | 'windows-installer'
   | 'fixed';
 
+/**
+ * The values a numeric setting accepts (crr's `Bounds`): `min <= value <= max`,
+ * or exactly 0 when `zero_ok`. `min` is the smallest accepted value other than
+ * 0 and is always above 0.
+ */
+export interface ConfigRange {
+  min: number;
+  max: number;
+  zero_ok: boolean;
+}
+
+/** Whether `n` is a value `range` accepts. The one place this rule is written. */
+export function inConfigRange(n: number, range: ConfigRange): boolean {
+  return (n >= range.min && n <= range.max) || (range.zero_ok && n === 0);
+}
+
 /** One setting. `value` and `default` have the declared `type` (a list is a list of strings). */
 export interface ConfigKey {
   value: unknown;
@@ -89,8 +106,8 @@ export interface ConfigKey {
   type: ConfigValueType;
   /** What makes a change take effect (crr's APPLY_RULES). */
   apply: ConfigApply;
-  /** Contract v2 only: the inclusive `[min, max]` crr accepts, or null when there is none. */
-  range?: [number, number] | null;
+  /** Contract 2 only: what crr accepts for a numeric setting; null for any other. Absent in contract 1. */
+  range?: ConfigRange | null;
 }
 
 export interface ConfigPayload {
@@ -127,6 +144,7 @@ const SESSION_STATES = ['live', 'ghost', 'crashed', 'parked'] as const;
 const CONFIG_PAYLOAD_KEYS = ['contract', 'defaults_version', 'keys', 'degraded'] as const;
 const CONFIG_KEY_FIELDS = ['value', 'default', 'origin', 'type', 'apply'] as const;
 const CONFIG_KEY_FIELDS_V2 = [...CONFIG_KEY_FIELDS, 'range'] as const;
+const CONFIG_RANGE_FIELDS = ['min', 'max', 'zero_ok'] as const;
 const CONFIG_ORIGINS = ['default', 'configured', 'override'] as const;
 const CONFIG_VALUE_TYPES = ['bool', 'int', 'float', 'str', 'list'] as const;
 const CONFIG_APPLY_KINDS = [
@@ -305,14 +323,38 @@ function configValueMatches(v: unknown, type: ConfigValueType): boolean {
   }
 }
 
-function requireConfigRange(v: unknown, what: string): void {
-  if (v === null) return;
-  const ok =
-    Array.isArray(v) &&
-    v.length === 2 &&
-    v.every((n) => typeof n === 'number' && Number.isFinite(n)) &&
-    v[0] <= v[1];
-  if (!ok) throw new ContractError(`${what} must be [min, max] or null, got ${JSON.stringify(v)}`);
+/**
+ * `_validate_config_range` in crr/core/contracts.py: a numeric setting declares
+ * a well-formed range that holds its own value and default; any other setting
+ * declares none.
+ */
+function requireConfigRange(fields: Record<string, unknown>, type: ConfigValueType, what: string): void {
+  const raw = fields.range;
+  if (type !== 'int' && type !== 'float') {
+    if (raw !== null) throw new ContractError(`${what} 'range' must be null for a ${type} setting`);
+    return;
+  }
+  const range = requireMapping(raw, `${what} 'range'`);
+  requireExactKeys(range, CONFIG_RANGE_FIELDS, `${what} 'range'`);
+  requireBool(range.zero_ok, `${what} 'range' 'zero_ok'`);
+  for (const bound of ['min', 'max'] as const) {
+    if (!configValueMatches(range[bound], type)) {
+      throw new ContractError(
+        `${what} 'range' '${bound}' must be ${type}, got ${typeName(range[bound])}`,
+      );
+    }
+  }
+  const bounds = range as unknown as ConfigRange;
+  if (!(bounds.min > 0 && bounds.min <= bounds.max)) {
+    throw new ContractError(
+      `${what} 'range' must have 0 < min <= max, got min ${bounds.min} and max ${bounds.max}`,
+    );
+  }
+  for (const field of ['value', 'default'] as const) {
+    if (!inConfigRange(fields[field] as number, bounds)) {
+      throw new ContractError(`${what} '${field}' ${String(fields[field])} is outside its range`);
+    }
+  }
 }
 
 export function parseConfig(stdout: string): ConfigPayload {
@@ -348,7 +390,7 @@ export function parseConfig(stdout: string): ConfigPayload {
         );
       }
     }
-    if (contract !== 1) requireConfigRange(fields.range, `${what} 'range'`);
+    if (contract !== 1) requireConfigRange(fields, type, what);
   }
   return payload as unknown as ConfigPayload;
 }

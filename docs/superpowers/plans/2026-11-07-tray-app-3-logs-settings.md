@@ -261,13 +261,16 @@ All of Part 2's Global Constraints still apply. In particular: argv-only `wsl.ex
 
 Where the build differs from the plan above, and why.
 
-- **Task 1 (range checks, #183) is not in this change.** It was done
-  separately. crr still serves config contract **v1** (no `range` field), so
-  the tray reads v1. It also reads v2 exactly as Task 1 describes it (v1 plus
-  a `range` per setting), so the Settings tab keeps working if crr makes that
-  bump; any other shape is a contract mismatch. Without a range the tab has no
-  min or max to show, and an out-of-range value is refused by crr, with crr's
-  message under the field.
+- **Task 1 (range checks, #183) was done separately, and its `range` is not
+  the `[min, max]` list written above.** crr serves config contract **v2**
+  with `"range": {"min": …, "max": …, "zero_ok": …}` for a numeric setting and
+  `null` for the rest: a value is accepted when `min <= value <= max`, or when
+  it is exactly 0 and `zero_ok` is true (`Bounds` in `crr/core/config.py`).
+  The tray reads that shape, checks it as `crr/core/contracts.py` does, and
+  uses it to catch an out-of-range number before asking crr ("Enter a value
+  from 1 to 36500, or 0."). It still reads contract v1 (a crr from before the
+  range checks, no `range`): there it has no range to show and crr's refusal
+  under the field is the only check.
 - **`reinstall` is not one thing.** crr marks the `wsl_repair_*` keys
   `reinstall`, but they are applied by `crr wsl-repair --install`, not `crr
   systemd --install`. The tab offers no button for those; crr's own note after

@@ -232,7 +232,8 @@ No tag or release has been cut yet. This section describes everything on
   Pause. Settings lists every key from `crr config --effective --json`,
   grouped, with where each value comes from; Save runs `crr config set`, Reset
   runs `crr config unset`, and a value crr refuses shows crr's own message
-  under the field. A change that needs it gets a button: Restart dashboard,
+  under the field. A number outside the range crr publishes for its setting
+  is caught in the tab first, with the range in the message. A change that needs it gets a button: Restart dashboard,
   Restart keep-awake, or Reinstall and restart. Settings a Windows installer
   bakes in, and ones crr never reads from settings, are shown read-only with
   the command to run. Neither tab ever boots a stopped WSL on its own: each

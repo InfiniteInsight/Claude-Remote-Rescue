@@ -315,8 +315,9 @@ function buildInput(row: SettingRow): SettingInput {
     input.type = 'number';
     input.step = row.type === 'int' ? '1' : 'any';
     if (row.range !== undefined) {
-      input.min = String(row.range[0]);
-      input.max = String(row.range[1]);
+      // 0 sits below `min` when crr allows it, so the field must not mark it invalid.
+      input.min = String(row.range.zero_ok ? 0 : row.range.min);
+      input.max = String(row.range.max);
     }
   } else {
     input.type = 'text';
