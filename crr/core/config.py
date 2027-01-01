@@ -22,7 +22,7 @@ import json
 import math
 import tomllib
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 from crr.core import contracts
 
@@ -549,8 +549,176 @@ APPLY_RULES: dict[str, str] = {
 }
 
 
+class Bounds(NamedTuple):
+    """The values a numeric setting accepts: ``min <= value <= max``, plus 0
+    when ``zero_ok``. ``min`` is the smallest accepted value OTHER than 0 and
+    is always above 0 (no setting means a negative number), so whether 0 is
+    legal is a separate, explicit answer for every key."""
+
+    min: int | float
+    max: int | float
+    zero_ok: bool
+
+
+# Ceilings. A range here refuses a value that CANNOT work (#183), never one
+# that is merely unwise, so each ceiling is a limit something really has.
+#
+# Seconds: the largest whole number of seconds that still fits a signed
+# 32-bit count of milliseconds (24.8 days). The page multiplies its seconds
+# settings by 1000 for setTimeout/setInterval, which fire at once past that
+# limit; .NET waits take the same Int32; and it is under the largest timeout
+# Python's own waits accept on every platform (threading.TIMEOUT_MAX).
+_MAX_SECONDS = 2_147_483
+_MAX_MS = 2_147_483_647      # the same limit, for settings already in ms
+# Counts and caps: a signed 32-bit int, which is what `journalctl -n` and a
+# PowerShell [int] parse.
+_MAX_COUNT = 2_147_483_647
+# Bytes outgrow 32 bits (2 GiB); this is the largest whole number JSON
+# carries exactly (2**53 - 1), so the tray reads back what was set.
+_MAX_BYTES = 9_007_199_254_740_991
+# Days: a century. `now - timedelta(days=N)` overflows datetime around
+# N = 740,000, and this is far inside that.
+_MAX_DAYS = 36_500
+# Float settings: a smallest step above 0. Below a hundredth of a second a
+# wait is a busy loop; below a hundredth, a fraction of the context window
+# marks every session.
+_MIN_FLOAT = 0.01
+
+
+def _seconds(zero_ok: bool = False) -> Bounds:
+    return Bounds(1, _MAX_SECONDS, zero_ok)
+
+
+def _float_seconds(zero_ok: bool = False) -> Bounds:
+    return Bounds(_MIN_FLOAT, float(_MAX_SECONDS), zero_ok)
+
+
+def _ms(zero_ok: bool = False) -> Bounds:
+    return Bounds(1, _MAX_MS, zero_ok)
+
+
+def _count(zero_ok: bool = False) -> Bounds:
+    return Bounds(1, _MAX_COUNT, zero_ok)
+
+
+# The range of every numeric DEFAULTS key, enforced by ``check_value`` (so
+# config.toml, the overlay and `crr config set` refuse the same values) and
+# reported by `crr config --effective --json`. Every int and float key must
+# be listed: a new one fails
+# tests/test_config.py::test_every_numeric_key_has_bounds_and_nothing_else_does
+# until it gets a range, and every default must sit inside its own.
+#
+# 0 is legal only where the code that reads the key gives 0 a meaning; the
+# comment on each such key says what. Everywhere else 0 breaks the mechanism
+# (a timeout that expires at once, a cap that shows nothing, a division).
+BOUNDS: dict[str, Bounds] = {
+    # --- watchdog / revival --------------------------------------------------
+    # 0 strikes (or 0 host deaths) archives every session at its first death
+    # and revives nothing.
+    "zombie_strikes": _count(),
+    "host_death_max_revivals": _count(),
+    # A 0s window counts every revival as stable on sight, which clears both
+    # counters and so disables both caps.
+    "host_death_stable_seconds": _seconds(),
+    "watchdog_interval_seconds": _seconds(),     # a systemd timer period
+    "bridge_kick_max_attempts": _count(),        # remote_control_autokick is the off switch
+    # 0 = no cooldown; bridge_kick_max_attempts still bounds the kicks.
+    "bridge_kick_cooldown_seconds": _seconds(zero_ok=True),
+    # --- session operations ---------------------------------------------------
+    "close_grace_seconds": _seconds(zero_ok=True),   # 0 = force at once
+    # 0 gives "quiet for 0s" on the first poll, so the wait loop never waits
+    # and a session that is mid-turn is refused at once.
+    "takeover_idle_seconds": _float_seconds(),
+    # 0 = do not wait: take over only a session that is idle right now.
+    "takeover_max_wait_seconds": _float_seconds(zero_ok=True),
+    "takeover_poll_seconds": _float_seconds(),       # 0 is a busy loop
+    "new_session_dir_cap": _count(),
+    "new_session_suggest_cap": _count(zero_ok=True),            # 0 = offer no recent folders
+    "new_session_settle_seconds": _float_seconds(zero_ok=True), # 0 = skip the check
+    "rescue_prompt_timeout_seconds": _seconds(),     # rescue_auto_open skips the prompt
+    # --- timeouts: 0 expires before the command can answer -------------------
+    "interop_timeout_seconds": _seconds(),
+    "tab_spawn_timeout_seconds": _seconds(),
+    "diagnose_macos_timeout_seconds": _seconds(),
+    "claude_auth_probe_timeout_seconds": _seconds(),
+    "wsl_repair_stat_timeout_seconds": _seconds(),
+    "wsl_repair_command_timeout_seconds": _seconds(),
+    # Not zero_ok: systemd reads TimeoutStartSec=0 as "no timeout at all",
+    # the opposite of what a 0 here would look like it asks for.
+    "wsl_repair_run_timeout_seconds": _seconds(),
+    "wsl_repair_interval_seconds": _seconds(),
+    # --- diagnostics / logs ---------------------------------------------------
+    # `journalctl -b -0` is the CURRENT boot, which the payload would then
+    # report as the previous one.
+    "diagnose_lookback_boots": _count(),
+    "diagnose_event_cap": _count(),
+    "diagnose_line_cap": _count(),
+    "diagnose_scan_cap": _count(),
+    "logs_default_lines": _count(),
+    # --- dashboard ------------------------------------------------------------
+    "dashboard_port": Bounds(1, 65535, False),       # a TCP port; 0 is "any port"
+    "web_restart_seconds": _seconds(zero_ok=True),   # RestartSec=0: restart at once
+    "dashboard_poll_seconds": _seconds(),            # 0 polls without pause
+    "version_check_seconds": _seconds(),
+    # A cookie that lives 0 hours is expired when it is issued. A century.
+    "dashboard_session_hours": Bounds(1, 876_000, False),
+    "confirm_arm_seconds": _seconds(),   # 0 disarms before the confirming click
+    "notice_seconds": _seconds(),        # 0 hides every notice as it appears
+    # Page delays a 0 simply removes.
+    "reload_delay_ms": _ms(zero_ok=True),
+    "flash_ms": _ms(zero_ok=True),
+    "filter_debounce_ms": _ms(zero_ok=True),
+    "reauth_success_display_ms": _ms(zero_ok=True),
+    "longpress_ms": _ms(zero_ok=True),
+    "longpress_move_px": _count(zero_ok=True),   # 0 = any movement cancels
+    # Display caps. 0 shows nothing, and a tail cap of 0 shows everything
+    # (`text[-0:]`).
+    "last_prompt_display_cap": _count(),
+    "diag_error_display_cap": _count(),
+    "discoverable_page_size": _count(),
+    # --- transcript reading ---------------------------------------------------
+    "model_tail_lines": _count(),
+    "reply_tail_lines": _count(),
+    "cwd_scan_lines": _count(),
+    # The estimate is rough, so a fraction above 1 is legal; 0 marks every
+    # session.
+    "context_tight_fraction": Bounds(_MIN_FLOAT, 100.0, False),
+    "context_compact_fraction": Bounds(_MIN_FLOAT, 100.0, False),
+    "context_bytes_per_token": _count(),         # a divisor
+    "recall_match_cap": _count(),
+    "recall_snippet_cap": _count(),
+    "recall_per_session_cap": _count(zero_ok=True),              # 0 = no per-session cap
+    "recall_scan_byte_budget": Bounds(1, _MAX_BYTES, True),      # 0 = unlimited
+    # --- retention ------------------------------------------------------------
+    "archive_retention_days": Bounds(1, _MAX_DAYS, True),   # 0 = keep no archive
+    # --- power ----------------------------------------------------------------
+    # power_block "off" is the off switch; 0 hours releases the hold as it is
+    # taken. 596 hours is the longest wait the Windows holder's Int32
+    # millisecond timer can carry.
+    "power_block_max_hours": Bounds(1, 596, False),
+    "power_poll_seconds": _seconds(),            # 0 is a busy loop
+    "power_state_max_age_multiplier": _count(),  # 0 reads every report as stale
+    # --- Windows --------------------------------------------------------------
+    "harden_active_hours_start": Bounds(1, 23, True),   # an hour of the day; 0 = midnight
+    "harden_active_hours_end": Bounds(1, 23, True),
+    "harden_restart_lookback_days": Bounds(1, _MAX_DAYS, False),
+    "boot_headless_window_seconds": _seconds(),
+    # Task Scheduler repeats a trigger no faster than every minute and no
+    # slower than every 31 days.
+    "boot_holder_rearm_minutes": Bounds(1, 44_640, False),
+}
+
+
+def _range_text(bounds: Bounds) -> str:
+    if bounds.zero_ok and bounds.min == 1 and isinstance(bounds.min, int):
+        return f"between 0 and {bounds.max}"
+    span = f"between {bounds.min} and {bounds.max}"
+    return f"0, or {span}" if bounds.zero_ok else span
+
+
 class ConfigError(ValueError):
-    """A config override is invalid (unknown key or wrong value type)."""
+    """A config override is invalid (unknown key, wrong value type, or a
+    number outside the key's range)."""
 
 
 def load_toml_overrides(path: Path | str) -> dict[str, Any]:
@@ -564,12 +732,13 @@ def load_toml_overrides(path: Path | str) -> dict[str, Any]:
 
 def check_value(key: str, value: Any) -> None:
     """Raise ``ConfigError`` unless ``key`` is a known key and ``value`` has
-    the type of its default.
+    the type of its default and, for a number, sits inside ``BOUNDS[key]``.
 
-    The one type rule for every layer that carries config values (the
+    The one rule for every layer that carries config values (the
     ``config.toml`` overrides, and the crr-owned overlay in
     ``crr.core.config_overrides``), so a mistyped value fails loudly rather
-    than injecting e.g. a str where logic wants an int.
+    than injecting e.g. a str where logic wants an int, and a port of 0 or a
+    negative timeout is refused where it is typed, not where it breaks.
     """
     if key not in DEFAULTS:
         raise ConfigError(f"unknown config key(s): {[key]}")
@@ -583,6 +752,10 @@ def check_value(key: str, value: Any) -> None:
     # would put non-standard JSON (NaN, Infinity) in `--effective --json`.
     if isinstance(value, float) and not math.isfinite(value):
         raise ConfigError(f"config '{key}' must be a finite number, got {value!r}")
+    bounds = BOUNDS.get(key)
+    if bounds is not None and not (
+            bounds.min <= value <= bounds.max or (bounds.zero_ok and value == 0)):
+        raise ConfigError(f"config '{key}' must be {_range_text(bounds)}, got {value!r}")
     # Every list setting is a list of strings (all DEFAULTS lists are, and the
     # contracted `--effective --json` payload says so).
     if isinstance(value, list):
@@ -605,7 +778,7 @@ def parse_config_value(key: str, text: str) -> Any:
     bool: ``true|false|yes|no|on|off|1|0`` in any case. int: ``int(text)``
     (``5.0`` is refused, not truncated). float: ``float(text)`` (``nan`` and
     ``inf`` are refused). str: as given. list: JSON, a list of strings.
-    The result has passed ``check_value``.
+    The result has passed ``check_value``, so a number is inside its range.
     """
     if key not in DEFAULTS:
         raise ConfigError(f"unknown config key(s): {[key]}")
@@ -702,17 +875,26 @@ def _type_name(default: Any) -> str:
     return "str"
 
 
+def _range_payload(key: str) -> dict[str, Any] | None:
+    bounds = BOUNDS.get(key)
+    if bounds is None:
+        return None
+    return {"min": bounds.min, "max": bounds.max, "zero_ok": bounds.zero_ok}
+
+
 def effective_payload(
     config: Config, *, owned: Mapping[str, Any], degraded: bool
 ) -> dict[str, Any]:
-    """The `crr config --effective --json` body (``contracts`` v1).
+    """The `crr config --effective --json` body (``contracts`` v2).
 
     ``owned`` holds the values of the dashboard-owned keys that a dashboard
     store (settings.json, exclusions.json) overrides, already resolved by the
     caller: a key present in ``owned`` is reported with origin ``override``
     and that value; every other key is reported as ``config`` resolves it.
     ``degraded`` says some store could not be read, so some origin may be
-    wrong. Pure: it reads nothing.
+    wrong. Each numeric key carries its ``range`` (``BOUNDS``), so a consumer
+    can refuse a bad value before sending it; every other key has ``None``.
+    Pure: it reads nothing.
     """
     unknown = set(owned) - set(DEFAULTS)
     if unknown:
@@ -728,6 +910,7 @@ def effective_payload(
             "origin": origin,
             "type": _type_name(default),
             "apply": APPLY_RULES[key],
+            "range": _range_payload(key),
         }
     return {
         "contract": contracts.CONFIG_CONTRACT_VERSION,

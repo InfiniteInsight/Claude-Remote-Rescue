@@ -228,6 +228,25 @@ No tag or release has been cut yet. This section describes everything on
 - `crr doctor` reads `config_overrides.json` too, so its checks use the same
   settings the running services do. It reports how many settings override
   `config.toml`, or a warning when the file can't be read.
+- **Settings are range-checked, not only type-checked (#183).** Every
+  numeric setting now has a range (`BOUNDS` in `crr/core/config.py`, next to
+  the defaults), and a value outside it is refused wherever a wrong type
+  already was: `crr config set dashboard_port 0` exits 2 with
+  `config 'dashboard_port' must be between 1 and 65535, got 0` and writes
+  nothing; an out-of-range value in `config_overrides.json` is dropped on its
+  own; and one in `config.toml` sets the whole file aside with a warning
+  (`crr: ignoring bad config ...`), so every command and service keeps
+  running on the defaults, and `crr doctor` and
+  `crr config --effective --json` (`degraded`) say so. The ranges refuse what
+  cannot work (a port of 0 or 99999, a negative or zero timeout, a cap of 0),
+  not what is merely unusual, and 0 stays legal where it means something
+  (`recall_per_session_cap`, `recall_scan_byte_budget`,
+  `new_session_settle_seconds`, a grace or cooldown of 0, midnight for the
+  active hours). **If your `config.toml` holds a value that is now out of
+  range, crr ignores the whole file until you fix it; `crr doctor` names the
+  key.** `crr config --effective --json` reports each numeric key's `range`
+  (`min`, `max`, `zero_ok`; `null` for other keys), which makes it config
+  contract v2.
 
 ### Fixed
 

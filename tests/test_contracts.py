@@ -1155,25 +1155,56 @@ def test_a_v2_record_cannot_carry_the_v3_exited_reason():
 
 def _config_payload():
     return {
-        "contract": 1,
+        "contract": 2,
         "defaults_version": 29,
         "degraded": False,
         "keys": {
             "zombie_strikes": {"value": 7, "default": 5, "origin": "override",
-                               "type": "int", "apply": "restart-web"},
+                               "type": "int", "apply": "restart-web",
+                               "range": {"min": 1, "max": 100, "zero_ok": False}},
+            "recall_per_session_cap": {"value": 0, "default": 2, "origin": "override",
+                                       "type": "int", "apply": "restart-web",
+                                       "range": {"min": 1, "max": 100, "zero_ok": True}},
             "host_allowlist_extras": {"value": [], "default": [], "origin": "default",
-                                      "type": "list", "apply": "restart-web"},
+                                      "type": "list", "apply": "restart-web",
+                                      "range": None},
         },
     }
 
 
 def test_valid_config_payload_passes():
-    assert contracts.CONFIG_CONTRACT_VERSION == 1
+    # v2 (#183): each key carries its `range`.
+    assert contracts.CONFIG_CONTRACT_VERSION == 2
     contracts.validate_config_payload(_config_payload())
 
 
 @pytest.mark.parametrize("mutate", [
-    lambda p: p.update(contract=2),
+    lambda p: p["keys"]["zombie_strikes"].pop("range"),
+    lambda p: p["keys"]["zombie_strikes"].update(range=None),     # a number needs one
+    lambda p: p["keys"]["host_allowlist_extras"].update(         # nothing else has one
+        range={"min": 1, "max": 2, "zero_ok": False}),
+    lambda p: p["keys"]["zombie_strikes"].update(range=[1, 100]),
+    lambda p: p["keys"]["zombie_strikes"]["range"].pop("zero_ok"),
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(extra=1),
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(zero_ok=0),
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(min=1.0),   # the key's type
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(max=True),
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(min=0),     # zero is its own flag
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(min=200),   # min > max
+    lambda p: p["keys"]["zombie_strikes"].update(value=101),          # outside its range
+    lambda p: p["keys"]["zombie_strikes"].update(value=0),            # zero, not allowed
+    lambda p: p["keys"]["zombie_strikes"].update(default=-1),
+])
+def test_config_payload_range_violations_are_rejected(mutate):
+    payload = copy.deepcopy(_config_payload())
+    mutate(payload)
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_config_payload(payload)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda p: p.update(contract=1),
+    lambda p: p.update(contract=3),
     lambda p: p.update(degraded="no"),
     lambda p: p.update(defaults_version=True),
     lambda p: p.update(extra=1),
@@ -1200,7 +1231,8 @@ def test_config_payload_refuses_a_float_that_is_not_finite(bad):
     payload = copy.deepcopy(_config_payload())
     payload["keys"]["context_tight_fraction"] = {
         "value": 0.7, "default": 0.7, "origin": "default",
-        "type": "float", "apply": "restart-web"}
+        "type": "float", "apply": "restart-web",
+        "range": {"min": 0.01, "max": 100.0, "zero_ok": False}}
     contracts.validate_config_payload(payload)          # finite: fine
     for field in ("value", "default"):
         broken = copy.deepcopy(payload)

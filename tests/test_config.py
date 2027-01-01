@@ -473,10 +473,11 @@ def test_effective_payload_reports_value_default_origin_type_and_apply():
     keys = _payload(config)["keys"]
     assert keys["zombie_strikes"] == {
         "value": 7, "default": 5, "origin": "configured", "type": "int",
-        "apply": cfg.APPLY_RULES["zombie_strikes"]}
+        "apply": cfg.APPLY_RULES["zombie_strikes"],
+        "range": {"min": 1, "max": 2_147_483_647, "zero_ok": False}}
     assert keys["power_block"] == {
         "value": "sleep", "default": "off", "origin": "override", "type": "str",
-        "apply": "live"}
+        "apply": "live", "range": None}
     assert keys["close_grace_seconds"]["origin"] == "default"
     assert keys["close_grace_seconds"]["value"] == keys["close_grace_seconds"]["default"]
     assert keys["context_tight_fraction"]["type"] == "float"
@@ -555,3 +556,141 @@ def test_new_session_defaults_and_how_they_apply():
                 "new_session_settle_seconds"):
         # `crr web` reads them from the config it loads once.
         assert cfg.APPLY_RULES[key] == "restart-web"
+
+
+# --------------------------------------------------------------------------
+# Range checks (#183): a value of the right type can still be nonsense.
+# --------------------------------------------------------------------------
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+_NUMERIC_KEYS = sorted(k for k, v in cfg.DEFAULTS.items() if _is_number(v))
+
+
+def test_every_numeric_key_has_bounds_and_nothing_else_does():
+    # A new numeric DEFAULTS key with no BOUNDS entry fails here, so a setting
+    # can never reach `crr config set` or the tray without a range.
+    assert sorted(cfg.BOUNDS) == _NUMERIC_KEYS
+
+
+@pytest.mark.parametrize("key", _NUMERIC_KEYS)
+def test_bounds_are_well_formed_and_hold_the_default(key):
+    bounds = cfg.BOUNDS[key]
+    default = cfg.DEFAULTS[key]
+    # min and max have the key's own type, so the payload can declare them.
+    assert type(bounds.min) is type(default), key
+    assert type(bounds.max) is type(default), key
+    assert isinstance(bounds.zero_ok, bool), key
+    # `min` is the smallest accepted value other than 0; zero is its own flag.
+    assert 0 < bounds.min <= bounds.max, key
+    cfg.check_value(key, default)                 # every default is in range
+    cfg.check_value(key, bounds.min)
+    cfg.check_value(key, bounds.max)
+
+
+@pytest.mark.parametrize("key", _NUMERIC_KEYS)
+def test_no_setting_accepts_a_negative_or_a_value_past_its_max(key):
+    bounds = cfg.BOUNDS[key]
+    one = type(cfg.DEFAULTS[key])(1)
+    for bad in (-one, bounds.max + one):
+        with pytest.raises(cfg.ConfigError, match=key):
+            cfg.check_value(key, bad)
+    if bounds.zero_ok:
+        cfg.check_value(key, type(cfg.DEFAULTS[key])(0))
+    else:
+        with pytest.raises(cfg.ConfigError, match=key):
+            cfg.check_value(key, type(cfg.DEFAULTS[key])(0))
+
+
+@pytest.mark.parametrize("key,bad", [
+    ("dashboard_port", 0), ("dashboard_port", 65536), ("dashboard_port", 70000),
+    ("dashboard_port", 99999), ("dashboard_port", -1),
+    ("zombie_strikes", -1), ("zombie_strikes", 0),
+    ("archive_retention_days", -5),
+    ("watchdog_interval_seconds", 0),
+    ("logs_default_lines", 0), ("logs_default_lines", -5),
+    ("interop_timeout_seconds", 0), ("interop_timeout_seconds", -3),
+    ("diagnose_event_cap", 0), ("new_session_dir_cap", 0),
+    ("takeover_poll_seconds", 0.0), ("takeover_idle_seconds", -1.0),
+    ("context_tight_fraction", 0.0), ("context_bytes_per_token", 0),
+    ("harden_active_hours_start", 24), ("boot_holder_rearm_minutes", 0),
+    ("power_block_max_hours", 0), ("confirm_arm_seconds", 0),
+    ("last_prompt_display_cap", 0),
+])
+def test_check_value_refuses_a_value_that_cannot_work(key, bad):
+    with pytest.raises(cfg.ConfigError, match=key):
+        cfg.check_value(key, bad)
+    with pytest.raises(cfg.ConfigError):
+        cfg.Config({key: bad})
+    with pytest.raises(cfg.ConfigError):
+        cfg.Config(overlay={key: bad})
+
+
+@pytest.mark.parametrize("key,good", [
+    ("dashboard_port", 1), ("dashboard_port", 80), ("dashboard_port", 65535),
+    # 0 means something for these, so it stays legal:
+    ("recall_per_session_cap", 0),        # no per-session cap
+    ("recall_scan_byte_budget", 0),       # unlimited
+    ("recall_scan_byte_budget", 50 * 1024 ** 3),   # a byte count outgrows 32 bits
+    ("new_session_settle_seconds", 0.0),  # skip the settle check
+    ("new_session_suggest_cap", 0),       # offer no recent folders
+    ("takeover_max_wait_seconds", 0.0),   # take over only if idle right now
+    ("close_grace_seconds", 0),           # force at once
+    ("web_restart_seconds", 0),           # systemd restarts at once
+    ("bridge_kick_cooldown_seconds", 0),  # the attempt cap still bounds kicks
+    ("archive_retention_days", 0),        # keep no archive
+    ("harden_active_hours_start", 0),     # midnight
+    ("harden_active_hours_end", 23),
+    ("flash_ms", 0), ("filter_debounce_ms", 0), ("reload_delay_ms", 0),
+    ("context_compact_fraction", 1.5),    # the estimate is rough; past 1 is legal
+    ("interop_timeout_seconds", 600),     # generous, not advisory
+])
+def test_check_value_accepts_the_edges_and_the_meaningful_zeros(key, good):
+    cfg.check_value(key, good)
+    assert cfg.Config({key: good}).get(key) == good
+
+
+def test_a_range_error_says_what_is_allowed():
+    with pytest.raises(cfg.ConfigError) as exc:
+        cfg.check_value("dashboard_port", 0)
+    assert str(exc.value) == "config 'dashboard_port' must be between 1 and 65535, got 0"
+    # zero next to a whole-number range reads as one range
+    with pytest.raises(cfg.ConfigError, match="between 0 and 23, got 24"):
+        cfg.check_value("harden_active_hours_end", 24)
+    # zero apart from the range is named apart
+    with pytest.raises(cfg.ConfigError, match=r"must be 0, or between .* got -1\.0"):
+        cfg.check_value("new_session_settle_seconds", -1.0)
+
+
+def test_a_wrong_type_is_still_reported_as_a_type_error():
+    # The type rule runs first: "1" for a port is a type mistake, not a range.
+    with pytest.raises(cfg.ConfigError, match="must be int, got str"):
+        cfg.check_value("dashboard_port", "1")
+    with pytest.raises(cfg.ConfigError, match="must be int, got bool"):
+        cfg.check_value("dashboard_port", True)
+
+
+def test_parse_config_value_refuses_an_out_of_range_number():
+    for key, text in (("dashboard_port", "0"), ("dashboard_port", "99999"),
+                      ("logs_default_lines", "-5"), ("takeover_poll_seconds", "0")):
+        with pytest.raises(cfg.ConfigError, match=key):
+            cfg.parse_config_value(key, text)
+    assert cfg.parse_config_value("dashboard_port", "9000") == 9000
+
+
+def test_effective_payload_reports_each_numeric_keys_range():
+    from crr.core import contracts
+    payload = _payload()
+    contracts.validate_config_payload(payload)
+    keys = payload["keys"]
+    assert keys["dashboard_port"]["range"] == {"min": 1, "max": 65535, "zero_ok": False}
+    assert keys["recall_per_session_cap"]["range"]["zero_ok"] is True
+    assert isinstance(keys["takeover_poll_seconds"]["range"]["min"], float)
+    for key, fields in keys.items():
+        if key in cfg.BOUNDS:
+            b = cfg.BOUNDS[key]
+            assert fields["range"] == {"min": b.min, "max": b.max, "zero_ok": b.zero_ok}
+        else:
+            assert fields["range"] is None, key    # bool, str and list settings

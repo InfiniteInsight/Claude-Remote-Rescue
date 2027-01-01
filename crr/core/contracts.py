@@ -154,7 +154,12 @@ TUNNEL_PAYLOAD_CONTRACT_VERSION = 2
 # v1: brand new, no prior shape. `degraded` is part of the contract because a
 # store crr could not read means some `origin` may be wrong, and a consumer
 # that cannot see that would present a guess as the truth.
-CONFIG_CONTRACT_VERSION = 1
+# v2 (#183): each key gains `range`. A numeric key's is {min, max, zero_ok}:
+# a value is legal when min <= value <= max, or when it is 0 and zero_ok.
+# Every other key's is null. crr enforces the same ranges in config.toml, the
+# overlay and `crr config set`, so the tray can refuse a bad value before it
+# sends one. `value` and `default` must sit inside the range they travel with.
+CONFIG_CONTRACT_VERSION = 2
 # `crr service status --json` (#161) — what the Windows tray's Control tab and
 # its icon read: which of crr's three systemd user units are installed,
 # enabled and running, and where the dashboard answers.
@@ -806,7 +811,8 @@ QR_PAYLOAD_KEYS = (
 )
 
 CONFIG_PAYLOAD_KEYS = ("contract", "defaults_version", "keys", "degraded")
-CONFIG_KEY_FIELDS = ("value", "default", "origin", "type", "apply")
+CONFIG_KEY_FIELDS = ("value", "default", "origin", "type", "apply", "range")
+CONFIG_RANGE_FIELDS = ("min", "max", "zero_ok")
 # Where a value came from: the crr-owned overlay or a dashboard store
 # (override), the user's config.toml (configured), or the built-in (default).
 CONFIG_ORIGINS = ("default", "configured", "override")
@@ -993,11 +999,37 @@ def _config_value_type_name(value: Any, type_name: str) -> str:
     return type(value).__name__
 
 
+def _validate_config_range(fields: Mapping[str, Any], what: str) -> None:
+    """A numeric key declares a well-formed ``range`` that holds its own
+    ``value`` and ``default``; any other key declares none."""
+    type_name, rng = fields["type"], fields["range"]
+    if type_name not in ("int", "float"):
+        if rng is not None:
+            raise ContractError(f"{what} 'range' must be null for a {type_name} setting")
+        return
+    rng = _require_mapping(rng, f"{what} 'range'")
+    _require_exact_keys(rng, CONFIG_RANGE_FIELDS, f"{what} 'range'")
+    _require_type(rng["zero_ok"], bool, f"{what} 'range' 'zero_ok'")
+    for bound in ("min", "max"):
+        if not _config_value_matches(rng[bound], type_name):
+            raise ContractError(
+                f"{what} 'range' '{bound}' must be {type_name}, "
+                f"got {_config_value_type_name(rng[bound], type_name)}")
+    if not 0 < rng["min"] <= rng["max"]:
+        raise ContractError(
+            f"{what} 'range' must have 0 < min <= max, "
+            f"got min {rng['min']!r} and max {rng['max']!r}")
+    for field in ("value", "default"):
+        number = fields[field]
+        if not (rng["min"] <= number <= rng["max"] or (rng["zero_ok"] and number == 0)):
+            raise ContractError(f"{what} '{field}' {number!r} is outside its range")
+
+
 def validate_config_payload(payload: Any) -> None:
     """Raise ContractError unless ``payload`` is a valid `crr config
     --effective --json` body. Each key's ``value`` and ``default`` must have
     the key's declared ``type``, so a consumer can render the row from the
-    payload alone."""
+    payload alone; a numeric key's must also sit inside its ``range``."""
     payload = _require_mapping(payload, "config payload")
     _require_exact_keys(payload, CONFIG_PAYLOAD_KEYS, "config payload")
     _require_contract(payload, CONFIG_CONTRACT_VERSION, "config")
@@ -1017,6 +1049,7 @@ def validate_config_payload(payload: Any) -> None:
                 raise ContractError(
                     f"{what} '{field}' must be {expected}, "
                     f"got {_config_value_type_name(fields[field], fields['type'])}")
+        _validate_config_range(fields, what)
 
 
 def validate_service_payload(payload: Any) -> None:

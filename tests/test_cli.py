@@ -1418,6 +1418,31 @@ def test_set_bad_value_exits_2_with_a_message(tmp_path, monkeypatch, capsys):
     assert not (sd / "config_overrides.json").exists()
 
 
+@pytest.mark.parametrize("key,value", [
+    ("dashboard_port", "0"), ("dashboard_port", "99999"),
+    ("zombie_strikes", "-1"), ("watchdog_interval_seconds", "0"),
+    ("logs_default_lines", "-5"), ("takeover_poll_seconds", "0"),
+])
+def test_set_refuses_an_out_of_range_value_like_a_bad_type(
+        tmp_path, monkeypatch, capsys, key, value):
+    # #183: exit 2 with a message and nothing written, as for a wrong type.
+    sd = _config_sd(tmp_path, monkeypatch)
+    assert cli.main(["config", "set", "--", key, value]) == 2
+    cap = capsys.readouterr()
+    assert key in cap.err
+    assert "must be" in cap.err
+    assert "Traceback" not in cap.err
+    assert cap.out == ""
+    assert not (sd / "config_overrides.json").exists()
+
+
+def test_set_accepts_a_zero_that_means_off(tmp_path, monkeypatch, capsys):
+    sd = _config_sd(tmp_path, monkeypatch)
+    assert cli.main(["config", "set", "recall_per_session_cap", "0"]) == 0
+    assert json.loads((sd / "config_overrides.json").read_text())["values"] == {
+        "recall_per_session_cap": 0}
+
+
 def test_set_refuses_a_fixed_key(tmp_path, monkeypatch, capsys):
     sd = _config_sd(tmp_path, monkeypatch)
     for action in (["set", "reply_tail_lines", "10"], ["unset", "reply_tail_lines"]):
@@ -1681,6 +1706,61 @@ def test_a_bad_list_in_config_toml_does_not_crash_effective(tmp_path, monkeypatc
     payload = json.loads(cap.out)
     contracts.validate_config_payload(payload)
     assert payload["keys"]["host_allowlist_extras"]["origin"] == "default"
+
+
+@pytest.mark.parametrize("toml", [
+    "dashboard_port = 0\n",
+    "dashboard_port = 99999\n",
+    "logs_default_lines = -5\n",
+    "watchdog_interval_seconds = 0\n",
+])
+def test_an_out_of_range_value_in_config_toml_falls_back_like_a_bad_type(
+        tmp_path, monkeypatch, capsys, toml):
+    # #183: the same handling as a wrong-typed entry. The file is set aside
+    # with a warning, every command keeps running on the defaults, and the
+    # payload says it is degraded.
+    _config_sd(tmp_path, monkeypatch, toml=toml + "zombie_strikes = 4\n")
+    key = toml.split(" =")[0]
+    config = cli._load_config()                      # never raises
+    assert config.get(key) == cfg.DEFAULTS[key]
+    assert config.get("zombie_strikes") == cfg.DEFAULTS["zombie_strikes"]
+    cap = capsys.readouterr()
+    assert "ignoring bad config" in cap.err
+    assert key in cap.err and "must be" in cap.err
+    assert cli.main(["config", "--effective", "--json"]) == 0
+    cap = capsys.readouterr()
+    assert "Traceback" not in cap.err
+    payload = json.loads(cap.out)
+    contracts.validate_config_payload(payload)
+    assert payload["degraded"] is True
+    assert payload["keys"][key]["origin"] == "default"
+    assert payload["keys"][key]["value"] == cfg.DEFAULTS[key]
+
+
+def test_an_out_of_range_value_in_the_overlay_is_dropped_alone(
+        tmp_path, monkeypatch, capsys):
+    # The overlay drops bad values one at a time (as for a wrong type).
+    sd = _config_sd(tmp_path, monkeypatch, toml=None)
+    (sd / "config_overrides.json").write_text(
+        '{"v": 1, "values": {"dashboard_port": 0, "zombie_strikes": 7}}',
+        encoding="utf-8")
+    assert cli._load_config().get("dashboard_port") == cfg.DEFAULTS["dashboard_port"]
+    assert cli.main(["config", "--effective", "--json"]) == 0
+    cap = capsys.readouterr()
+    payload = json.loads(cap.out)
+    contracts.validate_config_payload(payload)
+    assert payload["keys"]["dashboard_port"]["origin"] == "default"
+    assert payload["keys"]["zombie_strikes"]["origin"] == "override"
+    assert "Traceback" not in cap.err
+
+
+def test_doctor_reports_an_out_of_range_config_toml_and_carries_on(
+        tmp_path, monkeypatch, capsys):
+    _config_sd(tmp_path, monkeypatch, toml="dashboard_port = 0\n")
+    cli.main(["doctor"])
+    cap = capsys.readouterr()
+    assert "dashboard_port" in cap.out and "between 1 and 65535" in cap.out
+    assert "Traceback" not in cap.err
 
 
 def _strict_json(text):
