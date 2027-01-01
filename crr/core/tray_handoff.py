@@ -419,9 +419,24 @@ class TraySpawner:
             self._queue.enqueue(request, now=request["created_at"],
                                 retention=retention_seconds(self._claim_timeout,
                                                             self._result_timeout))
-        except Exception as exc:  # unwritable state dir, unreadable queue, bad argv
-            # Nothing was queued, so nothing can have been claimed.
+        except contracts.ContractError as exc:
+            # Raised on the read or the validation, before any write (an
+            # unreadable queue, a request this build would not store):
+            # nothing was queued, so nothing can have been claimed.
             return f"could not queue the request for the tray app: {exc}"
+        except Exception as exc:  # an unwritable state dir, a failed lock
+            # A failed write does not prove the request never reached the
+            # file. Before the next tier may run it must be out of the app's
+            # reach, and only the queue's own atomic answer says that it is.
+            try:
+                state = self._queue.withdraw(request_id)
+            except Exception:
+                raise TabSpawnTimeout(0.0) from exc
+            if state in (MISSING, STATE_WITHDRAWN):
+                if state == STATE_WITHDRAWN:
+                    self._forget(request_id)
+                return f"could not queue the request for the tray app: {exc}"
+            # It was queued after all, and the app already has it.
         return self._await(request_id)
 
     def _await(self, request_id: str) -> str | None:

@@ -312,6 +312,7 @@ class _MemoryQueue:
         self.beat = None
         self.fail = set()
         self.enqueued = []
+        self.after_enqueue = None
 
     def _check(self, name):
         if name in self.fail:
@@ -326,6 +327,11 @@ class _MemoryQueue:
         self.requests = tray_handoff.enqueue(self.requests, request, now=now,
                                              retention=retention)
         self.enqueued.append(request["id"])
+        # A write that reached the file and still raised (a failure after
+        # the rename): the caller is told "failed" about a queued request.
+        self._check("enqueue-after-write")
+        if self.after_enqueue is not None:
+            self.after_enqueue()
 
     def get(self, request_id):
         self._check("get")
@@ -722,6 +728,79 @@ def test_a_queue_that_cannot_be_written_falls_through_before_anything_is_queued(
     assert len(fallback.calls) == 1
     assert "could not queue" in spawner.last_tray_note
     assert world.now == 1000.0
+
+
+def test_an_unreadable_queue_falls_through_without_touching_it():
+    # A ContractError is raised on the read or the validation, before any
+    # write: nothing was queued, and crr says so without a second attempt.
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+
+    def unreadable(request, *, now, retention):
+        raise contracts.ContractError("tray_queue.json: not JSON")
+
+    queue.enqueue = unreadable
+    queue.fail.add("withdraw")
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert len(fallback.calls) == 1
+    assert "could not queue" in spawner.last_tray_note
+
+
+def test_an_enqueue_that_failed_after_its_write_is_withdrawn_before_the_next_tier():
+    # "enqueue raised" does not prove the request is not in the file. Before
+    # crr opens the tab itself, the request must be out of the app's reach.
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    queue.fail.add("enqueue-after-write")
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert len(fallback.calls) == 1
+    assert "could not queue" in spawner.last_tray_note
+    # Nothing is left for the app to take.
+    assert world.app_polls() == []
+    assert [r["state"] for r in queue.requests] in ([], ["withdrawn"])
+
+
+def test_an_enqueue_that_failed_after_its_write_and_was_claimed_is_waited_for():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    queue.fail.add("enqueue-after-write")
+    # The app polls in the instant between the write and crr's second look.
+    original = queue.withdraw
+
+    polled = []
+
+    def claimed_first(request_id):
+        if not polled:
+            polled.append(world.app_polls())
+        return original(request_id)
+
+    queue.withdraw = claimed_first
+    world.at(1.0, lambda: world.app_reports(True))
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert fallback.calls == []
+    assert spawner.last_tier == tab_health.TIER_TRAY
+
+
+def test_an_enqueue_whose_fate_cannot_be_told_is_unknown_never_a_second_tab():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    queue.fail.update({"enqueue-after-write", "withdraw"})
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    with pytest.raises(TabSpawnTimeout):
+        spawner.open_tab(ARGV)
+    assert fallback.calls == []
+    assert spawner.last_tier == tab_health.TIER_TRAY
 
 
 def test_an_unreadable_heartbeat_is_not_alive():
