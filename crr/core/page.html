@@ -490,6 +490,101 @@
     background: #14301f; color: #7fe0a0; font-weight: 600;
   }
   #ns-start:hover { background: #1a3d28; }
+  /* Session view: one session's Chat and Terminal (crr.core.chat /
+     crr.core.pane). Its own ids, like the folder picker. A centred box on a
+     desktop; the whole screen on a phone, where every row counts. */
+  #sv-modal {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 100;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  #sv-modal.open { display: flex; }
+  #sv-box {
+    background: #12161d; border: 1px solid #2f3745; border-radius: 12px;
+    width: min(900px, 100%); height: min(92vh, 1000px); display: flex; flex-direction: column;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.6); overflow: hidden;
+  }
+  #sv-head { padding: 10px 16px; border-bottom: 1px solid #262b36; display: flex; gap: 10px; align-items: center; }
+  #sv-heading { flex: 1; min-width: 0; }
+  #sv-title { font-size: 14px; margin: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #sv-sub { font-family: ui-monospace, monospace; font-size: 11px; color: #8a93a2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #sv-close { font-size: 16px; line-height: 1; padding: 4px 10px; }
+  #sv-tabs { display: flex; gap: 4px; padding: 6px 16px 0; border-bottom: 1px solid #262b36; }
+  #sv-tabs button {
+    border: none; border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0;
+    background: none; font-size: 13px; padding: 8px 14px; color: #8a93a2;
+  }
+  #sv-tabs button[aria-selected="true"] { color: #e6e6e6; border-bottom-color: #9fb0f5; }
+  #sv-status { padding: 8px 16px 0; font-size: 12px; color: #8a93a2; }
+  /* overscroll-behavior: reaching the end of the conversation must not
+     start scrolling the card list behind the view. */
+  #sv-chat { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 16px; overscroll-behavior: contain; }
+  #sv-earlier { display: block; margin: 0 auto 10px; }
+  #sv-start { text-align: center; font-size: 11px; color: #6b7280; margin: 0 0 10px; }
+  #sv-chat-list { display: flex; flex-direction: column; gap: 8px; }
+  .sv-msg {
+    max-width: 88%; padding: 8px 12px; border-radius: 12px; font-size: 14px;
+    line-height: 1.45; overflow-wrap: anywhere; min-width: 0;
+  }
+  .sv-user { align-self: flex-end; background: #1b2c4a; border-bottom-right-radius: 4px; }
+  .sv-assistant { align-self: flex-start; background: #1c222c; border-bottom-left-radius: 4px; }
+  .sv-tool {
+    align-self: flex-start; max-width: 100%; padding: 3px 10px; border-radius: 6px;
+    border: 1px dashed #2f3745; color: #8a93a2;
+    font-family: ui-monospace, monospace; font-size: 12px;
+  }
+  .sv-tool-name { color: #aeb6c2; }
+  .sv-tool-what::before { content: " \00b7  "; color: #6b7280; }
+  .sv-meta { font-size: 11px; color: #6b7280; margin-bottom: 2px; }
+  .sv-user .sv-meta { color: #7f93b8; }
+  .sv-text { white-space: pre-wrap; }
+  .sv-code {
+    margin: 6px 0; padding: 8px 10px; background: #0b0d11; border-radius: 6px;
+    font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.4;
+    white-space: pre; overflow-x: auto; max-width: 100%;
+  }
+  .sv-cut { margin-top: 4px; font-size: 11px; color: #e0a53b; }
+  #sv-newer { align-self: center; margin: 6px 0 0; color: #9fb0f5; }
+  #sv-term { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #sv-term-note { padding: 6px 16px; font-size: 11px; color: #8a93a2; font-family: ui-monospace, monospace; }
+  /* Scrolls both ways: a pane is as wide as its terminal, and wrapping its
+     lines would break every box and table a TUI draws. */
+  #sv-pane {
+    flex: 1; min-height: 0; margin: 0; padding: 10px 12px; overflow: auto;
+    overscroll-behavior: contain; background: #0b0d11; color: #d5dbe5; white-space: pre;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px; line-height: 1.35;
+  }
+  /* Nothing read (a session outside tmux, or a blank screen): say so,
+     rather than show an unexplained black box. The text is the page's own. */
+  #sv-pane:empty::before { content: "No terminal text to show."; color: #6b7280; font-family: system-ui, -apple-system, sans-serif; }
+  #sv-error { padding: 8px 16px 0; color: #f08b8b; font-size: 12px; }
+  #sv-sent { padding: 8px 16px 0; color: #7fe0a0; font-size: 12px; }
+  #sv-gate {
+    padding: 10px 16px; border-top: 1px solid #262b36; color: #e0a53b; font-size: 13px;
+    line-height: 1.4; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  }
+  #sv-gate-text { flex: 1 1 220px; min-width: 0; }
+  #sv-compose { padding: 10px 16px; border-top: 1px solid #262b36; display: flex; gap: 8px; align-items: flex-end; }
+  #sv-text, #sv-line {
+    flex: 1; min-width: 0; font: inherit; font-size: 14px; padding: 8px 10px;
+    border-radius: 6px; border: 1px solid #2f3745; background: #1c222c; color: #e6e6e6;
+  }
+  #sv-text { resize: vertical; min-height: 44px; max-height: 40vh; }
+  #sv-line { font-family: ui-monospace, monospace; font-size: 13px; }
+  #sv-send { font-size: 13px; padding: 10px 16px; border: 1px solid #2c5a3a; background: #14301f; color: #7fe0a0; font-weight: 600; }
+  #sv-send:hover { background: #1a3d28; }
+  #sv-termbar { padding: 10px 16px; border-top: 1px solid #262b36; }
+  #sv-linebar { display: flex; gap: 8px; align-items: center; }
+  #sv-keys { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  #sv-keys button { padding: 8px 10px; font-family: ui-monospace, monospace; }
+  .sv-open { color: #9fb0f5; }
+  @media (max-width: 640px) {
+    #sv-modal { padding: 0; }
+    #sv-box { width: 100%; height: 100%; border: none; border-radius: 0; }
+    /* Below 16px, iOS zooms the page when a field takes focus. */
+    #sv-text, #sv-line { font-size: 16px; }
+    #sv-pane { font-size: 11px; }
+  }
   /* Disable login: the passphrase dialog (#186). It opens from a button
      inside Settings, so it sits one layer above the other modals. */
   #login-disable-modal {
@@ -719,6 +814,49 @@
     </div>
   </div>
 </div>
+<div id="sv-modal" role="dialog" aria-modal="true" aria-labelledby="sv-title">
+  <div id="sv-box">
+    <div id="sv-head">
+      <div id="sv-heading">
+        <h2 id="sv-title">Session</h2>
+        <div id="sv-sub"></div>
+      </div>
+      <button id="sv-close" type="button" title="Close" aria-label="Close">&times;</button>
+    </div>
+    <div id="sv-tabs" role="tablist" aria-label="Session views">
+      <button id="sv-tab-chat" type="button" role="tab" aria-selected="true" aria-controls="sv-chat" title="The conversation, from the session's transcript">Chat</button>
+      <button id="sv-tab-term" type="button" role="tab" aria-selected="false" aria-controls="sv-term" title="What is on the session's terminal right now">Terminal</button>
+    </div>
+    <div id="sv-status" role="status" hidden></div>
+    <div id="sv-chat" role="tabpanel" aria-labelledby="sv-tab-chat">
+      <button id="sv-earlier" type="button" title="Load the messages before these" hidden>Load earlier</button>
+      <div id="sv-start" hidden>Start of the conversation</div>
+      <div id="sv-chat-list"></div>
+    </div>
+    <div id="sv-term" role="tabpanel" aria-labelledby="sv-tab-term" hidden>
+      <div id="sv-term-note" hidden></div>
+      <pre id="sv-pane" tabindex="0" aria-label="Terminal text"></pre>
+    </div>
+    <button id="sv-newer" type="button" title="Jump to the newest message" hidden>New messages &darr;</button>
+    <div id="sv-error" role="alert" hidden></div>
+    <div id="sv-sent" hidden></div>
+    <div id="sv-gate" hidden>
+      <span id="sv-gate-text"></span>
+      <button id="sv-gate-settings" type="button" title="Close this view and open Settings, where the dashboard login is set" hidden>Open Settings</button>
+    </div>
+    <div id="sv-compose" hidden>
+      <textarea id="sv-text" rows="2" autocomplete="off" autocapitalize="sentences" spellcheck="true" placeholder="Message this session" aria-label="Message" disabled></textarea>
+      <button id="sv-send" type="button" title="Type the message into the session and press Enter (Ctrl+Enter)" disabled>Send</button>
+    </div>
+    <div id="sv-termbar" hidden>
+      <div id="sv-linebar">
+        <input id="sv-line" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Type into the terminal (no Enter)" aria-label="Text to type into the terminal, without pressing Enter" disabled>
+        <button id="sv-type" type="button" title="Type this text into the terminal, exactly as written. It does not press Enter: use the Enter key below." disabled>Type</button>
+      </div>
+      <div id="sv-keys" role="group" aria-label="Keys to press in the terminal"></div>
+    </div>
+  </div>
+</div>
 <div id="login-disable-modal" role="dialog" aria-modal="true" aria-label="Disable dashboard login">
   <div id="login-disable-box">
     <div id="login-disable-head">
@@ -768,6 +906,10 @@ var RELOAD_DELAY_MS = @RELOAD_DELAY_MS@;
 var DIAG_ERR_CAP = @DIAG_ERR_CAP@;
 var FILTER_DEBOUNCE_MS = @FILTER_DEBOUNCE_MS@;
 var REAUTH_SUCCESS_MS = @REAUTH_SUCCESS_MS@;
+// The Chat and Terminal views: whether this machine serves them at all
+// (session_view), and how often an open view reads again.
+var SESSION_VIEW = @SESSION_VIEW@;
+var SESSION_VIEW_POLL_MS = @SESSION_VIEW_POLL_MS@;
 
 function el(tag, cls) { var e = document.createElement(tag); if (cls) e.className = cls; return e; }
 
@@ -795,6 +937,7 @@ var BUTTON_HELP = {
   "Untrack": "Hand this session back to you: attach its tmux session in a visible tab, archive it, and stop tracking it.",
   "Un-tmux": "Kill the tmux wrapper and relaunch `claude --resume` directly in a visible tab, with no tmux underneath.",
   "Search": "Search THIS session's transcript for earlier conversation, using the text in the search box above.",
+  "Chat": "Open this session: read its conversation and its terminal, and (with the dashboard login on) type into it.",
   "Retrack": "Put this recently-untracked session back under crr's management.",
   "Adopt": "Track this conversation as recoverable. It does NOT attach to a running process — if the session is still alive elsewhere, crr leaves it alone while it can see that process, and Reopen would start a second copy.",
   "Take over": "Stop the live claude for this conversation first (only at a safe turn boundary), then keep it under crr — so no second copy runs.",
@@ -1352,6 +1495,12 @@ function renderCard(s, uncertain, groupColor, latest) {
       addBtn("Un-tmux", "untmux", true, true);
     }
   }
+  // The Chat and Terminal views of this session. Every state gets it: a
+  // crashed session still has a conversation to read. Not drawn at all when
+  // the machine has the views turned off (session_view = false).
+  if (SESSION_VIEW) {
+    actions.appendChild(viewBtnFor(s));
+  }
   // Read-only transcript search scoped to THIS session (GET /api/recall, not
   // an action) — available in every state, uses the shared search box's text.
   actions.appendChild(searchBtnFor(s));
@@ -1418,6 +1567,17 @@ function searchBtnFor(s) {
   b.textContent = "Search";
   b.title = BUTTON_HELP["Search"];
   b.addEventListener("click", function () { runRecall(s.session_id); });
+  return b;
+}
+// Opens the session view. `data-sv-pid` is how the view finds this button
+// again to hand focus back: cards are rebuilt on every poll, so the element
+// that was clicked is gone by the time the view closes.
+function viewBtnFor(s) {
+  var b = el("button", "sv-open");
+  b.textContent = "Chat";
+  b.title = BUTTON_HELP["Chat"];
+  b.setAttribute("data-sv-pid", String(s.pid));
+  b.addEventListener("click", function () { openSessionView(s); });
   return b;
 }
 function noticeKind(j) { return j.ok ? (j.degraded ? "warn" : "ok") : "error"; }
@@ -2077,6 +2237,8 @@ function render(payload) {
   if (payload) renderAuthBadge(payload);
   if (payload) renderAwakeBadge(payload);
   if (payload) renderLoginSection(payload);
+  // A view whose session ended looks for the conversation under a new pid.
+  if (payload) svSessionsUpdated();
   var total = lastSessions;
   renderFilterCounts();
   var visible = total.filter(passesFilter);
@@ -3085,6 +3247,675 @@ lpWire(document.getElementById("awakeBadge"));
 document.getElementById("filter").addEventListener("change", function () { filterKey = this.value; render(null); });
 document.getElementById("sort").addEventListener("change", function () { sortKey = this.value; render(null); });
 document.getElementById("group").addEventListener("change", function () { groupKey = this.value; render(null); });
+
+// --- Session view: Chat and Terminal ---------------------------------------
+// One session, read two ways. Chat is its conversation, paged out of the
+// transcript by cursor (GET /api/chat); Terminal is the text on its tmux
+// pane (GET /api/pane). Typing is POST /api/pane-input, and the page offers
+// it only while the last answer it was given says both that the pane is
+// `ok` and that `input` is `allowed`. The server checks both again on every
+// send, so this gate is what the user sees, not what protects the session.
+//
+// Everything drawn here is untrusted: transcript text, pane text, tool
+// names, and the server's own reasons. textContent in every branch. Nothing
+// in this section turns data into markup, a link target or a style.
+//
+// Reads happen only while the view is open and the tab is showing, one at a
+// time, SESSION_VIEW_POLL_MS after the last answer. They are the view's own:
+// the /api/sessions poll neither waits on them nor carries them.
+var SV_ROLE_CLASS = { user: "sv-user", assistant: "sv-assistant", tool: "sv-tool" };
+var SV_ROLE_LABEL = { user: "you", assistant: "claude" };
+// How far above the end still counts as "reading the bottom", in px: a
+// half-scrolled last line or a rounded sub-pixel must not unpin the reader.
+var SV_BOTTOM_SLACK_PX = 24;
+
+var svState = {
+  open: false,
+  gen: 0,          // bumped on open, close and a move to another pid: an answer from before is dropped
+  req: 0,          // numbers the poll reads: only the newest one schedules the next
+  timer: null,
+  pid: null,       // the journal entry being read
+  openerPid: null, // the card it was opened from (where focus goes back)
+  sid: null,       // the conversation the view was opened on; sent with every input
+  tab: "chat",
+  tabChosen: false,
+  cursor: null,    // /api/chat: where the next forward read continues
+  earlier: null,   // /api/chat: where the next backward read continues; null = none
+  chatLoaded: false,
+  gate: null,      // { pane, paneDetail, input, inputDetail } from the last answer
+  halt: null,      // "ended" | "off" | "refused": no more reads
+  haltText: "",
+  gone: {},        // pids that answered `gone`; never followed again
+  sending: false,
+  sendSeq: 0,      // numbers the sends: only the newest one clears `sending`
+  paneText: null,
+  keysSig: null,
+  // Is the reader at the end of each scroller? Kept from their own scrolling
+  // (the scroll listeners below), so it is still right after the layout
+  // under a scroller changes and its last lines slide out of view.
+  chatPin: true,
+  panePin: true
+};
+
+function svEl(id) { return document.getElementById(id); }
+function svAtBottom(box) {
+  return box.scrollHeight - box.scrollTop - box.clientHeight <= SV_BOTTOM_SLACK_PX;
+}
+function svToBottom(box) { box.scrollTop = box.scrollHeight; }
+// Put a reader who was at the end back at the end. Called after anything
+// that adds text or changes the rows under the scrollers (a reason, an
+// error, the composer appearing): each of those moves where "the end" is.
+function svPin() {
+  if (svState.chatPin) svToBottom(svEl("sv-chat"));
+  if (svState.panePin) svToBottom(svEl("sv-pane"));
+}
+function svShow(id, text) {
+  var e = svEl(id);
+  e.textContent = text || "";
+  e.hidden = !text;
+  svPin();
+}
+function svStatus(text) { svShow("sv-status", text); }
+function svError(text) { svShow("sv-error", text); }
+
+// May the page offer typing right now? Only on an answer that said so.
+function svCan() {
+  var g = svState.gate;
+  return svState.open && !svState.halt && !!g && g.pane === "ok" && g.input === "allowed";
+}
+
+// The composer, the input line and the keys: shown and enabled only when
+// typing is allowed; otherwise the reason takes their place.
+function svRenderGate() {
+  var g = svState.gate;
+  var can = svCan();
+  var why = "";
+  if (svState.halt) {
+    why = svState.haltText;
+  } else if (g && g.pane !== "ok") {
+    why = g.paneDetail || "This session's terminal cannot be used right now.";
+  } else if (g && g.input !== "allowed") {
+    why = g.inputDetail || "Typing into sessions is not available.";
+  }
+  svEl("sv-gate-text").textContent = why;
+  svEl("sv-gate").hidden = !why;
+  // The login is the one reason the user can fix from this page.
+  svEl("sv-gate-settings").hidden =
+    !(!svState.halt && g && g.pane === "ok" && g.input === "login-required");
+  svEl("sv-compose").hidden = !can || svState.tab !== "chat";
+  svEl("sv-termbar").hidden = !can || svState.tab !== "term";
+  svEl("sv-text").disabled = !can;
+  svEl("sv-line").disabled = !can;
+  // While a send is out the buttons wait; the fields stay usable, so a
+  // phone keyboard is not dismissed under the user's thumbs.
+  var wait = !can || svState.sending;
+  svEl("sv-send").disabled = wait;
+  svEl("sv-type").disabled = wait;
+  var keys = svEl("sv-keys").getElementsByTagName("button");
+  for (var i = 0; i < keys.length; i++) { keys[i].disabled = wait; }
+  svPin();
+}
+
+function svSetGate(paneState, paneDetail, input, inputDetail) {
+  svState.gate = { pane: paneState, paneDetail: paneDetail, input: input, inputDetail: inputDetail };
+  svRenderGate();
+}
+
+// Stop reading, and say why where the composer would be.
+function svHalt(kind, text) {
+  svState.halt = kind;
+  svState.haltText = text;
+  clearTimeout(svState.timer);
+  svState.timer = null;
+  svRenderGate();
+}
+
+function svHeading(s) {
+  svEl("sv-title").textContent = s.title || s.slug || s.cwd || "Session";
+  svEl("sv-sub").textContent =
+    "pid " + s.pid + " \u00b7 sid " + (s.sid8 || "") + (s.cwd ? " \u00b7 " + s.cwd : "");
+}
+
+// --- following a conversation whose entry went away -------------------------
+// `gone` means this pid no longer has a pane (or an entry at all). The
+// conversation may live on under another pid — a revive starts a new claude —
+// so look for its session id in the sessions the page already holds. A pid
+// that answered `gone` is never tried again, so this cannot go in circles.
+function svResolve() {
+  var best = null;
+  lastSessions.forEach(function (s) {
+    if (s.session_id !== svState.sid || svState.gone[s.pid]) return;
+    if (!best || (s.tmux_session && !best.tmux_session)) best = s;
+  });
+  return best;
+}
+
+function svFollow(s) {
+  svState.gen++;
+  svState.pid = s.pid;
+  svState.halt = null;
+  svState.haltText = "";
+  svState.gate = null;
+  svState.paneText = null;
+  svHeading(s);
+  svRenderGate();
+  svPoll();
+}
+
+function svGone(detail) {
+  svState.gone[svState.pid] = true;
+  var next = svResolve();
+  if (next) { svFollow(next); return; }
+  // Reopen is only advice while the conversation still has a card.
+  var hasCard = lastSessions.some(function (s) { return s.session_id === svState.sid; });
+  svHalt("ended", "This session has ended" + (detail ? " (" + detail + ")." : ".") +
+                  (hasCard ? " Reopen it from its card to carry on." : ""));
+}
+
+// Called with every /api/sessions payload: an ended view picks its
+// conversation up again when a new entry for it appears.
+function svSessionsUpdated() {
+  if (!svState.open || svState.halt !== "ended") return;
+  var next = svResolve();
+  if (next) svFollow(next);
+}
+
+// True when the answer is about a different conversation than the one this
+// view was opened on (the pid was reused). Nothing from it is shown.
+function svMoved(sessionId) {
+  if (!sessionId || !svState.sid) return false;
+  if (String(sessionId).toLowerCase() === String(svState.sid).toLowerCase()) return false;
+  svGone("session " + svState.pid + " now holds a different conversation");
+  return true;
+}
+
+// --- reading ----------------------------------------------------------------
+// One of the view's two GETs. Resolves to the payload, or to null when the
+// answer was dealt with here: signed out, switched off, refused, failed.
+function svGet(url, gen) {
+  return fetch(url, { headers: { "Accept": "application/json" } }).then(function (r) {
+    // Signed out (the login was enabled, or the cookie expired): the same
+    // answer the sessions poll gives — reload, which serves the login page.
+    if (r.status === 401) { location.reload(); return null; }
+    if (r.ok) return r.json();
+    return r.text().then(function (text) {
+      if (gen !== svState.gen) return null;
+      if (r.status === 404) {
+        // No such endpoint: the views are off on this machine.
+        svHalt("off", "The Chat and Terminal views are turned off on this machine " +
+                      "(session_view = false in crr's config).");
+      } else if (r.status === 400 || r.status === 403) {
+        // An answer, not a blip: asking again would get the same one.
+        svHalt("refused", "The dashboard refused this view: " + (text || ("error " + r.status)));
+      } else {
+        svStatus("The dashboard answered with an error (" + r.status + "). Trying again.");
+      }
+      return null;
+    });
+  }, function () {
+    if (gen === svState.gen) svStatus("Could not reach the dashboard. Trying again.");
+    return null;
+  });
+}
+
+function svTime(iso) {
+  if (!iso) return "";
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+// A message's text, as text. Newlines are kept (CSS pre-wrap). A ``` fence
+// becomes a <pre> so code keeps its columns; the fence lines themselves are
+// dropped. This is line splitting, not markdown: every node is made with
+// createElement and filled with textContent.
+function svFillText(parent, text) {
+  var buf = [], inFence = false;
+  function flush() {
+    while (!inFence && buf.length && !buf[0].trim()) buf.shift();
+    while (!inFence && buf.length && !buf[buf.length - 1].trim()) buf.pop();
+    if (buf.length) {
+      var node = el(inFence ? "pre" : "div", inFence ? "sv-code" : "sv-text");
+      node.textContent = buf.join("\n");
+      parent.appendChild(node);
+    }
+    buf = [];
+  }
+  String(text).split("\n").forEach(function (line) {
+    if (/^\s*```/.test(line)) { flush(); inFence = !inFence; return; }
+    buf.push(line);
+  });
+  flush();   // a fence left open still shows its lines, as code
+}
+
+function svMessage(m) {
+  var role = Object.prototype.hasOwnProperty.call(SV_ROLE_CLASS, m.role) ? m.role : "assistant";
+  var node = el("div", "sv-msg " + SV_ROLE_CLASS[role]);
+  var when = svTime(m.timestamp);
+  if (role === "tool") {
+    // A tool call is a one-line marker: its name and what it was asked.
+    var name = el("span", "sv-tool-name");
+    name.textContent = m.tool || "tool";
+    node.appendChild(name);
+    if (m.text) {
+      var what = el("span", "sv-tool-what");
+      what.textContent = m.text;
+      node.appendChild(what);
+    }
+  } else {
+    var meta = el("div", "sv-meta");
+    meta.textContent = SV_ROLE_LABEL[role] + (when ? " \u00b7 " + when : "");
+    node.appendChild(meta);
+    svFillText(node, m.text);
+  }
+  if (m.truncated) {
+    var cut = el("div", "sv-cut");
+    cut.textContent = "(cut here: the rest of this message is in the session itself)";
+    node.appendChild(cut);
+  }
+  if (when) node.title = when;
+  return node;
+}
+
+// One /api/chat answer. `kind` is "newer" (the poll, and the first read) or
+// "before" (Load earlier); `sent` is the cursor that read was made with.
+// Returns true when the server has more waiting and wants to be asked again
+// at once.
+function svApplyChat(p, kind, sent) {
+  if (svMoved(p.session_id)) return false;
+  var list = svEl("sv-chat-list"), box = svEl("sv-chat");
+  var first = !svState.chatLoaded;
+  var messages = p.messages || [];
+  if (kind === "before" && !(p.state === "ok" && p.reset)) {
+    // Load earlier. It only ever adds to the top: an answer that could not
+    // give an older page says why and leaves what is shown alone. (Whether
+    // the session can still be typed into is the poll's business.)
+    if (p.state !== "ok") { svStatus(p.detail); return false; }
+    var height = box.scrollHeight;
+    var frag = document.createDocumentFragment();
+    messages.forEach(function (m) { frag.appendChild(svMessage(m)); });
+    list.insertBefore(frag, list.firstChild);
+    box.scrollTop += box.scrollHeight - height;   // the reader's place is kept
+    // `cursor` is null on an older page: the forward one is left as it is.
+    svState.earlier = p.earlier;                  // null here = the start was reached
+    svEl("sv-earlier").hidden = !svState.earlier;
+    svEl("sv-start").hidden = !!svState.earlier || !list.firstChild;
+    return false;
+  }
+  // The newest page: a first read, or the server's answer to a cursor it
+  // could not use (`reset`), which replaces whatever is shown.
+  var tail = p.state === "ok" && (p.reset || sent === null);
+  if (p.reset || tail) {
+    // Drop what is shown: it is replaced, or no longer this conversation.
+    list.textContent = "";
+    svState.cursor = null;
+    svState.earlier = null;
+  }
+  if (p.state === "ok") {
+    messages.forEach(function (m) { list.appendChild(svMessage(m)); });
+    if (p.cursor) svState.cursor = p.cursor;
+    // `earlier` is null on a forward page and means nothing there: it is
+    // kept from the page that carries it.
+    if (tail) svState.earlier = p.earlier;
+    svState.chatLoaded = true;
+  }
+  svEl("sv-earlier").hidden = !svState.earlier;
+  svEl("sv-start").hidden = !(svState.chatLoaded && !svState.earlier && !!list.firstChild);
+  if (p.state !== "ok") {
+    svStatus(p.detail);
+  } else {
+    svStatus(list.firstChild ? "" : "No messages in this conversation yet.");
+  }
+  if (tail) {
+    svState.chatPin = true;       // a fresh page is read from its end
+    svEl("sv-newer").hidden = true;
+  } else if (messages.length && !svState.chatPin) {
+    // The conversation is followed only for a reader who is at its end;
+    // one who scrolled up is left there and told.
+    svEl("sv-newer").hidden = false;
+  }
+  svSetGate(p.pane, p.pane_detail, p.input, p.input_detail);   // ends with svPin()
+
+  if (p.state === "gone") { svGone(p.detail); return false; }
+  if (p.pane === "gone") { svGone(p.pane_detail); return false; }
+  // A session with no conversation yet (a new one, waiting at a prompt) has
+  // only its terminal to show — unless the user already picked a tab.
+  if (first && !svState.tabChosen && p.state === "no-transcript" && p.pane === "ok") {
+    svSelectTab("term", false);
+    svStatus("No conversation yet. Showing the terminal.");
+    return false;
+  }
+  // Ask again at once only if this read moved forward: a server that says
+  // `more` without advancing must not turn the poll into a busy loop.
+  return p.state === "ok" && p.more === true && svState.cursor !== sent;
+}
+
+function svLoadChat(kind) {
+  var gen = svState.gen;
+  var sent = kind === "before" ? svState.earlier : svState.cursor;
+  var url = "/api/chat?pid=" + encodeURIComponent(svState.pid);
+  if (sent) url += (kind === "before" ? "&before=" : "&after=") + encodeURIComponent(sent);
+  return svGet(url, gen).then(function (p) {
+    if (!p || gen !== svState.gen) return false;
+    // Two reads from the same place must not both land: the second would
+    // show the same messages twice.
+    if (sent !== (kind === "before" ? svState.earlier : svState.cursor)) return false;
+    return svApplyChat(p, kind, sent);
+  });
+}
+
+// The key row is whatever the server says the keys are, in its order. The
+// page keeps no list of its own; an unchanged list leaves the buttons (and
+// the focus on one of them) alone.
+function svRenderKeys(keys) {
+  var sig = JSON.stringify(keys);
+  if (sig === svState.keysSig) return;
+  svState.keysSig = sig;
+  var row = svEl("sv-keys");
+  row.textContent = "";
+  keys.forEach(function (name) {
+    if (typeof name !== "string") return;
+    var b = el("button", "sv-key");
+    b.type = "button";
+    b.textContent = name;
+    b.title = "Press " + name + " in the terminal";
+    b.addEventListener("click", function () { svSend({ key: name }, null); });
+    row.appendChild(b);
+  });
+}
+
+function svApplyPane(p) {
+  if (svMoved(p.session_id)) return false;
+  var pre = svEl("sv-pane");
+  // Only an `ok` read replaces the text. "Could not tell" is not "empty":
+  // what was last read stays on screen and the reason is shown below it.
+  if (p.state === "ok" && p.text !== svState.paneText) {
+    if (svState.paneText === null) svState.panePin = true;   // first read: its end
+    pre.textContent = p.text;
+    svState.paneText = p.text;
+  }
+  var notes = [];
+  if (p.cols && p.rows) notes.push(p.cols + "\u00d7" + p.rows);
+  if (p.truncated) notes.push("newest lines only: older output is not shown");
+  if (p.state !== "ok" && svState.paneText !== null) notes.push("not refreshed");
+  svShow("sv-term-note", notes.join(" \u00b7 "));
+  svRenderKeys(Array.isArray(p.keys) ? p.keys : []);
+  svSetGate(p.state, p.detail, p.input, p.input_detail);   // ends with svPin()
+  if (p.state === "gone") svGone(p.detail);
+  return false;
+}
+
+function svLoadPane() {
+  var gen = svState.gen;
+  return svGet("/api/pane?pid=" + encodeURIComponent(svState.pid), gen).then(function (p) {
+    if (!p || gen !== svState.gen) return false;
+    return svApplyPane(p);
+  });
+}
+
+// --- the poll ---------------------------------------------------------------
+function svIdle() { return !svState.open || !!svState.halt || document.hidden; }
+
+function svSchedule() {
+  clearTimeout(svState.timer);
+  svState.timer = null;
+  if (svIdle()) return;
+  svState.timer = setTimeout(svPoll, SESSION_VIEW_POLL_MS);
+}
+
+// Read the tab that is showing, then schedule the next read — after the
+// answer, so a slow server is never sent a second request on top of the
+// first by the timer. Also called directly for "read now" (a tab switch, a
+// send, the browser tab showing again): that read takes over the schedule.
+function svPoll() {
+  clearTimeout(svState.timer);
+  svState.timer = null;
+  if (svIdle()) return;
+  var req = ++svState.req;
+  var read = svState.tab === "term" ? svLoadPane() : svLoadChat("newer");
+  read.then(function (again) { return again; }, function () {
+    svStatus("The dashboard's answer could not be read. Trying again.");
+    return false;
+  }).then(function (again) {
+    if (req !== svState.req) return;   // a newer read took over the schedule
+    if (again === true) { svPoll(); } else { svSchedule(); }
+  });
+}
+
+// --- typing -----------------------------------------------------------------
+// What to say for an answer that was not "sent". 409 and 403 carry the
+// server's own reason in the action envelope; 400 and 415 are plain text.
+function svSendProblem(status, message) {
+  if (status === 409 || status === 403) return message || "Not sent.";
+  if (status === 503) {
+    return "Not sent: typing is unavailable because the Chat and Terminal views are " +
+           "turned off on this machine (session_view = false in crr's config).";
+  }
+  if (status === 400 || status === 415) return "Not sent: " + (message || "the request was refused");
+  return "Not sent (error " + status + ")" + (message ? ": " + message : ".");
+}
+
+// POST /api/pane-input. `body` is {text}, {key} or both; the pid and the
+// session id the view was opened on are added here, always. The sid is a
+// check, not a target: the server refuses if the pid now holds another
+// conversation.
+function svSend(body, onOk) {
+  if (!svCan() || svState.sending) return;
+  var gen = svState.gen;
+  var mine = ++svState.sendSeq;
+  var payload = { pid: svState.pid };
+  if (body.text !== undefined) payload.text = body.text;
+  if (body.key !== undefined) payload.key = body.key;
+  payload.sid = svState.sid;
+  svState.sending = true;
+  svError("");
+  svShow("sv-sent", "");
+  svRenderGate();
+  fetch("/api/pane-input", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  })
+    .then(function (r) {
+      if (r.status === 401) { location.reload(); return null; }
+      return r.text().then(function (text) {
+        var j = null;
+        try { j = JSON.parse(text); } catch (e) { j = null; }
+        var message = j && typeof j.message === "string" ? j.message : (j ? "" : text);
+        return { status: r.status, ok: r.status === 200 && !!(j && j.ok), message: message };
+      });
+    })
+    .then(function (res) {
+      if (!res || gen !== svState.gen) return;
+      if (res.ok) {
+        if (onOk) onOk();
+        svShow("sv-sent", "Sent: " + (res.message || "ok"));
+      } else {
+        svError(svSendProblem(res.status, res.message));
+      }
+    }, function () {
+      if (gen === svState.gen) svError("Not sent: the request failed. Check the connection and try again.");
+    })
+    .then(function () {
+      // The view may have closed, or moved to the conversation's new pid,
+      // while this was out: the answer is not shown then, but the buttons
+      // must not be left waiting on it.
+      if (mine !== svState.sendSeq) return;
+      svState.sending = false;
+      if (!svState.open) return;
+      svRenderGate();
+      // Read again at once: to show what was typed, or, after a refusal, to
+      // learn what changed (the login went off, the session ended).
+      svPoll();
+    });
+}
+
+// The composer's Send is the message, then Enter, in ONE request. The
+// server types the text (a multi-line message as a single paste, so a
+// newline in it is not a submit), waits its configured beat, then presses
+// the key. Text sent alone would sit in the session's input line, unsent.
+function svSendMessage() {
+  var box = svEl("sv-text");
+  var text = box.value;
+  if (!text.trim()) { if (svCan()) box.focus(); return; }
+  svSend({ text: text, key: "Enter" }, function () {
+    box.value = "";
+    svState.chatPin = true;     // having just spoken, the reader wants the reply
+    svEl("sv-newer").hidden = true;
+  });
+}
+
+// The terminal's input line types exactly what is in it and presses
+// nothing: what answers a prompt is sometimes one letter and no Enter.
+function svTypeLine() {
+  var line = svEl("sv-line");
+  if (!line.value) { if (svCan()) line.focus(); return; }
+  svSend({ text: line.value }, function () { line.value = ""; });
+}
+
+// --- opening, tabs, closing ---------------------------------------------------
+function svSelectTab(tab, byUser) {
+  svState.tab = tab;
+  if (byUser) svState.tabChosen = true;
+  var chat = tab === "chat";
+  svEl("sv-tab-chat").setAttribute("aria-selected", chat ? "true" : "false");
+  svEl("sv-tab-term").setAttribute("aria-selected", chat ? "false" : "true");
+  svEl("sv-chat").hidden = !chat;
+  svEl("sv-term").hidden = chat;
+  if (!chat) svEl("sv-newer").hidden = true;
+  if (!svState.halt) svStatus("");
+  svRenderGate();
+  svPoll();
+}
+
+function openSessionView(s) {
+  // A draft belongs to the conversation it was written for.
+  if (svState.sid !== s.session_id) {
+    svEl("sv-text").value = "";
+    svEl("sv-line").value = "";
+  }
+  svState.gen++;
+  svState.open = true;
+  svState.pid = s.pid;
+  svState.openerPid = s.pid;
+  svState.sid = s.session_id;
+  svState.tabChosen = false;
+  svState.cursor = null;
+  svState.earlier = null;
+  svState.chatLoaded = false;
+  svState.gate = null;
+  svState.halt = null;
+  svState.haltText = "";
+  svState.gone = {};
+  svState.sending = false;
+  svState.sendSeq++;           // a send from the last time it was open is forgotten
+  svState.paneText = null;
+  svState.keysSig = null;
+  svState.chatPin = true;
+  svState.panePin = true;
+  svHeading(s);
+  svEl("sv-chat-list").textContent = "";
+  svEl("sv-pane").textContent = "";
+  svEl("sv-keys").textContent = "";
+  svEl("sv-earlier").hidden = true;
+  svEl("sv-start").hidden = true;
+  svEl("sv-newer").hidden = true;
+  svShow("sv-term-note", "");
+  svShow("sv-sent", "");
+  svError("");
+  svEl("sv-modal").classList.add("open");
+  svSelectTab("chat", false);   // reads the conversation
+  svStatus("Loading\u2026");
+  svEl("sv-tab-chat").focus();
+}
+
+// The card button for a pid, as the page has it NOW.
+function svCardButton(pid) {
+  var buttons = document.getElementById("sessions").getElementsByTagName("button");
+  for (var i = 0; i < buttons.length; i++) {
+    if (buttons[i].getAttribute("data-sv-pid") === String(pid)) return buttons[i];
+  }
+  return null;
+}
+
+function closeSessionView() {
+  if (!svState.open) return;
+  svState.open = false;
+  svState.gen++;               // an answer still on its way changes nothing
+  clearTimeout(svState.timer);
+  svState.timer = null;
+  svEl("sv-modal").classList.remove("open");
+  var back = svCardButton(svState.pid) || svCardButton(svState.openerPid);
+  if (back) back.focus();
+}
+
+svEl("sv-close").addEventListener("click", closeSessionView);
+svEl("sv-modal").addEventListener("click", function (e) {
+  if (e.target === this) { closeSessionView(); }   // click the backdrop to dismiss
+});
+// Escape closes this view only: capture phase, and the event stops here.
+document.addEventListener("keydown", function (e) {
+  if (e.key !== "Escape" || !svState.open) return;
+  e.stopPropagation();
+  closeSessionView();
+}, true);
+svEl("sv-tab-chat").addEventListener("click", function () { svSelectTab("chat", true); });
+svEl("sv-tab-term").addEventListener("click", function () { svSelectTab("term", true); });
+// Left/Right move between the two tabs, as a tab list does.
+svEl("sv-tabs").addEventListener("keydown", function (e) {
+  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+  var next = svState.tab === "chat" ? "term" : "chat";
+  svSelectTab(next, true);
+  svEl(next === "chat" ? "sv-tab-chat" : "sv-tab-term").focus();
+});
+// An ended session can still be read back: its conversation is on disk.
+svEl("sv-earlier").addEventListener("click", function () {
+  var btn = this;
+  if (!svState.open || !svState.earlier) return;
+  if (svState.halt && svState.halt !== "ended") return;
+  btn.disabled = true;
+  svLoadChat("before").then(function () { btn.disabled = false; },
+                            function () { btn.disabled = false; });
+});
+svEl("sv-newer").addEventListener("click", function () {
+  svState.chatPin = true;
+  svPin();
+  this.hidden = true;
+});
+// Where the reader is, from their own scrolling. A hidden panel reports
+// nothing useful (no size), so its answer is kept from when it was showing.
+svEl("sv-chat").addEventListener("scroll", function () {
+  if (svState.tab !== "chat") return;
+  svState.chatPin = svAtBottom(this);
+  if (svState.chatPin) svEl("sv-newer").hidden = true;
+});
+svEl("sv-pane").addEventListener("scroll", function () {
+  if (svState.tab !== "term") return;
+  svState.panePin = svAtBottom(this);
+});
+svEl("sv-send").addEventListener("click", svSendMessage);
+// Enter is a new line in a message; Ctrl+Enter (or Cmd+Enter) sends it.
+svEl("sv-text").addEventListener("keydown", function (e) {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); svSendMessage(); }
+});
+svEl("sv-type").addEventListener("click", svTypeLine);
+svEl("sv-line").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") { e.preventDefault(); svTypeLine(); }
+});
+svEl("sv-gate-settings").addEventListener("click", function () {
+  closeSessionView();
+  document.getElementById("admin-btn").click();   // opens Settings as the gear does
+});
+// A hidden tab reads nothing; a tab shown again reads at once.
+document.addEventListener("visibilitychange", function () {
+  if (!svState.open) return;
+  if (document.hidden) {
+    clearTimeout(svState.timer);
+    svState.timer = null;
+  } else {
+    svPoll();
+  }
+});
 
 // --- New session: the folder picker ---------------------------------------
 // GET /api/dirs lists one folder's subfolders (never files); POST

@@ -1174,10 +1174,14 @@ def test_page_take_over_shows_progress_and_stays_disabled_across_polls():
     assert "Taking over" in page
 
 
-def test_page_version_is_89():
-    """v89: the Show dropdown filters by each card state, every option carrying
+def test_page_version_is_90():
+    """v90: a Chat button on each card opens the session view: a Chat tab
+    (the conversation, from /api/chat) and a Terminal tab (the pane, from
+    /api/pane), typing through /api/pane-input only while the server's last
+    answer allows it. tests/test_session_view_page.py covers its behaviour.
+    (v89: the Show dropdown filters by each card state, every option carrying
     its count, and a card shows the Claude Code version its running
-    process reports (`claude_version`, sessions v22).
+    process reports (`claude_version`, sessions v22).)
     (v88: a keep-awake badge in the header says whether crr is holding the
     machine awake (on / partial / off / ?), and explains why on long-press
     or hover, from the `keep_awake` field of sessions v21.)
@@ -1305,7 +1309,7 @@ def test_page_version_is_89():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 89
+    assert web.PAGE_VERSION == 90
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
