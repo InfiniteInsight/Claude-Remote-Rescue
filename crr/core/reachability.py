@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from typing import Mapping
 
+from crr.core.config import DEFAULTS
+
 REACHABLE = "reachable"
 UNREACHABLE = "unreachable"
 UNKNOWN = "unknown"
@@ -100,15 +102,11 @@ def unknown_reason(
 # `crr doctor`'s label for the check below.
 COVERAGE_LABEL = "autokick coverage"
 
-# The share of LIVE sessions reading ``unknown`` above which doctor warns
-# that autokick is blind to most of them (#179). A judgment call: 0.5 is a
-# plain majority, so 5 of 7 warns and 2 of 4 does not. It is a constant here
-# and not a `config.DEFAULTS` key only because the change that added it did
-# not own the config defaults; it belongs there.
-BLIND_WARN_FRACTION = 0.5
 
-
-def coverage_check(live: int, unknown: Mapping[str, int]) -> tuple[bool | None, str]:
+def coverage_check(
+    live: int, unknown: Mapping[str, int], *,
+    warn_fraction: float = DEFAULTS["autokick_blind_warn_fraction"],
+) -> tuple[bool | None, str]:
     """How many live sessions autokick cannot see, as ``(ok, detail)`` for
     doctor's renderer (#179).
 
@@ -118,9 +116,12 @@ def coverage_check(live: int, unknown: Mapping[str, int]) -> tuple[bool | None, 
     read it has a watchdog that restarts nothing, and nothing else says so:
     the count of past drops goes on printing as ``[ok]``.
 
-    False when more than ``BLIND_WARN_FRACTION`` of the live sessions read
+    False when more than ``warn_fraction`` of the live sessions read
     unknown. Fewer than that are still reported, with the reasons, under an
     ``[ok]``: one session with no state file yet is ordinary.
+    ``warn_fraction`` is the injected prior ``autokick_blind_warn_fraction``
+    (the caller reads it from config); its default is ``config.DEFAULTS``'
+    own, so the two cannot drift.
     """
     if live <= 0:
         return True, "no live sessions"
@@ -130,9 +131,14 @@ def coverage_check(live: int, unknown: Mapping[str, int]) -> tuple[bool | None, 
     why = ", ".join(f"{unknown[r]} {r}" for r in UNKNOWN_REASONS if unknown.get(r, 0) > 0)
     detail = (f"{blind} of {live} live session(s) read Remote Control unknown "
               f"({why}); autokick never acts on unknown")
-    if blind > live * BLIND_WARN_FRACTION:
-        return False, detail + (", so it is blind to every live session" if blind >= live
-                                else ", so it is blind to most live sessions")
+    if blind > live * warn_fraction:
+        if blind >= live:
+            return False, detail + ", so it is blind to every live session"
+        if blind * 2 > live:   # "most" is the word's meaning, not the prior
+            return False, detail + ", so it is blind to most live sessions"
+        # Only a share set below one half gets here.
+        return False, detail + (", which is over the share set in "
+                                f"autokick_blind_warn_fraction ({warn_fraction:g})")
     return True, detail
 
 

@@ -417,8 +417,9 @@ def _autokick_coverage(
                       "(the boot identity could not be read)")
     live = [e for e in entries if e.get("claude") is not None
             and classifier.classify(e, boot, probe) == classifier.LIVE]
+    warn_fraction = config.get("autokick_blind_warn_fraction")
     if not live:
-        return reachability.coverage_check(0, {})
+        return reachability.coverage_check(0, {}, warn_fraction=warn_fraction)
     claude_pids = probe.claude_pids([e["pid"] for e in live])
     sids = {e["claude"]["session_id"] for e in live}
     if not claude_pids:
@@ -448,7 +449,7 @@ def _autokick_coverage(
     for reason in best.values():
         if reason is not None:
             unknown[reason] = unknown.get(reason, 0) + 1
-    return reachability.coverage_check(len(best), unknown)
+    return reachability.coverage_check(len(best), unknown, warn_fraction=warn_fraction)
 
 
 def _installed_revive_path() -> tuple[str | None, str]:

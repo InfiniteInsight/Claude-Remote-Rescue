@@ -133,7 +133,10 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # v39 (2027-01-01): tray_poll_interval_seconds / tray_heartbeat_fresh_polls /
     # tray_claim_timeout_seconds / tray_result_timeout_seconds /
     # tray_wait_step_seconds (#161 — tab handoff to the Windows tray app).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 39
+    # v40 (2027-01-01): autokick_blind_warn_fraction (#179 — the share of
+    # live sessions reading Remote Control `unknown` above which doctor's
+    # `autokick coverage` line warns; was reachability.BLIND_WARN_FRACTION).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 40
     assert cfg.DEFAULTS["tray_poll_interval_seconds"] == 2.0
     assert cfg.DEFAULTS["tray_heartbeat_fresh_polls"] == 5
     assert cfg.DEFAULTS["tray_claim_timeout_seconds"] == 8.0
@@ -145,6 +148,26 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
     assert cfg.APPLY_RULES["logs_default_lines"] == "live"
+
+
+def test_blind_warn_fraction_default_bounds_and_how_it_applies():
+    key = "autokick_blind_warn_fraction"
+    # A plain majority: doctor warns when MORE than half read unknown.
+    assert cfg.DEFAULTS[key] == 0.5
+    assert cfg.Config().get(key) == 0.5
+    # `crr doctor` loads config afresh on every run.
+    assert cfg.APPLY_RULES[key] == "live"
+    # A share of the live sessions: nothing can exceed all of them, so 1 is
+    # the ceiling (and means "never warn"). 0 warns at the first session
+    # that reads unknown.
+    for good in (0.0, 0.01, 0.5, 1.0):
+        cfg.check_value(key, good)
+    for bad in (-0.1, 1.01, 50.0):
+        with pytest.raises(cfg.ConfigError):
+            cfg.check_value(key, bad)
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value(key, 1)        # an int is not this key's type
+    assert cfg.parse_config_value(key, "0.75") == 0.75
 
 
 def test_diagnose_window_default_bounds_and_how_it_applies():

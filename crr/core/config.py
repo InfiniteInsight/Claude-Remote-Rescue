@@ -167,7 +167,12 @@ from crr.core import contracts
 # tray_wait_step_seconds (#161 — the `tray` tab-spawn tier: while the Windows
 # tray app's heartbeat is fresh, crr hands it the tab instead of launching
 # wt.exe itself; see crr.core.tray_handoff)
-CONFIG_DEFAULTS_VERSION = 39
+# v40: added autokick_blind_warn_fraction (#179 — the share of live sessions
+# reading Remote Control `unknown` above which `crr doctor`'s
+# `autokick coverage` line warns. It was the constant
+# reachability.BLIND_WARN_FRACTION, left out of DEFAULTS only because the
+# change that added it did not own them; the value, 0.5, is unchanged)
+CONFIG_DEFAULTS_VERSION = 40
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -482,6 +487,13 @@ DEFAULTS: dict[str, Any] = {
     # crr.core.bridge_kicks for the per-sid history this reads/writes.
     "bridge_kick_cooldown_seconds": 600,  # never re-kick the same sid within this many seconds
     "bridge_kick_max_attempts": 3,        # consecutive attempts before giving up; resets only on a confirmed "ok"
+    # `crr doctor`'s `autokick coverage` line (#179): the share of LIVE
+    # sessions reading Remote Control `unknown` ABOVE which doctor warns that
+    # autokick is blind to most of them (`unknown` is the one reading it
+    # never acts on). A judgment call: 0.5 is a plain majority, so 5 of 7
+    # warns and 2 of 4 does not. It changes the warning only; what autokick
+    # restarts is untouched.
+    "autokick_blind_warn_fraction": 0.5,
     # Power blocking (spec 2026-08-12). "off" | "sleep" | "sleep+shutdown".
     # "sleep" means AUTOMATIC/idle sleep only — lid close is never blocked
     # on any platform, which is a hard requirement, not a default.
@@ -702,6 +714,7 @@ APPLY_RULES: dict[str, str] = {
     "harden_restart_lookback_days": "live",
     "bridge_kick_cooldown_seconds": "live",
     "bridge_kick_max_attempts": "live",
+    "autokick_blind_warn_fraction": "live",   # read by `crr doctor` only
     # `crr awake` re-reads config after every poll, so these need no restart.
     "power_block": "live",
     "power_block_requires_ac": "live",
@@ -797,6 +810,9 @@ BOUNDS: dict[str, Bounds] = {
     "bridge_kick_max_attempts": _count(),        # remote_control_autokick is the off switch
     # 0 = no cooldown; bridge_kick_max_attempts still bounds the kicks.
     "bridge_kick_cooldown_seconds": _seconds(zero_ok=True),
+    # A share of the live sessions, so nothing can exceed 1, and at 1 doctor
+    # never warns. 0 = warn as soon as one live session reads unknown.
+    "autokick_blind_warn_fraction": Bounds(_MIN_FLOAT, 1.0, True),
     # --- session operations ---------------------------------------------------
     "close_grace_seconds": _seconds(zero_ok=True),   # 0 = force at once
     # 0 gives "quiet for 0s" on the first poll, so the wait loop never waits

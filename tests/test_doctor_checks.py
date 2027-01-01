@@ -306,11 +306,29 @@ def test_most_live_sessions_unknown_is_a_warning_with_the_reasons():
 
 
 def test_the_warning_starts_above_half_not_at_it():
-    assert reach.BLIND_WARN_FRACTION == 0.5
+    # The default is the named config key, not a constant of this module.
+    assert cfg.DEFAULTS["autokick_blind_warn_fraction"] == 0.5
+    assert not hasattr(reach, "BLIND_WARN_FRACTION")
     assert reach.coverage_check(4, {reach.NO_STATE_FILE: 2})[0] is True
     assert reach.coverage_check(4, {reach.NO_STATE_FILE: 3})[0] is False
     ok, detail = reach.coverage_check(1, {reach.PID_NOT_MATCHED: 1})
     assert ok is False and "every live session" in detail
+
+
+def test_the_warning_share_is_injected():
+    two_of_four = (4, {reach.NO_STATE_FILE: 2})
+    assert reach.coverage_check(*two_of_four, warn_fraction=0.5)[0] is True
+    assert reach.coverage_check(*two_of_four, warn_fraction=0.25)[0] is False
+    # 0 warns at the first session that reads unknown; 1 never warns.
+    ok, detail = reach.coverage_check(100, {reach.NO_STATE_FILE: 1}, warn_fraction=0.0)
+    assert ok is False
+    # One of a hundred is not "most", and the line must not say it is.
+    assert "most" not in detail and "every" not in detail
+    assert "autokick_blind_warn_fraction (0)" in detail
+    ok, detail = reach.coverage_check(4, {reach.NO_STATE_FILE: 4}, warn_fraction=1.0)
+    assert ok is True and "4 of 4 live session(s) read Remote Control unknown" in detail
+    # Nothing unknown is never a warning, whatever the share.
+    assert reach.coverage_check(4, {}, warn_fraction=0.0)[0] is True
 
 
 def test_reasons_with_no_sessions_are_left_out():
@@ -394,6 +412,21 @@ def test_coverage_counts_the_live_sessions_that_read_unknown_and_why():
     assert "5 of 7 live session(s) read Remote Control unknown" in detail
     assert "3 no state file" in detail
     assert "2 state file pid not matched" in detail
+
+
+def test_coverage_warns_at_the_configured_share():
+    # 5 of 7 is a warning at the default; an owner who set the share to 0.9
+    # has said it is not one, and doctor reads that setting.
+    entries, probe, states = _seven_sessions_five_unknown()
+    ok, detail = cli._autokick_coverage(
+        entries, _Boot(), probe, cfg.Config({"autokick_blind_warn_fraction": 0.9}),
+        read_session_state=lambda: states)
+    assert ok is True
+    assert "5 of 7 live session(s) read Remote Control unknown" in detail
+    ok, _detail = cli._autokick_coverage(
+        entries, _Boot(), probe, cfg.Config({"autokick_blind_warn_fraction": 0.25}),
+        read_session_state=lambda: states)
+    assert ok is False
 
 
 def test_coverage_agrees_with_what_the_cards_show():

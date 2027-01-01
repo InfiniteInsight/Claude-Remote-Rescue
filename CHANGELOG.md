@@ -498,6 +498,13 @@ No tag or release has been cut yet. This section describes everything on
     stand-in program in place of `claude` and a made-up transcript. Not
     tried against a real Claude Code session or on a real phone: how the
     on-screen keyboard and the message box share the screen is untested.
+- **`autokick_blind_warn_fraction`** (default `0.5`, config defaults v40): the
+  share of live sessions reading Remote Control `unknown` above which
+  `crr doctor`'s `autokick coverage` line warns (#179). It was a constant in
+  the code; the value and the default behaviour are unchanged. Between `0`
+  (warn as soon as one live session reads unknown) and `1` (never warn).
+  `crr doctor` reads it on every run, so a change needs no restart. It
+  changes the warning only, not what autokick restarts.
 
 ### Changed
 
