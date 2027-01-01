@@ -8885,6 +8885,71 @@ def test_doctor_user_manager_fallback_unknown_stays_unknown(tmp_path, monkeypatc
     assert "unkn" in line and "state unreadable" in line
 
 
+# --- linger state in doctor -------------------------------------------------
+# `boot_linux.linger_enabled` was written to "confirm linger is actually set"
+# and then never called: doctor reported the boot verdict (only knowable after
+# a reboot) and the fallback unit, but not the setting both depend on.
+
+def _doctor_linger_line(tmp_path, monkeypatch, capsys, *, system="Linux",
+                        linger=None, user="evan"):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: system)
+    monkeypatch.setattr(cli.systemd, "user_manager_fallback_state", lambda t: "installed")
+    if user is None:
+        monkeypatch.delenv("USER", raising=False)
+        monkeypatch.delenv("LOGNAME", raising=False)
+    else:
+        monkeypatch.setenv("USER", user)
+    asked = []
+
+    def fake_linger(name):
+        asked.append(name)
+        return linger
+
+    monkeypatch.setattr(cli.boot_linux, "linger_enabled", fake_linger)
+    assert cli.main(["doctor"]) == 0
+    lines = [l for l in capsys.readouterr().out.splitlines() if "] linger" in l]
+    return lines, asked
+
+
+def test_doctor_reports_linger_enabled_on_linux(tmp_path, monkeypatch, capsys):
+    lines, asked = _doctor_linger_line(tmp_path, monkeypatch, capsys, linger=True)
+    (line,) = lines
+    assert "[ok  ]" in line and "enabled" in line
+    assert asked == ["evan"]  # asked about THIS user, once
+
+
+def test_doctor_warns_when_linger_is_off_and_names_the_remedy(tmp_path, monkeypatch, capsys):
+    lines, _asked = _doctor_linger_line(tmp_path, monkeypatch, capsys, linger=False)
+    (line,) = lines
+    assert "[WARN]" in line
+    assert "loginctl enable-linger" in line
+
+
+def test_doctor_linger_unknown_stays_unknown(tmp_path, monkeypatch, capsys):
+    # F16: loginctl failing (routine on WSL2 without a logind session) is
+    # neither "on" nor "off".
+    lines, _asked = _doctor_linger_line(tmp_path, monkeypatch, capsys, linger=None)
+    (line,) = lines
+    assert "[unkn]" in line and "state unreadable" in line
+
+
+def test_doctor_linger_is_unknown_without_a_user_name_and_runs_nothing(
+        tmp_path, monkeypatch, capsys):
+    # No $USER/$LOGNAME: there is no account to ask about, and an empty
+    # argument must never reach loginctl.
+    lines, asked = _doctor_linger_line(tmp_path, monkeypatch, capsys, linger=True, user=None)
+    (line,) = lines
+    assert "[unkn]" in line
+    assert asked == []
+
+
+def test_doctor_has_no_linger_line_off_linux(tmp_path, monkeypatch, capsys):
+    lines, asked = _doctor_linger_line(tmp_path, monkeypatch, capsys,
+                                       system="Darwin", linger=True)
+    assert lines == [] and asked == []
+
+
 def test_reachable_at_boot_install_wsl_also_installs_fallback_unit(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
     simulate_wsl_uid(monkeypatch)  # the WSL path reads os.getuid; Windows has none (#133)

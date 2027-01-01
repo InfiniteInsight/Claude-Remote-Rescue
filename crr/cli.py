@@ -2551,6 +2551,23 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     # is what makes the next such boot survivable — doctor names its absence
     # (detect-only; the consented install lives in reachable-at-boot).
     if platform.system() == "Linux":
+        # Linger is the setting both lines around this one depend on: the
+        # units above only start at boot, and only outlive a logout, while
+        # it is on. The boot verdict further up can only report its absence
+        # after a reboot that did not come back; this reads the setting
+        # itself. Detect-only, and tri-state: loginctl failing (routine on
+        # WSL2 with no logind session) is "unknown", never "off".
+        linger_user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+        linger = boot_linux.linger_enabled(linger_user) if linger_user else None
+        _check(
+            "linger",
+            linger,
+            ("enabled" if linger else
+             "off — user services (dashboard, watchdog) stop at logout and "
+             "won't start at boot until someone logs in; run "
+             "loginctl enable-linger" if linger is False else
+             "state unreadable"),
+        )
         fb_state = systemd.user_manager_fallback_state(
             config.get("interop_timeout_seconds"))
         _check(

@@ -215,6 +215,11 @@ No tag or release has been cut yet. This section describes everything on
   with `journalctl --user`. `--follow` hands over to journalctl, so killing crr
   stops it. Without `--lines`, the new `logs_default_lines` key (200) applies
   (config defaults v30). Linux with systemd only; elsewhere it exits 2.
+- `crr doctor` on Linux and WSL has a `linger` line: whether `loginctl
+  enable-linger` is set for your account. With it off, the dashboard and the
+  watchdog stop at logout and do not start at boot until someone logs in,
+  which doctor could previously only report after a reboot that did not come
+  back. When `loginctl` cannot answer, the line reads `unkn`, not off.
 
 ### Changed
 
