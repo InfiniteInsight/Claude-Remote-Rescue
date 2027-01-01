@@ -20,7 +20,7 @@ import time
 from typing import Sequence
 
 from crr.adapters import session_state
-from crr.core import process_identity
+from crr.core import agents, contracts, process_identity
 from crr.core.ports import ResumeProcess, RunningSessions
 
 # tty strings that mean "no controlling terminal".
@@ -194,6 +194,22 @@ class PsProcessProbe:
         rows = _parse_ps_rows(result.stdout)
         return {pid: _child_claude_pids(rows, pid) for pid in ids}
 
+    def agent_pids(self, shell_pids: Sequence[int], kind: str) -> dict[int, list[int]]:
+        """``claude_pids`` for any agent (#146): the pids of the ``kind``
+        processes under each journaled pid, from ONE ``ps`` snapshot.
+
+        The match is ``agents.is_command`` over the whole command line, so a
+        qwen that runs as ``node /path/qwen`` is found and a claude never
+        is. Same degrade policy: an inconclusive ``ps`` yields ``{}``.
+        """
+        ids = [int(p) for p in shell_pids]
+        if not ids:
+            return {}
+        rows = _full_rows(self._timeout)
+        if rows is None:
+            return {}
+        return {pid: _agent_child_pids(rows, pid, kind) for pid in ids}
+
 
 def _ps_snapshot_argv() -> list[str]:
     # -A all processes; bare `=` headers -> no header line. args last so the
@@ -361,6 +377,70 @@ def _child_claude_pids(rows: list[tuple[int, int, int, str]], shell_pid: int) ->
             if ppid == shell_pid and _is_claude_argv0(argv0)]
 
 
+def _full_rows(timeout: float) -> list[tuple[int, int, int, str]] | None:
+    """One ``ps`` snapshot with whole command lines, or None if inconclusive."""
+    try:
+        result = subprocess.run(
+            _ps_snapshot_argv(),
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return _parse_ps_rows_full_args(result.stdout)
+
+
+def _is_agent(kind: str, args: str) -> bool:
+    return agents.is_command(kind, args.split())
+
+
+def _agent_child_pids(rows: list[tuple[int, int, int, str]], shell_pid: int,
+                      kind: str) -> list[int]:
+    """``_child_claude_pids`` for any agent, over full-args rows (#146).
+
+    Same selection by ancestry: the journaled pid itself when it IS the
+    agent (a revived session), else its direct children that are. Which
+    process "is the agent" is ``agents.is_command``'s rule, never a pattern
+    looked for anywhere on a command line.
+    """
+    shell = next((r for r in rows if r[0] == shell_pid), None)
+    if shell is None:
+        return []
+    if _is_agent(kind, shell[3]):
+        return [shell_pid]
+    return [pid for pid, ppid, _pgid, args in rows
+            if ppid == shell_pid and _is_agent(kind, args)]
+
+
+def _agent_child_groups(rows: list[tuple[int, int, int, str]], shell_pid: int, kind: str,
+                        include_shell_group: bool = False) -> list[int]:
+    """``_child_groups`` for any agent, over full-args rows (#146).
+
+    The same three cases, and the same guard on the shell's own group: it is
+    returned only when the caller opted in (a tmux-parked entry, whose pane
+    process is the reviver's throwaway wrapper) AND an agent child shares it.
+    """
+    shell = next((r for r in rows if r[0] == shell_pid), None)
+    if shell is None:
+        return []
+    shell_pgid = shell[2]
+    if _is_agent(kind, shell[3]):
+        return [shell_pgid] if shell_pgid > 0 else []
+    groups: list[int] = []
+    own_group_has_agent = False
+    for _pid, ppid, pgid, args in rows:
+        if not (ppid == shell_pid and pgid > 0 and _is_agent(kind, args)):
+            continue
+        if pgid == shell_pgid:
+            own_group_has_agent = True
+        elif pgid not in groups:
+            groups.append(pgid)
+    if include_shell_group and own_group_has_agent and shell_pgid not in groups:
+        groups.append(shell_pgid)
+    return groups
+
+
 def parent_of(pid: int, timeout: float = 5.0) -> int | None:
     """The parent pid of ``pid`` via ``ps``, or None if unknown.
 
@@ -472,6 +552,48 @@ class PsProcessController:
             _parse_ps_rows(result.stdout), shell_pid,
             include_shell_group=include_shell_group,
         )
+
+    def agent_groups(self, shell_pid: int, kind: str, *,
+                     include_shell_group: bool = False) -> list[int]:
+        """``claude_groups`` for any agent (#146): the process groups of the
+        ``kind`` processes under ``shell_pid``.
+
+        Claude is answered by ``claude_groups`` itself, so nothing about
+        signalling a claude changes. Any other agent is matched by
+        ``agents.is_command`` over the whole command line, and a claude
+        under the same shell is never in the answer. An agent crr does not
+        know, or an inconclusive ``ps``, is ``[]``: nothing to signal.
+        """
+        if kind == agents.CLAUDE:
+            return self.claude_groups(shell_pid, include_shell_group=include_shell_group)
+        rows = _full_rows(self._timeout)
+        if rows is None:
+            return []
+        return _agent_child_groups(rows, shell_pid, kind,
+                                   include_shell_group=include_shell_group)
+
+    def agent_running_sids(self, kind: str) -> set[str]:
+        """Every session id a live ``kind`` process names on its command
+        line (#146), from one ``ps`` snapshot.
+
+        Command lines only: the id after ``--resume``, ``-r`` or
+        ``--session-id``, and only when it has the shape of a session id (a
+        qwen ``--resume`` value that is not one is a title search). A
+        session started without an id is not seen. Inconclusive is an empty
+        set, as for ``running_sessions``.
+        """
+        rows = _full_rows(self._timeout)
+        if rows is None:
+            return set()
+        sids: set[str] = set()
+        for _pid, _ppid, _pgid, args in rows:
+            tokens = args.split()
+            if not agents.is_command(kind, tokens):
+                continue
+            sid = _named_session_id(tokens)
+            if sid and contracts.valid_session_id(sid):
+                sids.add(sid)
+        return sids
 
     def find_resume_process(self, session_id: str) -> ResumeProcess | None:
         """Locate a live claude running ``session_id`` (`crr adopt

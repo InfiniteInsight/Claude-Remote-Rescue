@@ -50,7 +50,7 @@ from crr.adapters import diagnostics_macos
 from crr.adapters import boot_linux, boot_macos, boot_windows
 from crr.adapters import launchd, process_probe, session_state, state_dir, systemd, tab_spawn, tailscale, tmux, transcript_source
 from crr.adapters import diagnostics_windows, host, scheduled_task, tab_spawn_linux, tab_spawn_windows
-from crr.adapters import interactive_path
+from crr.adapters import agent_transcripts, interactive_path
 from crr.adapters import tray_queue
 from crr.adapters import claude_trust, dir_browser, dir_maker, git_clone
 from crr.adapters import (power_hold_linux, power_hold_macos,
@@ -64,6 +64,7 @@ from crr.core import deploy
 from crr.core import harden
 from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
+from crr.core import agents
 from crr.core import artifact_stamp, revive_path, terminal_reopen
 from crr.core import tray_handoff
 from crr.core import clone as clone_mod
@@ -247,6 +248,78 @@ def _resolve_auth(
     )
 
 
+def _claude_sessions(entries: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The entries whose conversation is Claude Code's (#146).
+
+    Everything keyed on Claude Code's own files (its per-process state
+    files, its transcripts, its login) asks through this, so a session of
+    another agent is never read against them, and never acted on because of
+    what they say.
+    """
+    return [e for e in entries
+            if e.get("claude") is not None and agents.kind_of(e) == agents.CLAUDE]
+
+
+def _session_owners(probe, sessions: Sequence[Mapping[str, Any]]) -> dict[int, list[int]]:
+    """``{journaled pid: pids of ITS OWN agent's processes under it}``.
+
+    With only Claude sessions this is ``probe.claude_pids`` over all of
+    them, exactly as before (one snapshot). A session of another agent is
+    looked up with ``agent_pids`` for its kind, one more snapshot per kind
+    present: a claude under its shell is not its process, and a qwen under a
+    Claude session's shell is not that session's (#146). A probe without
+    ``agent_pids`` finds nothing for them, which every caller reads as
+    "cannot confirm".
+    """
+    others = [e for e in sessions if agents.kind_of(e) != agents.CLAUDE]
+    if not others:
+        return probe.claude_pids([e["pid"] for e in sessions])
+    mine = [e["pid"] for e in sessions if agents.kind_of(e) == agents.CLAUDE]
+    owners: dict[int, list[int]] = dict(probe.claude_pids(mine)) if mine else {}
+    finder = getattr(probe, "agent_pids", None)
+    by_kind: dict[str, list[int]] = {}
+    for entry in others:
+        by_kind.setdefault(agents.kind_of(entry), []).append(entry["pid"])
+    for kind, pids in by_kind.items():
+        found = finder(pids, kind) if finder is not None else {}
+        for pid in pids:
+            if pid in found:
+                owners[pid] = list(found[pid])
+    return owners
+
+
+class _AgentRunningSids(Mapping):
+    """``{agent kind: session ids a live process of that agent names}`` for
+    the agents other than Claude Code (#146), each read from one process
+    snapshot the FIRST time it is asked for. A pass over Claude sessions
+    only never asks, and so costs nothing extra.
+    """
+
+    def __init__(self, controller) -> None:
+        self._controller = controller
+        self._seen: dict[str, set[str]] = {}
+
+    def __getitem__(self, kind: str) -> set[str]:
+        if kind == agents.CLAUDE or kind not in agents.KINDS:
+            raise KeyError(kind)
+        if kind not in self._seen:
+            finder = getattr(self._controller, "agent_running_sids", None)
+            self._seen[kind] = set(finder(kind)) if finder is not None else set()
+        return self._seen[kind]
+
+    def __iter__(self):
+        return (kind for kind in agents.KINDS if kind != agents.CLAUDE)
+
+    def __len__(self) -> int:
+        return len(agents.KINDS) - 1
+
+
+def _agent_transcript_sources() -> dict[str, Any]:
+    """The reviver's transcript source for each agent other than Claude Code."""
+    return {kind: agent_transcripts.for_kind(kind)
+            for kind in agents.KINDS if kind != agents.CLAUDE}
+
+
 def _tail_facts_extractor(config: cfg.Config):
     """A tail_facts(entry)->{last_prompt, model, last_active, transcript_bytes,
     ...} closure for assemble_sessions.
@@ -312,7 +385,9 @@ def _reachability_by_sid(
     states = read_session_state()
     if not states:
         return {}
-    sessions = [e for e in entries if e.get("claude") is not None]
+    sessions = _claude_sessions(entries)
+    if not sessions:
+        return {}
     # Claude processes, not process groups (#184): the state file records
     # claude's own pid, and a claude that does not lead its group is still
     # the running claude. Matching group ids instead left every such
@@ -415,8 +490,10 @@ def _autokick_coverage(
     if boot is None:
         return None, ("cannot tell which sessions are live "
                       "(the boot identity could not be read)")
-    live = [e for e in entries if e.get("claude") is not None
-            and classifier.classify(e, boot, probe) == classifier.LIVE]
+    # Claude sessions only (#146): Remote Control is not a property of any
+    # other agent's session, so one of those is not an unreadable link.
+    live = [e for e in _claude_sessions(entries)
+            if classifier.classify(e, boot, probe) == classifier.LIVE]
     if not live:
         return reachability.coverage_check(0, {})
     claude_pids = probe.claude_pids([e["pid"] for e in live])
@@ -510,9 +587,7 @@ def _claude_versions(
     phone-link diagnosis, and this is not part of it.
     """
     out: dict[int, str] = {}
-    for entry in entries:
-        if entry.get("claude") is None:
-            continue
+    for entry in _claude_sessions(entries):
         state = states.get(entry["claude"]["session_id"])
         if state is None or not state.version:
             continue
@@ -1211,6 +1286,9 @@ def _build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--session-id", default=None, help="use this sid instead of generating one")
     cl.add_argument("--skip-permissions", action="store_true", default=False,
                     help="record that claude was launched with --dangerously-skip-permissions")
+    cl.add_argument("--agent", choices=agents.KINDS, default=agents.CLAUDE,
+                    help="which agent the session belongs to (default claude). For another "
+                         "agent nothing is printed unless the session was journaled")
     cl.set_defaults(func=_cmd_claude_launch)
 
     cr = sub.add_parser(
@@ -1222,6 +1300,10 @@ def _build_parser() -> argparse.ArgumentParser:
     cr.add_argument("--session-id", default=None, help="explicit sid from --resume <sid>, if any")
     cr.add_argument("--skip-permissions", action="store_true", default=False,
                     help="record that claude was launched with --dangerously-skip-permissions")
+    cr.add_argument("--agent", choices=agents.KINDS, default=agents.CLAUDE,
+                    help="which agent the session belongs to (default claude). For another "
+                         "agent --session-id is required to journal anything, and the id is "
+                         "printed when it was journaled")
     cr.set_defaults(func=_cmd_claude_resume)
 
     ce = sub.add_parser(
@@ -1251,6 +1333,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # group would change the error surface for all of them. The command
     # errors explicitly when given neither.
     conf.add_argument("--sid", help="the conversation being resumed explicitly")
+    conf.add_argument("--agent", choices=agents.KINDS, default=agents.CLAUDE,
+                      help="which agent is about to be started (default claude)")
     conf.add_argument(
         "--cwd",
         help="[#68] no explicit sid (`--continue`): predict the conversation "
@@ -1372,9 +1456,10 @@ def _power_poll_once(holder, source, entries, owners, config) -> power.Decision:
 
 
 def _power_entries_and_owners(store, probe):
-    """Journaled claude sessions and their live owner pids (one snapshot)."""
+    """Journaled sessions and their live owner pids (one snapshot, plus one
+    per other agent present: see ``_session_owners``)."""
     entries = [e for e in store.scan().entries if e.get("claude") is not None]
-    owners = probe.claude_pids([e["pid"] for e in entries])
+    owners = _session_owners(probe, entries)
     return entries, owners
 
 
@@ -3031,10 +3116,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
     scan = store.scan()
     settings_store = settings.SettingsStore(sd)
-    _owners = probe.claude_pids(
-        [e["pid"] for e in scan.entries if e.get("claude") is not None])
-    _running = process_probe.PsProcessController(
-        config.get("interop_timeout_seconds")).running_sessions()
+    _owners = _session_owners(
+        probe, [e for e in scan.entries if e.get("claude") is not None])
+    _controller = process_probe.PsProcessController(config.get("interop_timeout_seconds"))
+    _running = _controller.running_sessions()
     # Resolved here, at call time (see `_reachability_by_sid`).
     read_states = _read_once(lambda: session_state.read_all())
     payload = status.assemble_sessions(
@@ -3053,6 +3138,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         running_sids=set(_running.sids),
         stoppable_sids=set(_running.named),
         claude_owners=_owners,
+        agent_running_sids=_AgentRunningSids(_controller),
         context_tight_fraction=config.get("context_tight_fraction"),
         context_compact_fraction=config.get("context_compact_fraction"),
         autokick_config_default=config.get("remote_control_autokick"),
@@ -3106,7 +3192,10 @@ def _status_line(card: dict, max_strikes: int = cfg.DEFAULTS["zombie_strikes"]) 
     strike_tag = (f" ⚠ strike {strikes}/{max_strikes} — process died upon revival"
                   if strikes > 0 else "")
     held = " [running elsewhere]" if card.get("running_elsewhere") else ""
-    return (f"#{card['pid']} · {card['sid8']} [{shown}]{held}{model} "
+    # (#146) Claude is the norm and stays unmarked; any other agent is named.
+    kind = card.get("agent", agents.CLAUDE)
+    agent_tag = f" [{kind}]" if kind != agents.CLAUDE else ""
+    return (f"#{card['pid']} · {card['sid8']} [{shown}]{agent_tag}{held}{model} "
             f"{card['cwd']}{dup}{sid_tag}{strike_tag}")
 
 
@@ -3181,6 +3270,12 @@ def _cmd_recall(args: argparse.Namespace) -> int:
             return 2
         if not args.all and entry.get("claude") is None:
             print(f"crr recall: pid {args.pid} has no claude session", file=sys.stderr)
+            return 2
+        if not args.all and not agents.of(entry).transcript_reader:
+            # (#146) Searching Claude's transcripts for another agent's id
+            # would answer "no matches", as if it had looked.
+            print(f"crr recall: pid {args.pid} is a {agents.kind_of(entry)} session; "
+                  "recall reads Claude Code transcripts only", file=sys.stderr)
             return 2
 
     if args.all:
@@ -3296,20 +3391,25 @@ def _cmd_deregister(args: argparse.Namespace) -> int:
 
 def _attach_claude_session(
     sd: Path, pid: int, sid: str, sid_source: str, *, skip_permissions: bool = False,
-) -> None:
+    agent: str = agents.CLAUDE,
+) -> bool:
     """Attach a claude session to a journaled shell, archiving a superseded one.
 
     Shared by claude-launch (injected) and claude-resume (guessed/verified).
     Under the mutation lock: the read-modify-write plus the superseded-archive
     must be atomic against the revive timer. A shell that was never registered
     has no entry to attach to — a no-op (claude-launch still prints its sid).
+
+    ``agent`` is which coding agent the conversation belongs to (#146); the
+    name of this function is from when there was one. Returns whether an
+    entry was written.
     """
     store = JournalStore(sd)
     with mutation_lock(sd):
         try:
             entry = store.read(pid)
         except (KeyError, contracts.ContractError):
-            return
+            return False
         # An existing claude field here is a dead one (the wrapper blocks while
         # claude runs; claude-exit clears it on any exit) — usually a reused
         # pid. Preserve it before overwriting or its revival data is lost.
@@ -3317,11 +3417,74 @@ def _attach_claude_session(
             ArchiveStore(sd).archive(entry, "superseded-on-launch", _now())
         entry["claude"] = {
             "session_id": sid, "sid_source": sid_source, "started": _now(),
-            "skip_permissions": skip_permissions,
+            "skip_permissions": skip_permissions, "agent": agent,
         }
         entry = journal.upgrade_entry(entry)
         entry["updated"] = _now()
         store.write(entry)
+    return True
+
+
+def _agent_tracking(kind: str) -> bool:
+    """Whether the shims' wrapper for ``kind`` journals its sessions (#146).
+
+    Claude Code always. Qwen Code only with ``qwen_tracking`` on. Anything
+    that stops the answer being read (a broken config, an agent crr does not
+    know) is "no": the wrapper then runs the command exactly as typed.
+    """
+    if kind == agents.CLAUDE:
+        return True
+    try:
+        return kind == agents.QWEN and bool(_load_config().get("qwen_tracking"))
+    except Exception:
+        return False
+
+
+def _cmd_agent_launch(args: argparse.Namespace) -> int:
+    """`claude-launch --agent <other>`: journal a fresh session of another
+    agent and print the session id the shim must start it under.
+
+    Unlike Claude's launch this prints NOTHING unless an entry was written:
+    tracking off, a shell crr does not know, or a user-supplied id that is
+    not one. An empty answer is the shim's signal to run the command
+    untouched, so crr never changes a launch it is not tracking.
+    """
+    if not _agent_tracking(args.agent):
+        return 0
+    sid = args.session_id or str(uuid.uuid4())
+    if not contracts.valid_session_id(sid):
+        return 0
+    # skip_permissions stays False: the flag it records is Claude Code's.
+    if _attach_claude_session(state_dir.state_dir(), args.pid, sid, "injected",
+                              agent=args.agent):
+        print(sid)
+    return 0
+
+
+def _cmd_agent_resume(args: argparse.Namespace) -> int:
+    """`claude-resume --agent <other>`: journal a resume BY ID of another
+    agent's session, and print the id when it was journaled.
+
+    There is no guessing here. Claude's `--continue` path journals the
+    newest transcript in the directory as a `guessed` id; for another agent
+    crr has no such prediction it has checked, so a resume that names no id
+    (or names a title) stays untracked. The id is `verified` when the
+    agent's transcript file for it is found, `guessed` when it is not: the
+    user stated it, and crr could not confirm it.
+    """
+    if not _agent_tracking(args.agent):
+        return 0
+    sid = args.session_id
+    if not sid or not contracts.valid_session_id(sid):
+        return 0
+    known = [{"session_id": sid}] if agent_transcripts.for_kind(args.agent).known(sid) else []
+    derived = resume.derive_resume_sid(sid, known)
+    if derived is None:
+        return 0
+    if _attach_claude_session(state_dir.state_dir(), args.pid, derived[0], derived[1],
+                              agent=args.agent):
+        print(sid)
+    return 0
 
 
 def _record_interactive_path() -> None:
@@ -3345,6 +3508,8 @@ def _record_interactive_path() -> None:
 
 def _cmd_claude_launch(args: argparse.Namespace) -> int:
     _record_interactive_path()
+    if getattr(args, "agent", agents.CLAUDE) != agents.CLAUDE:
+        return _cmd_agent_launch(args)
     # A wrapper-supplied or freshly generated sid is `injected` — certain,
     # never `guessed`. Print it (for the shim to pass to claude) even if the
     # shell was never registered, so claude still launches identifiably.
@@ -3365,6 +3530,8 @@ def _cmd_claude_launch(args: argparse.Namespace) -> int:
 
 def _cmd_claude_resume(args: argparse.Namespace) -> int:
     _record_interactive_path()
+    if getattr(args, "agent", agents.CLAUDE) != agents.CLAUDE:
+        return _cmd_agent_resume(args)
     # Resume / continue / picker launches carry no injected sid, so derive one
     # (audit P3): an explicit --resume <sid> is certain (verified if its
     # transcript exists), a --continue/picker launch is the newest transcript
@@ -3498,6 +3665,13 @@ def _cmd_conflict_check(args: argparse.Namespace) -> int:
     """
     sd = state_dir.state_dir()
     store = JournalStore(sd)
+    kind = getattr(args, "agent", agents.CLAUDE)
+    if kind != agents.CLAUDE:
+        # (#146) Another agent's wrapper asks only when it tracks, and only
+        # about an id it was given: `--cwd` predicts from Claude's newest
+        # transcript, which is not this agent's conversation.
+        if not _agent_tracking(kind) or not args.sid:
+            return 0
     config = _load_config()
     sid, predicted = _conflict_target(args)
     if sid is None:
@@ -3506,8 +3680,13 @@ def _cmd_conflict_check(args: argparse.Namespace) -> int:
             return 2
         return 0  # nothing to resume from this cwd — nothing to conflict with
     probe = process_probe.PsProcessProbe(config.get("interop_timeout_seconds"))
-    sessions = [e for e in store.scan().entries if e.get("claude") is not None]
-    owners = probe.claude_pids([e["pid"] for e in sessions])
+    # Sessions of the SAME agent only: the other agent's ids are its own,
+    # and ending one of its sessions is never what this question offers.
+    sessions = [e for e in store.scan().entries
+                if e.get("claude") is not None and agents.kind_of(e) == kind]
+    if kind != agents.CLAUDE and not sessions:
+        return 0
+    owners = _session_owners(probe, sessions)
     pids = status.owners_of_sid(sessions, owners, sid)
     if len(pids) < 1:
         return 0  # nothing else is on this conversation
@@ -3519,8 +3698,8 @@ def _cmd_conflict_check(args: argparse.Namespace) -> int:
                "would resume — is already live"
                if predicted else f"{sid[:8]} is already live")
     warning = (f"crr: {subject} as pid(s) {listed}. Starting "
-               "another claude on it would give one conversation two agents, both "
-               "writing to the same transcript.")
+               f"another {agents.get(kind).binary} on it would give one conversation "
+               "two agents, both writing to the same transcript.")
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print(f"{warning} Refusing to start a second one.", file=sys.stderr)
         return 3
@@ -3575,7 +3754,7 @@ def _verify_guessed_sids(store: JournalStore, now: str) -> None:
     guessed (silence never confirms).
     """
     by_cwd: dict[str, list] = {}  # one transcript glob+stat per unique cwd
-    for entry in store.scan().entries:
+    for entry in _claude_sessions(store.scan().entries):  # Claude's transcripts (#146)
         claude = entry.get("claude")
         if not claude or claude.get("sid_source") != "guessed":
             continue  # only a guessed sid can be upgraded — skip the FS walk
@@ -3594,7 +3773,7 @@ def _guessed_upgradable(store: JournalStore, now: str) -> bool:
     taken only when an upgrade is actually available to write.
     """
     by_cwd: dict[str, list] = {}
-    for entry in store.scan().entries:
+    for entry in _claude_sessions(store.scan().entries):
         claude = entry.get("claude")
         if not claude or claude.get("sid_source") != "guessed":
             continue
@@ -3604,6 +3783,17 @@ def _guessed_upgradable(store: JournalStore, now: str) -> bool:
         if resume.verify_guessed(entry, by_cwd[cwd], now) is not None:
             return True
     return False
+
+
+def _has_other_agent_sessions(store: JournalStore, archive: ArchiveStore) -> bool:
+    """Whether anything crr could revive belongs to an agent other than
+    Claude Code: a journal entry, or an archive record still open to revival."""
+    if any(e.get("claude") is not None and agents.kind_of(e) != agents.CLAUDE
+           for e in store.scan().entries):
+        return True
+    return any(agents.kind_of(r["entry"]) != agents.CLAUDE
+               and r["reason"] not in reviver.TERMINAL_ARCHIVE_REASONS
+               for r in archive.scan().records)
 
 
 def _cmd_revive(_args: argparse.Namespace) -> int:
@@ -3629,13 +3819,24 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
     # a token that could not authenticate.
     auth_expired = _resolve_auth(config).state == "expired"
 
+    # (#146) The expired login is Claude Code's. A session of another agent
+    # does not use it, so the pass still runs for those and skips only
+    # Claude's. With none of them journaled or archived, nothing changes:
+    # the pass is skipped whole, as it always was.
+    skip_agents: frozenset[str] = frozenset()
     if auth_expired:
-        print("crr revive: auth expired — skipping revival pass "
-              "(strikes frozen until auth is restored)", file=sys.stderr)
+        if _has_other_agent_sessions(store, archive):
+            skip_agents = frozenset({agents.CLAUDE})
+            print("crr revive: auth expired — skipping Claude sessions "
+                  "(strikes frozen until auth is restored); "
+                  "sessions of other agents are still revived", file=sys.stderr)
+        else:
+            print("crr revive: auth expired — skipping revival pass "
+                  "(strikes frozen until auth is restored)", file=sys.stderr)
 
     with mutation_lock(sd):
         _verify_guessed_sids(store, _now())  # upgrade guessed sids before reviving
-        if auth_expired:
+        if auth_expired and not skip_agents:
             scan = store.scan()
             outcome = reviver.RevivalOutcome([], [], [])
         else:
@@ -3669,6 +3870,12 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
                 # (#167) And without this it revives a conversation the user
                 # ended with /exit in a tab crr doesn't track.
                 exits=transcript_source.RealExitLog(),
+                # (#146) The same three questions for an agent other than
+                # Claude Code, answered from that agent's own files and
+                # processes, never from Claude's.
+                agent_transcripts=_agent_transcript_sources(),
+                agent_running_sids=_AgentRunningSids(controller),
+                skip_agents=skip_agents,
             )
     for name, reason in scan.problems:
         print(f"crr revive: skipped unreadable journal file {name}: {reason}", file=sys.stderr)
@@ -3897,9 +4104,9 @@ def _kick_dropped_bridges(
     # machine had more than one state file, one of them nineteen.
     states = read_session_state()
 
-    for entry in entries:
-        if entry.get("claude") is None:
-            continue
+    # Claude sessions only (#146): the link being watched is Claude Code's,
+    # and so is the state file that says it dropped.
+    for entry in _claude_sessions(entries):
         pid = entry["pid"]
         sid = entry["claude"]["session_id"]
         sid8 = sid[:8]
@@ -4149,7 +4356,9 @@ def _post_reauth_recovery(
     second copy. So is one the user ended with ``/exit`` (#167).
     """
     kick_store = bridge_kicks.KickHistoryStore(sd)
-    entries = [e for e in store.scan().entries if e.get("claude") is not None]
+    # Claude sessions only (#146): it is Claude Code's login that was just
+    # renewed. Another agent's crashed session is the ordinary sweep's.
+    entries = _claude_sessions(store.scan().entries)
     for entry in entries:
         kick_store.reset(entry["claude"]["session_id"])
 
@@ -4960,6 +5169,19 @@ def _takeover(
          state is reachable and reported honestly; the close flag armed in
          step 3 still lets a later plain ``crr adopt`` recover it.
     """
+    # (#146) Take over finds and stops a `claude` command line, then adopts
+    # the conversation from Claude's transcripts. Neither applies to a
+    # session of another agent, so it is refused before any process is
+    # looked for.
+    for journaled_entry in store.scan().entries:
+        if ((journaled_entry.get("claude") or {}).get("session_id") == sid
+                and agents.kind_of(journaled_entry) != agents.CLAUDE):
+            kind = agents.kind_of(journaled_entry)
+            return False, (
+                f"{sid[:8]} is a {kind} session: Take over stops a "
+                f"'claude --resume' process and does not apply; exit the running "
+                f"{agents.get(kind).binary} in its own terminal, and crr revives "
+                "this one once nothing else runs it")
     proc = controller.find_resume_process(sid)
     if proc is None:
         if sid in controller.running_sessions().stated:
@@ -5398,6 +5620,9 @@ def _rescue_check(_args: argparse.Namespace) -> int:
                 running_sids=process_probe.PsProcessController(
                     config.get("interop_timeout_seconds")).resume_session_ids(),
                 exits=transcript_source.RealExitLog(),
+                agent_transcripts=_agent_transcript_sources(),
+                agent_running_sids=_AgentRunningSids(process_probe.PsProcessController(
+                    config.get("interop_timeout_seconds"))),
             )
         rescue.mark_revived(sd, boot_id)
     live = tmux_spawner.list_sessions() if tmux_spawner.available() else set()
@@ -6472,8 +6697,8 @@ def _cmd_web(args: argparse.Namespace) -> int:
             _post_reauth_recovery(store, archive, boot, probe, controller, flags,
                                    config, sd, tmux_spawner)
 
-        _owners = probe.claude_pids(
-            [e["pid"] for e in entries if e.get("claude") is not None])
+        _owners = _session_owners(
+            probe, [e for e in entries if e.get("claude") is not None])
         _running = controller.running_sessions()
         # One scan of Claude Code's state files per poll, for both the
         # reachability badge and the version row.
@@ -6498,6 +6723,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
             running_sids=set(_running.sids),
             stoppable_sids=set(_running.named),
             claude_owners=_owners,
+            agent_running_sids=_AgentRunningSids(controller),
             context_tight_fraction=config.get("context_tight_fraction"),
             context_compact_fraction=config.get("context_compact_fraction"),
             autokick_config_default=config.get("remote_control_autokick"),

@@ -133,7 +133,10 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # v39 (2027-01-01): tray_poll_interval_seconds / tray_heartbeat_fresh_polls /
     # tray_claim_timeout_seconds / tray_result_timeout_seconds /
     # tray_wait_step_seconds (#161 — tab handoff to the Windows tray app).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 39
+    # v40, v41: reserved for work done in parallel with v42.
+    # v42: qwen_tracking (#146 — the shims' `qwen` wrapper, off by default).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 42
+    assert cfg.DEFAULTS["qwen_tracking"] is False
     assert cfg.DEFAULTS["tray_poll_interval_seconds"] == 2.0
     assert cfg.DEFAULTS["tray_heartbeat_fresh_polls"] == 5
     assert cfg.DEFAULTS["tray_claim_timeout_seconds"] == 8.0
