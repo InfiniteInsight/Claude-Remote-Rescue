@@ -220,6 +220,7 @@ def test_terminate_group_does_not_escalate_when_the_group_only_zombies():
 
 # --- #42: the exit-poll granularity has a name ------------------------------
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
 def test_terminate_group_polls_at_the_named_granularity(monkeypatch):
     # How often terminate_group looks whether the group is gone was a bare
     # sleep(0.1). It is a named module constant now, like the other adapters'
