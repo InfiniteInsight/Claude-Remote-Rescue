@@ -545,6 +545,44 @@ No tag or release has been cut yet. This section describes everything on
   - Config defaults v41 adds `session_end_keep_days` (30) and
     `session_end_log_max_bytes` (65536; 0 = no log). `crr gc` also drops
     recorded ends older than the first.
+- **The New session picker's extras on the dashboard page** (page v91).
+  The endpoints above now have their controls, all inside the picker:
+  - **First prompt**: a multi-line box under the folder list, sent with
+    Start. Shown only when the dashboard login is on; otherwise the reason
+    takes its place with an **Open Settings** button, and Start still
+    works without a prompt. The size is checked as you type in bytes, not
+    characters (an accented letter is two, an emoji four), with a count
+    near the limit, and an over-long prompt cannot be sent. A blank box
+    sends no prompt.
+  - **Session limit**: "N of M running" beside Start. At the limit Start
+    is off and the line says why, with **Check again**. When tmux could
+    not be asked, the line says the count is unknown; it does not show 0.
+  - **New folder** and **Clone a repository**: two buttons under the
+    list, each opening a one-line form that acts in the folder being
+    shown. On success the picker opens the new folder; on a refusal the
+    message is shown and what you typed stays. Enter in these fields
+    submits that form and never starts a session.
+  - A clone shows that it is running and cannot be sent twice. The picker
+    can be closed meanwhile: the result is in the picker when it is
+    opened again, and in the notice bar if it arrived while closed. If
+    you browsed elsewhere while it ran, the picker stays where you are
+    and offers **Open folder**. Clone is not shown when
+    `new_session_clone = false`; without the dashboard login, or without
+    `git` on the host, one line says why.
+  - **Pinned folders**: a **Pin** / **Unpin** button for the folder being
+    shown, and a row of pins above the list. A pinned folder that is gone
+    is struck through and marked missing, with a cross to unpin it; one
+    the host could not check is marked "not checked". If the pin store
+    cannot be read, a line says so.
+  - Every picker request reloads the page to the login screen when the
+    session has expired. The picker scrolls as a whole on a short screen,
+    with its title and the Start row kept in view.
+  - Folder names, addresses and git's error text are shown as plain text
+    only.
+  - Driven in Chromium at 1100px and 390px against real tmux with a
+    stand-in program in place of `claude` and a stand-in in place of
+    `git`. Not tried against a real Claude Code, a real git host or a
+    real phone.
 
 ### Changed
 
@@ -1177,6 +1215,9 @@ No tag or release has been cut yet. This section describes everything on
   Counted: archive records the reviver would still revive (any reason that is
   not a final one such as `closed`, `dismissed` or `gave-up`) from an earlier
   boot. Installing tmux is the fix; the next shell start then revives them.
+- The Terminal view's input hint was cut off on a phone ("Type into the
+  terminal (no E"). It now reads "Type here (no Enter)", which fits at
+  390px.
 
 ### Security
 

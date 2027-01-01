@@ -285,7 +285,12 @@ dashboard service can already do in a shell:
 
 All of these requests go through the Host allowlist and the dashboard login
 like every other route, and each POST needs the JSON content type. Folder and
-directory names reach the page through `textContent` only.
+directory names, pinned paths, repository addresses and every message these
+endpoints return (git's error line included) reach the page through
+`textContent` only. What the page itself checks (the prompt's size, Start
+switched off at the session limit, no Clone button without the login) is a
+convenience for the person using it: each rule above is enforced by the
+server whatever a page sends.
 
 **Folder trust stays with Claude Code.** A project folder can carry its own
 Claude Code settings and hooks, which is why Claude Code asks before it

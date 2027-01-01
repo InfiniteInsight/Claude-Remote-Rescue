@@ -100,32 +100,39 @@ under that name. Two things to know:
   off (the picker then says new sessions are off on this machine). See
   [SECURITY.md](SECURITY.md).
 
-The endpoints behind the picker take more than the picker sends yet; the
-page's controls for these are still to come, and each is described in
+The picker has five more controls. Each is described in
 [SECURITY.md](SECURITY.md):
 
-- **A first prompt.** `POST /api/new-session` accepts `"prompt"` beside
-  `"cwd"`, and the session starts with that message. From the dashboard
-  this needs the dashboard login to be on; `crr new DIR --prompt TEXT` does
-  the same from a shell.
+- **A first prompt.** A box under the folder list: what you type there is
+  the session's first message. It needs the dashboard login to be on;
+  without it the box is replaced by the reason and an **Open Settings**
+  button, and Start still works without a prompt. The limit is
+  `new_session_prompt_max_bytes` (8000) bytes, counted as you type, and a
+  prompt cannot begin with `-`. `crr new DIR --prompt TEXT` does the same
+  from a shell.
 - **A limit.** At most `new_session_max_live` (8) sessions started this way
-  run at once; the next start is refused until one ends. Sessions you
-  started in a terminal do not count. `0` means no limit.
-- **A new folder.** `POST /api/mkdir` with `{"parent", "name"}` creates one
-  folder inside a folder that exists: no missing parents, nothing
-  overwritten, and a name that is a single plain component. The reply
-  carries the new folder's `path`.
-- **Clone a repository.** `POST /api/clone` with `{"parent", "url"}` (and
-  optionally `"name"`) runs `git clone` into a new folder and replies with
-  its `path`. It needs the dashboard login to be on, accepts only
-  `https://`, `ssh://` and `user@host:path` addresses, and is stopped after
-  `new_session_clone_timeout_seconds` (90). `new_session_clone = false`
-  turns it off.
-- **Pinned folders.** `POST /api/pins` with `{"op": "pin" | "unpin",
-  "path"}` keeps your own short list of folders (up to
-  `new_session_pin_cap`, 20) on the host, so it is the same on every
-  device. `GET /api/dirs` returns it as `pinned`; a pinned folder that has
-  been deleted stays listed, marked missing, until you unpin it.
+  run at once. The picker shows "N of M running" and turns Start off at
+  the limit until one ends. Sessions you started in a terminal do not
+  count. `0` means no limit.
+- **New folder.** Creates one folder inside the folder you are looking at
+  and opens it: no missing parents, nothing overwritten, and a name that
+  is a single plain component.
+- **Clone a repository.** Runs `git clone` into a new folder inside the
+  folder you are looking at and opens it. It needs the dashboard login to
+  be on, accepts only `https://`, `ssh://` and `user@host:path` addresses,
+  and is stopped after `new_session_clone_timeout_seconds` (90). The
+  picker shows that a clone is running, you can close it meanwhile, and
+  the result (or git's error) is there when you come back.
+  `new_session_clone = false` removes the button.
+- **Pinned folders.** **Pin** keeps the folder you are looking at in a row
+  at the top of the picker (up to `new_session_pin_cap`, 20). The list is
+  stored on the host, so it is the same on every device. A pinned folder
+  that has been deleted stays in the row, marked missing, until you unpin
+  it.
+
+The endpoints behind them are `POST /api/new-session` (`"prompt"` beside
+`"cwd"`), `POST /api/mkdir`, `POST /api/clone` and `POST /api/pins`;
+`GET /api/dirs` tells the page which of them are on offer.
 
 **Terminal and Chat.** Every card has a **Chat** button. It opens that
 session full-screen on a phone (a panel on a desktop) with two tabs:

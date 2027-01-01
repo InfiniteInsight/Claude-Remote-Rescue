@@ -377,6 +377,28 @@ under the adopted placeholder and the watchdog re-keys it.
   `_login_enabled_with_passphrase` (cli.py), the single answer to "is the
   dashboard login enabled" that `/api/dirs` also reports from (`prompt`,
   `clone`; contract v3).
+- **The page offers only what the listing says it can.** The picker's
+  controls for these extras are drawn from the `/api/dirs` answer it
+  already has, and nothing is offered before one arrives: the prompt box
+  when `prompt` is `available` (the login reason and a button to Settings
+  in its place when it is `login-required`), Clone when `clone` is
+  `available` (a one-line reason for `login-required` and `no-git`,
+  nothing for `off`), and Start off when `limits.live` has reached
+  `limits.max_live`. A null `live` is shown as "could not count" and does
+  not block Start; a pin with `exists` null is "not checked", never
+  "missing"; `pinned_degraded` is a line of its own. The page counts the
+  prompt in UTF-8 bytes (`TextEncoder`) against `limits.prompt_max_bytes`,
+  because that is what the server counts, and sends no `prompt` key for a
+  blank box. These are conveniences: every rule is still the server's,
+  and each refusal is shown with the server's own message.
+- **New folder, Clone and Pin act on the listed folder,** the one the
+  server last confirmed, never on a path typed and not opened. A clone's
+  request outlives the picker: its progress and result are kept apart
+  from the listing, so closing and reopening loses neither, and a clone
+  that finishes after the user has moved elsewhere leaves the path box
+  alone and offers a button to go there (Start must never land in a
+  folder the user did not choose). All text from the server, including
+  git's error tail, reaches the page through `textContent`.
 
 Deliberately absent: starting `claude` with permission-skipping flags,
 git options on a clone (branch, depth, submodules), and opening a terminal
