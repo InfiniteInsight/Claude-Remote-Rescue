@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from crr.adapters import claude_trust, dir_browser
+from crr.adapters import claude_trust, dir_browser, dir_maker
 from crr.core.ports import DirListing
 
 _POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="POSIX permissions and symlinks")
@@ -90,6 +90,73 @@ def test_is_dir_is_unknown_for_a_directory_that_cannot_be_entered(tmp_path, monk
     # tmux would start the pane somewhere else; don't call that a usable folder.
     monkeypatch.setattr(dir_browser.os, "access", lambda _p, _m: False)
     assert dir_browser.OsDirectoryBrowser().is_dir(str(tmp_path)) is None
+
+
+# --- OsDirectoryMaker ------------------------------------------------------
+
+def test_make_dir_creates_exactly_one_directory(tmp_path):
+    target = tmp_path / "new"
+    assert dir_maker.OsDirectoryMaker().make_dir(str(target)) == "created"
+    assert target.is_dir() and list(target.iterdir()) == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["new"]
+
+
+def test_make_dir_never_creates_parents(tmp_path):
+    assert dir_maker.OsDirectoryMaker().make_dir(str(tmp_path / "a" / "b")) == "missing"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_make_dir_under_a_file_is_missing(tmp_path):
+    (tmp_path / "file").write_text("x")
+    assert dir_maker.OsDirectoryMaker().make_dir(str(tmp_path / "file" / "sub")) == "missing"
+
+
+def test_make_dir_never_overwrites_anything_already_there(tmp_path):
+    maker = dir_maker.OsDirectoryMaker()
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "dir" / "keep.txt").write_text("keep")
+    (tmp_path / "file").write_text("keep")
+    assert maker.make_dir(str(tmp_path / "dir")) == "exists"
+    assert maker.make_dir(str(tmp_path / "file")) == "exists"
+    assert (tmp_path / "dir" / "keep.txt").read_text() == "keep"
+    assert (tmp_path / "file").read_text() == "keep"
+
+
+@_POSIX_ONLY
+def test_make_dir_does_not_follow_a_symlink_at_the_destination(tmp_path):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    (tmp_path / "dangling").symlink_to(tmp_path / "gone")
+    maker = dir_maker.OsDirectoryMaker()
+    assert maker.make_dir(str(tmp_path / "link")) == "exists"
+    assert maker.make_dir(str(tmp_path / "dangling")) == "exists"
+    assert not (tmp_path / "gone").exists()
+
+
+@_POSIX_ONLY
+def test_make_dir_takes_its_mode_from_the_umask(tmp_path):
+    old = os.umask(0o027)
+    try:
+        assert dir_maker.OsDirectoryMaker().make_dir(str(tmp_path / "new")) == "created"
+    finally:
+        os.umask(old)
+    assert (tmp_path / "new").stat().st_mode & 0o777 == 0o750
+
+
+def test_make_dir_reports_denied_and_failed_without_raising(tmp_path, monkeypatch):
+    maker = dir_maker.OsDirectoryMaker()
+
+    def boom(exc):
+        def _mkdir(path):
+            raise exc
+        return _mkdir
+
+    monkeypatch.setattr(dir_maker.os, "mkdir", boom(PermissionError(13, "denied")))
+    assert maker.make_dir(str(tmp_path / "x")) == "denied"
+    monkeypatch.setattr(dir_maker.os, "mkdir", boom(OSError(28, "No space left on device")))
+    assert maker.make_dir(str(tmp_path / "x")) == "failed"
+    monkeypatch.setattr(dir_maker.os, "mkdir", boom(ValueError("embedded null byte")))
+    assert maker.make_dir(str(tmp_path / "x")) == "failed"
 
 
 # --- ClaudeFolderTrust -----------------------------------------------------

@@ -230,6 +230,95 @@ def test_browse_drops_names_that_could_not_be_a_single_path_component():
     assert [e["name"] for e in out["entries"]] == ["ok"]
 
 
+# --- clean_name / make_folder ----------------------------------------------
+
+class FakeMaker:
+    """Records what it was asked to create; ``answers`` maps a path to the
+    state the real adapter would report (default ``"created"``)."""
+
+    def __init__(self, answers=None):
+        self.made = []
+        self._answers = dict(answers or {})
+
+    def make_dir(self, path):
+        self.made.append(path)
+        return self._answers.get(path, "created")
+
+
+@pytest.mark.parametrize("name", [
+    "proj", "my project", "a.b", ".hidden", "naïve-日本語", "x" * 255, "semi;colon",
+    "#(touch PWNED)", "$(id)", "a-b", "with'quote",
+])
+def test_clean_name_returns_one_path_component_unchanged(name):
+    assert new_session.clean_name(name) == name
+
+
+@pytest.mark.parametrize("name", [
+    "", ".", "..", "a/b", "/abs", "a/", "../up", "..\x00", "nul\x00byte",
+    "new\nline", "tab\tin", "esc\x1b[0m", "del\x7f",
+    " leading", "trailing ", "\u00a0nbsp-leading",
+    "-rf", "--upload-pack=x",
+    "x" * 256, "é" * 128,                    # 256 bytes: the limit is bytes
+    "lone\ud800surrogate",
+    5, None, ["a"], b"bytes",
+])
+def test_clean_name_refuses_anything_but_a_plain_single_component(name):
+    with pytest.raises(new_session.FolderNameError):
+        new_session.clean_name(name)
+
+
+def _make(parent, name, *, maker=None, browser=None):
+    maker = maker or FakeMaker()
+    res = new_session.make_folder(browser or FakeBrowser(_TREE, denied={"/root"}),
+                                  maker, parent=parent, name=name)
+    return maker, res
+
+
+def test_make_folder_creates_one_directory_inside_an_existing_folder():
+    maker, res = _make("/home/u/projects", "new-thing")
+    assert res.ok and res.path == "/home/u/projects/new-thing"
+    assert maker.made == ["/home/u/projects/new-thing"]
+    assert "/home/u/projects/new-thing" in res.message
+
+
+def test_make_folder_normalizes_the_parent_and_joins_at_the_root():
+    maker, res = _make("/home/u/projects/../", "x")
+    assert res.ok and maker.made == ["/home/u/x"]
+    maker, res = _make("/", "x")
+    assert res.ok and res.path == "/x"
+
+
+@pytest.mark.parametrize("parent", ["relative", "", "~", None, 5, "/has\x00nul",
+                                    "/no/such/dir"])
+def test_make_folder_refuses_a_parent_that_is_not_an_existing_directory(parent):
+    maker, res = _make(parent, "x")
+    assert not res.ok and maker.made == [] and res.path is None
+
+
+def test_make_folder_refuses_when_the_parent_cannot_be_confirmed():
+    maker, res = _make("/mnt/flaky", "x", browser=FakeBrowser(_TREE, unknown={"/mnt/flaky"}))
+    assert not res.ok and "cannot confirm" in res.message and maker.made == []
+
+
+@pytest.mark.parametrize("name", ["..", ".", "a/b", "", "../../etc", "x\x00", "-p", " x"])
+def test_make_folder_refuses_a_bad_name_before_touching_the_filesystem(name):
+    maker, res = _make("/home/u", name)
+    assert not res.ok and maker.made == []
+
+
+@pytest.mark.parametrize("state, says", [
+    ("exists", "already"),
+    ("missing", "no longer"),
+    ("denied", "permission"),
+    ("failed", "could not"),
+    ("something-new", "could not"),        # an answer this build does not know is not success
+])
+def test_make_folder_reports_each_failure_without_os_detail(state, says):
+    maker, res = _make("/home/u", "x", maker=FakeMaker({"/home/u/x": state}))
+    assert not res.ok and says in res.message and res.path is None
+    assert "Errno" not in res.message
+
+
 # --- suggested_dirs --------------------------------------------------------
 
 def _claude(sid=_SID):

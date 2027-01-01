@@ -314,6 +314,7 @@ def handle_request(
     tunnel_action_provider: Callable[[str], dict[str, Any]] | None = None,
     dirs_provider: Callable[[str, bool], dict[str, Any]] | None = None,
     new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
+    mkdir_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode: bool = False,
@@ -751,6 +752,30 @@ def handle_request(
                     "start the session without a prompt.",
                     False))
             ok, message, degraded = new_session_provider(cwd, prompt)
+            return _json(200 if ok else 409, _action_result(ok, message, degraded))
+
+        if path == "/api/mkdir":
+            # The folder picker's "New folder": one new directory inside a
+            # folder that exists. Same CSRF posture as /api/new-session, and
+            # off with it (no provider, 503). The body is EXACTLY
+            # {"parent": "<path>", "name": "<name>"}: there is no switch for
+            # creating missing parents, choosing a mode or replacing what is
+            # there. The provider owns the path and name rules
+            # (new_session.make_folder) and reports a refusal as ok=False
+            # (409) in the action envelope.
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            if not isinstance(data, dict) or set(data) != {"parent", "name"} \
+                    or not all(isinstance(data[k], str) and data[k] for k in ("parent", "name")):
+                return _plain(400, 'expected {"parent": "<absolute path>", "name": "<folder name>"}')
+            if mkdir_provider is None:
+                return _plain(503, "new sessions unavailable")
+            ok, message, degraded = mkdir_provider(data["parent"], data["name"])
             return _json(200 if ok else 409, _action_result(ok, message, degraded))
 
         if path == "/api/reauth":

@@ -108,6 +108,9 @@ page's controls for these are still to come, and each is described in
   `"cwd"`, and the session starts with that message. From the dashboard
   this needs the dashboard login to be on; `crr new DIR --prompt TEXT` does
   the same from a shell.
+- **A new folder.** `POST /api/mkdir` with `{"parent", "name"}` creates one
+  folder inside a folder that exists: no missing parents, nothing
+  overwritten, and a name that is a single plain component.
 
 ![Discoverable sessions, each with Adopt and Take over](docs/screenshots/discovery.png)
 

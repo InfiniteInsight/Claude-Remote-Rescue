@@ -51,7 +51,7 @@ from crr.adapters import boot_linux, boot_macos, boot_windows
 from crr.adapters import launchd, process_probe, session_state, state_dir, systemd, tab_spawn, tailscale, tmux, transcript_source
 from crr.adapters import diagnostics_windows, host, scheduled_task, tab_spawn_linux, tab_spawn_windows
 from crr.adapters import interactive_path
-from crr.adapters import claude_trust, dir_browser
+from crr.adapters import claude_trust, dir_browser, dir_maker
 from crr.adapters import (power_hold_linux, power_hold_macos,
                           power_hold_windows, power_source, power_state)
 from crr.adapters import harden_windows
@@ -5072,6 +5072,7 @@ def make_web_handler(
     tunnel_action_provider: Callable[[str], dict] | None = None,
     dirs_provider: Callable[[str, bool], dict] | None = None,
     new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
+    mkdir_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode_fn: Callable[[], bool] | None = None,
@@ -5149,6 +5150,7 @@ def make_web_handler(
                 tunnel_action_provider=tunnel_action_provider,
                 dirs_provider=dirs_provider,
                 new_session_provider=new_session_provider,
+                mkdir_provider=mkdir_provider,
                 auth_enabled=auth_enabled and auth_check is not None,
                 auth_check=auth_check,
                 # web.handle_request's gate checks auth_enabled first (elif
@@ -6119,9 +6121,17 @@ def _cmd_web(args: argparse.Namespace) -> int:
                                  prompt=prompt)
         return res.ok, res.message, res.degraded
 
-    # `new_session = false` removes BOTH endpoints: with no provider the
-    # listing is a 404 and the start a 503, so the dashboard can neither
-    # read directory names nor start anything new.
+    def mkdir_provider(parent: str, name: str) -> tuple[bool, str, bool]:
+        # The picker's "New folder": exactly one directory, inside a folder
+        # that exists, never over anything (new_session.make_folder).
+        res = new_session.make_folder(
+            dir_browser.OsDirectoryBrowser(), dir_maker.OsDirectoryMaker(),
+            parent=parent, name=name)
+        return res.ok, res.message, False
+
+    # `new_session = false` removes EVERY picker endpoint: with no provider
+    # the listing is a 404 and each POST a 503, so the dashboard can neither
+    # read directory names, nor start anything new, nor create a folder.
     new_session_on = config.get("new_session")
 
     def recall_provider(query: str, sid: str | None) -> dict:
@@ -6180,6 +6190,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         tunnel_action_provider=tunnel_action_provider,
         dirs_provider=dirs_provider if new_session_on else None,
         new_session_provider=new_session_provider if new_session_on else None,
+        mkdir_provider=mkdir_provider if new_session_on else None,
         # Fail-closed on a corrupt store (spec 2026-08-26 revision): the
         # gate must activate even though `login_enabled()` itself stays
         # False on corrupt (see dashboard_auth.DashboardAuthStore._read).

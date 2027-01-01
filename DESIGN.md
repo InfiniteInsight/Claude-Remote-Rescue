@@ -257,8 +257,16 @@ under the adopted placeholder and the watchdog re-keys it.
   set where the session cookie is checked, so it cannot disagree with the
   check that let the request in.
 
+- **New folder is one `mkdir`.** `new_session.make_folder` checks the
+  parent through the `DirectoryBrowser` port (True only: "could not tell"
+  refuses), checks the name with `clean_name` (one component, returned
+  unchanged or refused), and calls the `DirectoryMaker` port, whose adapter
+  is a single `os.mkdir`: no parents, and a failure if anything is already
+  there. The write side is its own port and adapter so `dir_browser` stays
+  a read.
+
 Deliberately absent: starting `claude` with permission-skipping flags,
-cloning a repository, creating folders, and opening a terminal tab (the
+cloning a repository, and opening a terminal tab (the
 session is for the phone; `crr untrack` re-homes it into a tab later).
 
 ### Restore-prompt UX (Phase 3)

@@ -65,7 +65,7 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
             settings_provider=None, settings_writer=None, qr_svg_provider=None,
             machines_provider=None, reauth_provider=None, reauth_code_provider=None,
             tunnel_provider=None, tunnel_writer=None, tunnel_action_provider=None,
-            dirs_provider=None, new_session_provider=None,
+            dirs_provider=None, new_session_provider=None, mkdir_provider=None,
             query="", auth_enabled=False, auth_check=None, setup_mode=False,
             login_provider=None,
             logout_provider=None, dashboard_auth_provider=None, bootstrap_state=None):
@@ -93,6 +93,7 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
         tunnel_action_provider=tunnel_action_provider,
         dirs_provider=dirs_provider,
         new_session_provider=new_session_provider,
+        mkdir_provider=mkdir_provider,
         query=query,
         allowed_hosts=ALLOWED,
         allowed_suffixes=SUFFIXES,
@@ -3248,6 +3249,92 @@ def test_a_start_without_a_prompt_still_needs_no_login():
     r = _new_session_post({"cwd": "/home/u/p"},
                           lambda cwd, prompt: seen.append(prompt) or (True, "x", False))
     assert r.status == 200 and seen == [None]
+
+
+# --- POST /api/mkdir (the picker's "New folder") -----------------------------
+
+def _mkdir_post(body, provider=None, ctype="application/json", **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    headers.update(kw.pop("headers", {}))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/mkdir", body=raw, headers=headers,
+                   mkdir_provider=provider, **kw)
+
+
+def test_mkdir_post_passes_parent_and_name_and_answers_with_the_action_envelope():
+    seen = []
+
+    def provider(parent, name):
+        seen.append((parent, name))
+        return True, "created /home/u/new", False
+
+    r = _mkdir_post({"parent": "/home/u", "name": "new"}, provider)
+    assert r.status == 200
+    assert seen == [("/home/u", "new")]
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is True and body["message"] == "created /home/u/new"
+
+
+def test_mkdir_post_reports_a_refusal_as_409():
+    r = _mkdir_post({"parent": "/home/u", "name": ".."},
+                    lambda parent, name: (False, "new folder: folder name cannot be ..", False))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is False
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"parent": "/home/u"},
+    {"name": "x"},
+    {"parent": "", "name": "x"},
+    {"parent": "/home/u", "name": ""},
+    {"parent": 5, "name": "x"},
+    {"parent": "/home/u", "name": ["x"]},
+    {"parent": "/home/u", "name": None},
+    {"parent": "/home/u", "name": "x", "parents": True},     # no mkdir -p switch
+    {"parent": "/home/u", "name": "x", "mode": "0777"},
+    {"path": "/home/u/x"},
+])
+def test_mkdir_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _mkdir_post(body, lambda parent, name: called.append(name) or (True, "x", False))
+    assert r.status == 400
+    assert called == []
+
+
+def test_mkdir_post_requires_a_json_content_type():
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _mkdir_post({"parent": "/home/u", "name": "x"},
+                        lambda parent, name: called.append(name), ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+def test_mkdir_post_without_a_provider_is_503():
+    # Wired to None when `new_session = false`, like /api/new-session.
+    assert _mkdir_post({"parent": "/home/u", "name": "x"}).status == 503
+
+
+def test_mkdir_post_is_behind_the_host_allowlist_and_the_login_gate():
+    called = []
+    provider = lambda parent, name: called.append(name) or (True, "x", False)  # noqa: E731
+    body = {"parent": "/home/u", "name": "x"}
+    assert _mkdir_post(body, provider, host="evil.com").status == 403
+    assert _mkdir_post(body, provider, auth_enabled=True,
+                       auth_check=lambda _c: False).status == 401
+    assert _mkdir_post(body, provider, setup_mode=True).status == 401
+    assert called == []
+
+
+def test_mkdir_is_not_a_get():
+    assert _handle("GET", "/api/mkdir",
+                   mkdir_provider=lambda parent, name: (True, "x", False)).status == 404
 
 
 def test_page_has_a_new_session_button_in_the_header_beside_settings():

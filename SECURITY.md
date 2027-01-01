@@ -175,8 +175,30 @@ dashboard service can already do in a shell:
     runs, and Claude Code stores it in the conversation's transcript like
     any message. Do not put a secret in it.
 
-Both requests go through the Host allowlist and the dashboard login like
-every other route, and the POST needs the JSON content type. Folder and
+- **Creating one folder.** `POST /api/mkdir` takes exactly `parent` and
+  `name` and makes that one directory, as a plain `mkdir` by the service
+  user (mode from its umask).
+  - `parent` must be an absolute path that is already a directory the
+    service user can enter. Nothing above the new folder is ever created,
+    and a parent crr cannot confirm is a refusal.
+  - `name` must be a single path component: no `/`, no NUL, not `.` or
+    `..`, at most 255 bytes, no control characters, no leading or trailing
+    space, and not starting with `-`. So the new folder can only be
+    directly inside `parent`; `..` and `a/b` are refused before the
+    filesystem is touched.
+  - Anything already at that path (a folder, a file, a symlink, even a
+    dangling one) is a refusal. Nothing is overwritten and no link is
+    followed.
+  - The reply says whether it worked, never the operating system's error
+    text.
+
+  Like the listing, it is not confined to your home directory, and it does
+  not need the dashboard login: with the login switched off, anyone who can
+  reach the dashboard can create empty folders wherever the service user
+  can write.
+
+All of these requests go through the Host allowlist and the dashboard login
+like every other route, and each POST needs the JSON content type. Folder and
 directory names reach the page through `textContent` only.
 
 **Folder trust stays with Claude Code.** A project folder can carry its own
@@ -187,7 +209,7 @@ your phone cannot by itself make an untrusted folder trusted.
 
 If you do not want this surface, set `new_session = false` in
 `config.toml` and restart the dashboard: `/api/dirs` then answers `404` and
-`/api/new-session` `503`.
+`/api/new-session` and `/api/mkdir` answer `503`.
 
 ## What crr does *not* do
 

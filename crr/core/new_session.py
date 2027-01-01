@@ -50,12 +50,21 @@ from crr.core import contracts
 from crr.core.classifier import is_stale_shell
 from crr.core.discovery import ADOPTED_BOOT_ID, adopted_pid
 from crr.core.journal import JournalStore, new_entry
-from crr.core.ports import BootIdentity, DirectoryBrowser, FolderTrust, TmuxSpawner
+from crr.core.ports import (
+    BootIdentity,
+    DirectoryBrowser,
+    DirectoryMaker,
+    FolderTrust,
+    TmuxSpawner,
+)
 from crr.core.reviver import exit_hook_argv, remote_control_flag_argv, remote_control_name
 
 # Linux's PATH_MAX. Not a judgment call: nothing longer can name a directory,
 # so a longer string is rejected before it reaches the filesystem at all.
 _PATH_MAX = 4096
+# NAME_MAX, in bytes, on every filesystem crr's hosts use (ext4, btrfs, xfs,
+# APFS, and DrvFs under WSL). The same kind of limit as _PATH_MAX.
+_NAME_MAX = 255
 
 
 class PathError(ValueError):
@@ -134,6 +143,100 @@ def browse(
     }
     contracts.validate_dirs_payload(payload)
     return payload
+
+
+class FolderNameError(ValueError):
+    """A name ``make_folder`` will not create. ``str()`` is safe to show."""
+
+
+def clean_name(name: Any) -> str:
+    """``name`` as the single path component of a folder crr will create,
+    returned unchanged, or ``FolderNameError``.
+
+    Stricter than what a filesystem accepts, because the name comes from a
+    web request and the folder is then used by people and by other tools:
+
+    - text, valid UTF-8, at most ``_NAME_MAX`` bytes, not empty;
+    - one component: no ``/``, no NUL, and not ``.`` or ``..``, so it can
+      only ever name something directly inside the chosen parent;
+    - no control characters (a new line or an escape sequence in a folder
+      name is a trap for every later ``ls``);
+    - no leading or trailing whitespace (a typo that is hard to see and
+      hard to remove);
+    - not starting with ``-`` (crr passes paths as absolute argv words, but
+      the user's own later ``rm``/``cd`` of that name would read an option).
+    """
+    if not isinstance(name, str):
+        raise FolderNameError("folder name must be text")
+    if name in ("", ".", ".."):
+        raise FolderNameError("folder name cannot be empty, '.' or '..'")
+    if "/" in name or "\x00" in name:
+        raise FolderNameError("folder name must be a single name, with no '/' in it")
+    try:
+        size = len(name.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise FolderNameError("folder name is not valid text") from None
+    if size > _NAME_MAX:
+        raise FolderNameError(f"folder name is too long (the limit is {_NAME_MAX} bytes)")
+    if any(unicodedata.category(ch) == "Cc" for ch in name):
+        raise FolderNameError("folder name has a control character in it")
+    if name != name.strip():
+        raise FolderNameError("folder name cannot begin or end with a space")
+    if name.startswith("-"):
+        raise FolderNameError("folder name cannot begin with '-'")
+    return name
+
+
+class FolderResult(NamedTuple):
+    ok: bool
+    message: str
+    # The created folder, so a caller can go straight to it. None on refusal.
+    path: str | None = None
+
+
+def checked_parent(browser: DirectoryBrowser, parent: Any, what: str) -> str:
+    """``parent`` as a clean absolute path that IS an enterable directory,
+    or ``PathError`` (whose message is safe to show). "Could not tell" is a
+    refusal: something is about to be created inside it."""
+    folder = normalize_dir(parent)
+    is_dir = browser.is_dir(folder)
+    if is_dir is False:
+        raise PathError(404, f"{what}: {folder} is not a directory")
+    if is_dir is None:
+        raise PathError(403, f"{what}: cannot confirm {folder} is a directory")
+    return folder
+
+
+def make_folder(browser: DirectoryBrowser, maker: DirectoryMaker, *,
+                parent: Any, name: Any) -> FolderResult:
+    """Create the folder ``name`` directly inside ``parent``.
+
+    Exactly one directory. ``parent`` must already be an enterable
+    directory (nothing above the new folder is ever created), ``name`` must
+    pass ``clean_name`` (so the result cannot land anywhere but inside
+    ``parent``), and anything already at that path is a refusal, never an
+    overwrite. Every refusal is decided before the filesystem is written to,
+    or is the filesystem's own answer with the OS detail left out.
+    """
+    try:
+        folder = checked_parent(browser, parent, "new folder")
+        component = clean_name(name)
+    except PathError as exc:
+        return FolderResult(False, str(exc))
+    except FolderNameError as exc:
+        return FolderResult(False, f"new folder: {exc}")
+    path = posixpath.join(folder, component)
+    if len(path) > _PATH_MAX:
+        return FolderResult(False, "new folder: that path is too long")
+    state = maker.make_dir(path)
+    if state == "created":
+        return FolderResult(True, f"created {path}", path)
+    reason = {
+        "exists": f"{path} already exists",
+        "missing": f"{folder} is no longer a directory",
+        "denied": f"no permission to create a folder in {folder}",
+    }.get(state, f"could not create {path}")
+    return FolderResult(False, f"new folder: {reason}")
 
 
 def _epoch(stamp: Any) -> float:

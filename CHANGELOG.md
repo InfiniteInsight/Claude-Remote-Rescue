@@ -242,6 +242,18 @@ No tag or release has been cut yet. This section describes everything on
     verified against the real Claude Code: that it treats a trailing
     argument as the first message is taken from its documented
     `claude "query"` form.
+- **Create a folder from the New session endpoints.** `POST /api/mkdir`
+  with `{"parent": "<absolute path>", "name": "<folder name>"}` makes one
+  new directory inside a folder that exists, and answers with the action
+  envelope. The page has no control for it yet.
+  - Exactly one directory: missing parents are never created, and anything
+    already at that path (a folder, a file, a symlink) is a refusal.
+  - The name must be a single component: no `/`, no NUL, not `.` or `..`,
+    at most 255 bytes, no control characters, no leading or trailing space,
+    not starting with `-`.
+  - The parent must be an enterable directory; one crr cannot confirm is
+    refused. The mode comes from the service's umask.
+  - Off with `new_session = false` (503), like `/api/new-session`.
 
 ### Changed
 
