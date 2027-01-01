@@ -145,7 +145,8 @@ from crr.core import contracts
 # restart scans read only this long before the previous boot's last entry;
 # they read the whole boot before, which a large journal could not finish
 # inside interop_timeout_seconds. 0 scans the whole boot again)
-# v35, v36: not used (numbers set aside for parallel work that needed none)
+# v35: not used (a number set aside for parallel work that needed none)
+# v36: not used (likewise)
 # v37: added session_view / session_input / session_input_max_chars /
 # session_input_key_delay_seconds / session_pane_scrollback_lines /
 # session_pane_max_chars / session_view_poll_seconds /
