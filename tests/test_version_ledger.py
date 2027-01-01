@@ -138,3 +138,10 @@ def test_status_docstring_version_matches_the_shipped_contract():
     claimed = re.search(r"payload \(contract v(\d+)\)", text)
     assert claimed, "status.py's module docstring no longer names its contract version"
     assert int(claimed.group(1)) == contracts.SESSIONS_CONTRACT_VERSION
+
+
+def test_session_end_store_ledger_has_no_holes():
+    # session_ends/<sid>.json (#170) is read back by the watchdog of
+    # whichever crr is installed then.
+    _assert_contiguous(_SRC / "contracts.py", "SESSION_END_STORE_VERSION",
+                       contracts.SESSION_END_STORE_VERSION)

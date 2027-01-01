@@ -324,6 +324,15 @@ TRAY_QUEUE_STORE_VERSION = 1
 # epoch seconds). crr hands tabs to the app only while this is fresh. Brand
 # new: no prior shape; anything else reads as "no tray app".
 TRAY_HEARTBEAT_STORE_VERSION = 1
+# v1: session_ends/<session id>.json (#170) — a conversation's end that the
+# person chose, as Claude Code's SessionEnd hook reported it to `crr hook
+# session-end`: `{"v", "session_id", "reason", "ended_at"}` (`reason` is
+# Claude Code's own word for it, `ended_at` epoch seconds on this host's
+# clock). One file per conversation, newest end wins. Read back by the
+# watchdog of whichever crr is installed then (crr.core.session_end), so a
+# file this build does not understand is no claim of an end, and the
+# conversation revives. Brand new: no prior shape.
+SESSION_END_STORE_VERSION = 1
 
 
 def store_version_ok(raw: Any, current: int) -> bool:
@@ -1530,6 +1539,32 @@ def validate_holder_hold(record: Any) -> None:
         _require_type(record[key], int, f"holder hold '{key}'")
         if isinstance(record[key], bool):
             raise ContractError(f"holder hold '{key}' must be int, got bool")
+
+
+# --------------------------------------------------------------------------
+# A recorded deliberate end (see SESSION_END_STORE_VERSION).
+# --------------------------------------------------------------------------
+
+def validate_session_end_record(record: Any) -> None:
+    """Raise ContractError unless ``record`` is a session-end record this
+    build can read. Which reasons count as deliberate is not decided here:
+    ``crr.core.session_end`` does that, when it writes and again when it
+    reads."""
+    record = _require_mapping(record, "session end")
+    _require_exact_keys(record, ("v", "session_id", "reason", "ended_at"), "session end")
+    version = record["v"]
+    if isinstance(version, bool) or not isinstance(version, int) \
+            or not 1 <= version <= SESSION_END_STORE_VERSION:
+        raise ContractError(
+            f"session end 'v' must be 1..{SESSION_END_STORE_VERSION}, got {version!r}")
+    if not valid_session_id(record["session_id"]):
+        raise ContractError("session end 'session_id' is not a session id")
+    if not isinstance(record["reason"], str) or not record["reason"]:
+        raise ContractError("session end 'reason' must be a non-empty string")
+    at = record["ended_at"]
+    if isinstance(at, bool) or not isinstance(at, (int, float)) \
+            or not math.isfinite(at) or at <= 0:
+        raise ContractError("session end 'ended_at' must be a positive, finite number")
 
 
 # --------------------------------------------------------------------------

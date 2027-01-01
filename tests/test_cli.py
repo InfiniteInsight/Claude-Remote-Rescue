@@ -3049,7 +3049,9 @@ def test_revive_reads_the_exit_log(tmp_path, monkeypatch):
     _revive_with_stub_tmux(monkeypatch, tmp_path)
     monkeypatch.setattr(cli.reviver, "revive_crashed", spy)
     assert cli.main(["revive"]) == 0
-    assert isinstance(seen["exits"], cli.transcript_source.RealExitLog)
+    # (#170) The history file, and crr's own record of SessionEnd hook ends.
+    assert [type(s) for s in seen["exits"].sources] == [
+        cli.transcript_source.RealExitLog, cli.session_end.SessionEndStore]
 
 
 def test_revive_omits_the_left_alone_line_when_none(tmp_path, monkeypatch, capsys):
@@ -5247,7 +5249,8 @@ def test_rescue_check_revive_pass_knows_what_is_already_running(tmp_path, monkey
     monkeypatch.setattr(cli.reviver, "revive_crashed", spy)
     cli.main(["rescue-check"])
     assert seen["running_sids"] == {"a-running-sid"}
-    assert isinstance(seen["exits"], cli.transcript_source.RealExitLog)  # (#167)
+    assert isinstance(seen["exits"].sources[0], cli.transcript_source.RealExitLog)  # (#167)
+    assert isinstance(seen["exits"].sources[1], cli.session_end.SessionEndStore)    # (#170)
 
 
 def test_exec_seam_is_forbidden_unless_a_test_stubs_it():

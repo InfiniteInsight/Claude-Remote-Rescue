@@ -22,17 +22,31 @@ from typing import Any, Mapping, NamedTuple
 from crr.core import contracts
 
 
-def write_json_atomic(target: Path, obj: Any) -> None:
+def write_json_atomic(target: Path, obj: Any, *, mode: int | None = None) -> None:
     """Write ``obj`` as JSON to ``target`` via tmp-file + fsync + rename.
 
     A reader never sees a half-written file, and a crash mid-write leaves
     the previous good file intact. Shared by the journal and archive stores.
+
+    ``mode`` (#170) gives the file exactly those permission bits, from the
+    moment its temp file is created and whatever the umask, and refuses to
+    write through a link planted at the temp name. It is for a file that is
+    not crr's own and may hold secrets; without it the umask decides, as it
+    always has for crr's state files.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.tmp")
     data = json.dumps(obj, ensure_ascii=False, indent=2)
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        if mode is None:
+            fh = open(tmp, "w", encoding="utf-8")
+        else:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                         | getattr(os, "O_NOFOLLOW", 0), mode)
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        with fh:
+            if mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), mode)   # O_CREAT's mode is cut by the umask
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())

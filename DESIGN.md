@@ -238,6 +238,40 @@ a resume) writes, so reopening takes an old `/exit` back. Unreadable files, or
 no turn to compare with, count as not exited, so the fallback is a revival.
 Ctrl+D or closing the window leaves no history row, so those still revive.
 
+**[lesson: an end at the prompt, by invitation only]** (#170) Claude Code's
+documented `SessionEnd` hook says why a session ended, which can cover what
+the history file cannot: an end at the prompt with no typed command (Ctrl+D,
+a double Ctrl+C). Using it means an entry in
+`~/.claude/settings.json`, a file that is the user's, so it is opt-in:
+`crr hooks --install` is the only thing that writes that file, and nothing
+installs the hook on the way past. The merge is pure core
+(`crr.core.claude_hooks`: change crr's own entry, recognised by how its
+command ends, and carry everything else over); the file is an adapter
+(`crr.adapters.claude_settings`: refuse anything it cannot read back whole,
+keep links, modes and a one-time backup); the two meet in `crr.cli`.
+
+The hook runs `crr hook session-end`, which records an end in
+`<state_dir>/session_ends/<sid>.json` and nothing else. The watchdog reads
+that store through the same `ExitLog` port as the history file
+(`session_end.CombinedExitLog`), so the rule is still `ended_by_exit` and a
+reopen still takes an old end back.
+
+Which reasons count was decided against the documentation, not against a
+running Claude Code. The reference lists `clear`, `resume`, `logout`,
+`prompt_input_exit` and `other`. It does not map keys to reasons, and does
+not say which one a closed window, a SIGHUP or a SIGTERM reports, or whether
+the hook runs then at all. So only
+`prompt_input_exit` ("User exited while prompt input was visible") closes a
+conversation. `clear` and `resume` leave the process running on another
+conversation; `logout` is about the account, and everything else that dies
+of a logout comes back after re-login; `other` cannot be told from a kill.
+For the same reason the hook records nothing while crr's own Kick is armed
+on that session: whatever reason Claude Code gives for that stop, it was
+crr's. The group has no `matcher`, so every reason reaches crr and is
+logged (`session_end_hook.log`), which is how the owner can find out what
+their Claude Code reports for a closed window; and no `timeout`, because a
+per-hook timeout raises the 1.5 second budget Claude Code waits at exit.
+
 ### Session operations (all classifier-gated, pid-keyed)
 
 `kick` (restart claude in place, same conversation), `close` (remote

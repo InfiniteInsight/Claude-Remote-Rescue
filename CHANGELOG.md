@@ -498,8 +498,6 @@ No tag or release has been cut yet. This section describes everything on
     stand-in program in place of `claude` and a made-up transcript. Not
     tried against a real Claude Code session or on a real phone: how the
     on-screen keyboard and the message box share the screen is untested.
-- **`autokick_blind_warn_fraction`** (default `0.5`, config defaults v40): the
-  share of live sessions reading Remote Control `unknown` above which
 - **`remote_control_unknown_warn_fraction`** (default `0.5`, config defaults
   v40): the share of live sessions reading Remote Control `unknown` above which
   `crr doctor`'s `autokick coverage` line warns (#179). It was a constant in
@@ -517,6 +515,36 @@ No tag or release has been cut yet. This section describes everything on
   test that names the cards that changed. A deliberate change is recorded
   with `python tests/test_golden_sessions.py --regenerate` and a line in
   `GOLDEN_PINS` saying which input moved.
+- An opt-in Claude Code `SessionEnd` hook, so a session the person ended at
+  the prompt without typing `/exit` (Ctrl+D, a double Ctrl+C) can stay
+  closed even in a tab crr doesn't track (#170). Until now only a typed
+  `/exit` did (#167).
+  - `crr hooks --install` adds one command hook to your
+    `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`);
+    `crr hooks --uninstall` removes it; bare `crr hooks` shows the state and
+    the exact entry and changes nothing. Nothing else in crr writes that
+    file or installs the hook. `crr doctor` has a `SessionEnd hook` line.
+  - The install prints the entry before writing, leaves every other key and
+    hook as it was, keeps the original once as `settings.json.crr-backup`,
+    keeps a symlink and the file's permissions, and refuses (writing
+    nothing) a file that is not a JSON object, repeats a key, has `hooks`
+    in a shape it does not know, is read-only, or changed meanwhile.
+  - Claude Code then runs `crr hook session-end` when a session ends. Only
+    the reason `prompt_input_exit` is recorded as a deliberate end
+    (`session_ends/<sid>.json` in the state dir, store contract v1); the
+    watchdog treats it exactly like an `/exit`. `clear`, `resume`, `logout`
+    and `other` record nothing and still revive, and so does an end during
+    crr's own Kick. The command always exits 0, and logs each end and each
+    refusal to `session_end_hook.log`.
+  - Built from Claude Code's hooks documentation and not yet run against
+    a real Claude Code. The documentation does not say which keys report
+    `prompt_input_exit` (its description is "User exited while prompt input
+    was visible"), nor whether the hook runs when a window is closed or the
+    process is killed. An end that reports `other`, or runs no hook, revives
+    as before; the log shows which reason each end gave.
+  - Config defaults v41 adds `session_end_keep_days` (30) and
+    `session_end_log_max_bytes` (65536; 0 = no log). `crr gc` also drops
+    recorded ends older than the first.
 
 ### Changed
 

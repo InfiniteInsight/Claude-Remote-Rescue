@@ -136,7 +136,16 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # v40 (2027-01-01): remote_control_unknown_warn_fraction (#179 — the share of
     # live sessions reading Remote Control `unknown` above which doctor's
     # `autokick coverage` line warns; was reachability.BLIND_WARN_FRACTION).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 40
+    # v41 (2027-01-01): session_end_keep_days / session_end_log_max_bytes
+    # (#170 — the opt-in SessionEnd hook's record retention and log cap).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 41
+    assert cfg.DEFAULTS["session_end_keep_days"] == 30
+    assert cfg.DEFAULTS["session_end_log_max_bytes"] == 65536
+    assert cfg.APPLY_RULES["session_end_keep_days"] == "live"
+    assert cfg.APPLY_RULES["session_end_log_max_bytes"] == "live"
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value("session_end_keep_days", 0)      # would drop every record at once
+    cfg.check_value("session_end_log_max_bytes", 0)      # 0 = keep no log
     assert cfg.DEFAULTS["tray_poll_interval_seconds"] == 2.0
     assert cfg.DEFAULTS["tray_heartbeat_fresh_polls"] == 5
     assert cfg.DEFAULTS["tray_claim_timeout_seconds"] == 8.0

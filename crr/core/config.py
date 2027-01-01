@@ -172,7 +172,11 @@ from crr.core import contracts
 # `autokick coverage` line warns. It was the constant
 # reachability.BLIND_WARN_FRACTION, left out of DEFAULTS only because the
 # change that added it did not own them; the value, 0.5, is unchanged)
-CONFIG_DEFAULTS_VERSION = 40
+# v41: added session_end_keep_days / session_end_log_max_bytes (#170 — the
+# opt-in SessionEnd hook: how long crr keeps its record of a deliberate end,
+# and how large `crr hook session-end`'s own log may grow; see
+# crr.core.session_end)
+CONFIG_DEFAULTS_VERSION = 41
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -234,6 +238,15 @@ DEFAULTS: dict[str, Any] = {
     "cloudflare_hostname": "",       # e.g. "crr.example.com" (DNS-routed)
     # retention
     "archive_retention_days": 14,  # gc drops archive records older than this
+    # The opt-in SessionEnd hook (#170; crr.core.session_end). A recorded
+    # deliberate end has to outlast any time the machine spends switched off
+    # before the watchdog next looks, and is useless once the session it
+    # closed has been archived; each new record and `crr gc` drop older ones.
+    "session_end_keep_days": 30,
+    # `crr hook session-end` logs one line per session end (which reason
+    # Claude Code gave, and what crr did with it) to session_end_hook.log in
+    # the state dir, cut back to its newest half past this size. 0 = no log.
+    "session_end_log_max_bytes": 65536,
     # tab spawn (macOS/desktop): which terminal a visible reopen uses.
     # "auto" = $TERM_PROGRAM then a sensible default; or force one — macOS:
     # "terminal"/"iterm"; Linux: "gnome-terminal"/"konsole"/"kitty"/"wezterm"
@@ -704,6 +717,8 @@ APPLY_RULES: dict[str, str] = {
     "host_death_max_revivals": "live",
     "host_death_stable_seconds": "live",
     "archive_retention_days": "live",
+    "session_end_keep_days": "live",
+    "session_end_log_max_bytes": "live",
     "rescue_prompt_timeout_seconds": "live",
     "logs_default_lines": "live",
     "rescue_auto_open": "live",
@@ -914,6 +929,10 @@ BOUNDS: dict[str, Bounds] = {
     "recall_scan_byte_budget": Bounds(1, _MAX_BYTES, True),      # 0 = unlimited
     # --- retention ------------------------------------------------------------
     "archive_retention_days": Bounds(1, _MAX_DAYS, True),   # 0 = keep no archive
+    # 0 days would drop each record as it is written: the hook would do nothing.
+    "session_end_keep_days": Bounds(1, _MAX_DAYS, False),
+    # Under 1 KiB the newest half holds only a handful of lines. 0 = no log.
+    "session_end_log_max_bytes": Bounds(1024, _MAX_BYTES, True),
     # --- power ----------------------------------------------------------------
     # power_block "off" is the off switch; 0 hours releases the hold as it is
     # taken. 596 hours is the longest wait the Windows holder's Int32

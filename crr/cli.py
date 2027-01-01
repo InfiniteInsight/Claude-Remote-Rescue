@@ -43,6 +43,7 @@ from typing import Any, Callable, Mapping, Sequence
 from crr import __version__
 from crr.adapters import boot_identity  # composition root may import adapters
 from crr.adapters import claude_auth
+from crr.adapters import claude_settings
 from crr.adapters import cloudflared
 from crr.adapters import deploy as deploy_io
 from crr.adapters import diagnostics as diag_source
@@ -66,6 +67,7 @@ from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
 from crr.core import artifact_stamp, revive_path, terminal_reopen
 from crr.core import tray_handoff
+from crr.core import claude_hooks, session_end
 from crr.core import clone as clone_mod
 from crr.core import new_session, pins
 from crr.core import chat
@@ -784,8 +786,25 @@ def _build_parser() -> argparse.ArgumentParser:
         "hook",
         help="[hooks] emit crr context for a Claude Code hook event",
     )
-    hk.add_argument("event", choices=["session-start"])
+    hk.add_argument("event", choices=["session-start", "session-end"])
+    # Written into the settings entry by `crr hooks --install`, which is how
+    # `crr hooks --uninstall` knows the entry is crr's. Read by nothing here.
+    hk.add_argument("--installed-by", default=None, help=argparse.SUPPRESS)
     hk.set_defaults(func=_cmd_hook)
+
+    hks = sub.add_parser(
+        "hooks",
+        help="report on (or --install/--uninstall) crr's opt-in Claude Code "
+             "SessionEnd hook in the user's ~/.claude/settings.json",
+    )
+    hks.add_argument("--install", action="store_true",
+                     help="add crr's one entry to ~/.claude/settings.json "
+                          "(printed first; a backup is kept beside the file)")
+    hks.add_argument("--uninstall", action="store_true",
+                     help="remove crr's entry and nothing else")
+    hks.add_argument("--crr-bin", default=None,
+                     help="absolute crr path to bake into the entry (default: this crr binary)")
+    hks.set_defaults(func=_cmd_hooks)
 
     adp = sub.add_parser(
         "adopt",
@@ -2752,6 +2771,10 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         _check("config_overrides.json", True,
                f"{overlay_path}: {len(overlay)} setting(s) override config.toml")
 
+    # The opt-in SessionEnd hook (#170): whether crr's entry is in the user's
+    # Claude Code settings. Read-only, like everything doctor does.
+    _check(*_session_end_hook_line())
+
     # The Windows tray app (#161): whether crr would hand it a tab right now.
     # Needs `config`, so it sits here rather than beside the tab-spawn line.
     # WSL only, like that line: nowhere else is there an app to hand to.
@@ -3618,6 +3641,18 @@ def _guessed_upgradable(store: JournalStore, now: str) -> bool:
     return False
 
 
+def _exit_log(sd: Path) -> session_end.CombinedExitLog:
+    """Every source of "the person ended this conversation" the sweeps read.
+
+    Claude Code's command history sees a typed ``/exit`` (#167). crr's own
+    record holds the ends its SessionEnd hook reported, which exists only
+    where the owner ran ``crr hooks --install`` (#170). Both feed the same
+    ``reviver.ended_by_exit`` rule.
+    """
+    return session_end.CombinedExitLog(
+        transcript_source.RealExitLog(), session_end.SessionEndStore(sd))
+
+
 def _cmd_revive(_args: argparse.Namespace) -> int:
     config = _load_config()
     try:
@@ -3679,8 +3714,9 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
                 # id is on a command line or only in claude's own state file.
                 running_sids=controller.resume_session_ids(),
                 # (#167) And without this it revives a conversation the user
-                # ended with /exit in a tab crr doesn't track.
-                exits=transcript_source.RealExitLog(),
+                # ended with /exit in a tab crr doesn't track. (#170) Or one
+                # the opt-in SessionEnd hook recorded as ended at the prompt.
+                exits=_exit_log(sd),
             )
     for name, reason in scan.problems:
         print(f"crr revive: skipped unreadable journal file {name}: {reason}", file=sys.stderr)
@@ -3703,7 +3739,7 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
     if outcome.gave_up:
         print(f"gave up: {outcome.gave_up}")
     if outcome.closed:
-        print(f"closed after /exit (won't revive): {outcome.closed}")
+        print(f"closed after /exit or an end at the prompt (won't revive): {outcome.closed}")
     if outcome.running_elsewhere:
         # #153: nothing is wrong with these, so name them apart from the
         # failures, and say when they'll be picked up.
@@ -4167,7 +4203,7 @@ def _post_reauth_recovery(
 
     states = session_state.read_all()
     running = controller.resume_session_ids()
-    exit_times = transcript_source.RealExitLog().last_exits()
+    exit_times = _exit_log(sd).last_exits()
     transcripts = transcript_source.RealTranscriptSource()
     kicked_sids: set[str] = set()
     for entry in entries:
@@ -5268,7 +5304,12 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     session context, so claude always knows which crr session it is and can
     answer without running a command. Silent no-op when this shell isn't
     tracked — a hook must never break session startup.
+
+    ``session-end`` is the command `crr hooks --install` registers (#170):
+    see ``_hook_session_end``.
     """
+    if args.event == "session-end":
+        return _hook_session_end()
     if args.event != "session-start":
         return 0
     try:
@@ -5282,6 +5323,237 @@ def _cmd_hook(args: argparse.Namespace) -> int:
           f"(sid {card['sid8']}, pid {card['pid']}, {card['cwd']}). "
           "Find it on the crr dashboard by that name.")
     return 0
+
+
+def _hook_session_end() -> int:
+    """[hooks] Claude Code's SessionEnd hook (#170): record a deliberate end.
+
+    Reads the hook's JSON on stdin and, when the reason is one the person
+    chose (``session_end.DELIBERATE_REASONS``), records that end in crr's
+    state dir, where the watchdog reads it like an ``/exit`` (#167). Every
+    other reason, and anything malformed, records nothing, so the session
+    still revives.
+
+    Always exits 0 and prints nothing on stdout: Claude Code reads a hook's
+    stdout and exit code, and crr's hook must never be the reason a session
+    ends badly. What happened goes to ``session_end_hook.log`` in the state
+    dir; a refusal also goes to stderr, which Claude Code shows only with
+    its debug logging on. It never waits: it takes no lock and starts no
+    process.
+    """
+    try:
+        sd = state_dir.state_dir()
+        config = _load_config()
+        now = time.time()
+        store = session_end.SessionEndStore(sd)
+        stdin = sys.stdin
+        if stdin is None:
+            outcome = session_end.Outcome(session_end.REFUSED, None, None, "no stdin")
+        elif stdin.isatty():
+            # Run by hand. Claude Code gives a hook a pipe.
+            outcome = session_end.Outcome(
+                session_end.REFUSED, None, None, "stdin is a terminal, not Claude Code's input")
+        else:
+            raw = stdin.buffer.read(session_end.MAX_INPUT_BYTES + 1)
+            outcome = session_end.handle(
+                raw, store, now=now,
+                # Asked only for an end that would be recorded: crr's own
+                # Kick stops claude too, and that is not the person's end.
+                restarting=lambda: session_end.restarting_sids(
+                    JournalStore(sd).scan().entries, FlagStore(sd)))
+        if outcome.kind == session_end.RECORDED:
+            store.prune(now, config.get("session_end_keep_days"))
+        session_end.log(sd, outcome, _now(),
+                        max_bytes=config.get("session_end_log_max_bytes"))
+        if outcome.kind == session_end.REFUSED:
+            print(f"crr hook session-end: refused ({outcome.detail}); nothing recorded",
+                  file=sys.stderr)
+    except Exception as exc:
+        try:
+            print(f"crr hook session-end: {type(exc).__name__}: {exc}; nothing recorded",
+                  file=sys.stderr)
+        except Exception:
+            pass
+    return 0
+
+
+def _claude_settings_path() -> Path:
+    return claude_settings.settings_path(os.environ, Path.home())
+
+
+_HOOKS_REMOVE = "remove it with: crr hooks --uninstall"
+
+
+def _session_end_hook_line() -> tuple[str, bool | None, str]:
+    """`crr doctor`'s line on the opt-in SessionEnd hook (#170): the
+    ``(label, ok, detail)`` ``_check`` takes. Read-only.
+
+    Tri-state. Not installed is ``ok``: the hook is optional. ``False`` is an
+    entry that is there but will not do its job as written. ``None`` is a
+    settings file crr could not read well enough to say.
+    """
+    label = "SessionEnd hook"
+    found = claude_settings.read(_claude_settings_path())
+    optional = "not installed (optional: crr hooks --install)"
+    if found.state == claude_settings.NO_DIR:
+        return label, True, f"{optional}; {found.detail}"
+    if found.state == claude_settings.UNUSABLE:
+        return label, None, f"unknown — {found.path}: {found.detail}"
+    try:
+        own = _resolve_service_bin(None)
+        wanted = claude_hooks.hook_command(own)
+        state = claude_hooks.status(found.data, own)
+    except ValueError as exc:            # ShapeError, or no absolute crr path
+        return label, None, f"unknown — {found.path}: {exc}"
+    if not state.installed:
+        return label, True, optional
+    runs = own if state.current else None
+    if runs is None and len(state.commands) == 1:
+        # Installed with --crr-bin, or before a deploy moved the default: a
+        # well-formed entry that names another crr is still a working one.
+        other = claude_hooks.command_bin(state.commands[0])
+        if other is not None and claude_hooks.status(found.data, other).current:
+            runs = other
+    if runs is None:
+        return label, False, (
+            f"installed in {found.path}, but not as this crr would write it "
+            f"(found: {'; '.join(state.commands)} — expected: {wanted}); "
+            "run crr hooks --install to replace it")
+    if not os.access(runs, os.X_OK):
+        return label, False, (
+            f"installed in {found.path}, but the crr it runs, {runs}, is not "
+            "there to run; run crr hooks --install to replace it")
+    if state.disabled:
+        return label, False, (
+            f"installed in {found.path}, but that file sets disableAllHooks, "
+            "so Claude Code will not run it")
+    return label, True, f"installed in {found.path} (runs {runs}); {_HOOKS_REMOVE}"
+
+
+def _cmd_hooks(args: argparse.Namespace) -> int:
+    """`crr hooks`: crr's one entry in the USER's Claude Code settings (#170).
+
+    Bare, it reports whether the SessionEnd hook is installed and prints the
+    entry ``--install`` would add; it changes nothing. ``--install`` and
+    ``--uninstall`` are the only two places crr writes
+    ``~/.claude/settings.json``, and nothing else in crr installs the hook.
+
+    The file is the user's. It is rewritten only when it is strict JSON
+    holding one object with ``hooks`` laid out as Claude Code documents;
+    every other key and every other hook is carried over; a backup of the
+    file as it was is kept beside it the first time; and the entry is
+    printed before anything is written (``crr.core.claude_hooks`` decides
+    the change, ``crr.adapters.claude_settings`` does the I/O).
+    """
+    if args.install and args.uninstall:
+        print("crr hooks: --install and --uninstall are mutually exclusive", file=sys.stderr)
+        return 2
+    found = claude_settings.read(_claude_settings_path())
+    path = found.path
+
+    def refuse(why: str) -> int:
+        print(f"crr hooks: not changing {path}: {why}; nothing was written", file=sys.stderr)
+        return 1
+
+    if args.uninstall:
+        if found.state in (claude_settings.NO_DIR, claude_settings.MISSING):
+            print(f"crr hooks: {path} does not exist; nothing to remove")
+            return 0
+        if found.state == claude_settings.UNUSABLE:
+            return refuse(found.detail)
+        try:
+            theirs = claude_hooks.owned_commands(found.data)
+            new, removed = claude_hooks.uninstall(found.data)
+        except claude_hooks.ShapeError as exc:
+            return refuse(str(exc))
+        if not removed:
+            print(f"crr hooks: no crr hook in {path}; nothing to remove, nothing changed")
+            return 0
+        print(f"crr hooks: removing from {path}, under \"hooks\" -> \"{claude_hooks.EVENT}\":")
+        for command in theirs:
+            print(f"  {command}")
+        try:
+            backup = claude_settings.write(found, new)
+        except claude_settings.SettingsError as exc:
+            print(f"crr hooks: {exc}; nothing was written", file=sys.stderr)
+            return 1
+        print(f"removed {removed} crr hook entr{'y' if removed == 1 else 'ies'}; "
+              "everything else in the file is as it was")
+        _say_backup(path, backup)
+        return 0
+
+    try:
+        crr_bin = _resolve_service_bin(args.crr_bin)
+        group = claude_hooks.hook_group(crr_bin)
+    except ValueError:
+        crr_bin, group = None, None
+    entry = json.dumps(group, indent=2) if group is not None else ""
+
+    if not args.install:
+        _check(*_session_end_hook_line())
+        print(f"  settings file: {path}")
+        if group is None:
+            print("  crr could not work out its own absolute path; "
+                  "pass --crr-bin /absolute/path/to/crr to --install")
+            return 0
+        print(f"`crr hooks --install` adds this under \"hooks\" -> \"{claude_hooks.EVENT}\" "
+              "(or replaces crr's own entry with it), and changes nothing else:")
+        print(entry)
+        print("It runs when a Claude Code session ends. crr then records an end that "
+              "Claude Code reports as prompt_input_exit (\"User exited while prompt "
+              "input was visible\") so the watchdog does not revive it; every other "
+              "end still revives.")
+        return 0
+
+    if group is None:
+        print("crr hooks: could not work out crr's own absolute path; "
+              "pass --crr-bin /absolute/path/to/crr", file=sys.stderr)
+        return 2
+    if found.state == claude_settings.NO_DIR:
+        print(f"crr hooks: {found.detail} — Claude Code has not been set up for this "
+              "user (or CLAUDE_CONFIG_DIR points somewhere else); nothing was written",
+              file=sys.stderr)
+        return 1
+    if found.state == claude_settings.UNUSABLE:
+        return refuse(found.detail)
+    try:
+        before = claude_hooks.status(found.data, crr_bin)
+        new, changed = claude_hooks.install(found.data, crr_bin)
+    except claude_hooks.ShapeError as exc:
+        return refuse(str(exc))
+    if not changed:
+        print(f"crr hooks: already installed in {path}; nothing changed")
+        if before.disabled:
+            print("  note: that file sets disableAllHooks, so Claude Code will not run it")
+        return 0
+    creating = found.state == claude_settings.MISSING
+    print(f"crr hooks: {'creating' if creating else 'adding to'} {path}, "
+          f"under \"hooks\" -> \"{claude_hooks.EVENT}\":")
+    print(entry)
+    for command in before.commands:
+        print(f"replacing crr's own earlier entry: {command}")
+    try:
+        backup = claude_settings.write(found, new)
+    except claude_settings.SettingsError as exc:
+        print(f"crr hooks: {exc}; nothing was written", file=sys.stderr)
+        return 1
+    print(f"created {path}" if creating else
+          "installed; everything else in the file is as it was")
+    _say_backup(path, backup)
+    if before.disabled:
+        print("note: that file sets disableAllHooks, so Claude Code will not run it")
+    print("Claude Code normally picks the change up in sessions that are already "
+          f"running. To take it out again, {_HOOKS_REMOVE}")
+    return 0
+
+
+def _say_backup(path: Path, made: Path | None) -> None:
+    """Where the owner's copy of the settings file is, after a write."""
+    kept = path.with_name(path.name + claude_settings.BACKUP_SUFFIX)
+    if made is not None:
+        print(f"the file as it was before crr first changed it is kept at {made}")
+    elif os.path.lexists(kept):
+        print(f"the file as it was before crr first changed it is still at {kept}")
 
 
 def _cmd_rescued(_args: argparse.Namespace) -> int:
@@ -5426,7 +5698,7 @@ def _rescue_check(_args: argparse.Namespace) -> int:
                 attached=tmux_spawner.attached_sessions(),
                 running_sids=process_probe.PsProcessController(
                     config.get("interop_timeout_seconds")).resume_session_ids(),
-                exits=transcript_source.RealExitLog(),
+                exits=_exit_log(sd),
             )
         rescue.mark_revived(sd, boot_id)
     live = tmux_spawner.list_sessions()
@@ -5908,8 +6180,15 @@ def _cmd_gc(_args: argparse.Namespace) -> int:
             if classifier.is_stale_shell(entry, current_boot):
                 store.remove(entry["pid"])
                 stale_pids.append(entry["pid"])
+    # (#170) Deliberate ends the SessionEnd hook recorded. The hook drops old
+    # ones itself each time it records; this is for a host where it has since
+    # been uninstalled.
+    keep_days = config.get("session_end_keep_days")
+    ends_removed = session_end.SessionEndStore(sd).prune(time.time(), keep_days)
     for name, reason in scan.problems:
         print(f"crr gc: skipped unreadable archive file {name}: {reason}", file=sys.stderr)
+    if ends_removed:
+        print(f"gc: removed {ends_removed} recorded session end(s) older than {keep_days} days")
     print(f"gc: removed {len(stale_pids)} stale shell entr{'y' if len(stale_pids) == 1 else 'ies'} "
           "(no conversation, from an earlier boot)")
     print(f"gc: removed {len(removed_sid8s)} archive record(s) older than {retention} days, "

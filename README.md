@@ -246,6 +246,11 @@ Flags: `-y` (unattended), `--dry-run` (show, don't change),
    ```sh
    crr doctor
    ```
+5. **Optional: tell crr when you end a session at the prompt.** An `/exit` is
+   already a deliberate close wherever you type it. Ctrl+D or a double
+   Ctrl+C in a tab crr doesn't track leaves nothing crr can read, so that
+   conversation is revived once. See
+   [Ending a session without `/exit`](#ending-a-session-without-exit-optional).
 
 macOS is unit-tested but not yet hardware-verified — if you're trying it there,
 [docs/TESTING-macos.md](docs/TESTING-macos.md) is the first-run guide.
@@ -309,6 +314,63 @@ the Tailscale API**, so both are done by hand:
    the new name, and update your bookmarks. crr itself needs no change — its
    host allowlist matches any `*.ts.net` name automatically.
 
+## Ending a session without `/exit` (optional)
+
+crr treats a typed `/exit` as a deliberate close, in any tab. Ctrl+D and a
+double Ctrl+C end a session just as deliberately, but in a tab crr doesn't
+track they leave no trace crr reads, so the watchdog revives that
+conversation once.
+
+Claude Code has a documented
+[`SessionEnd` hook](https://code.claude.com/docs/en/hooks.md#sessionend) that
+says why a session ended. crr can use it, **only if you ask**:
+
+```sh
+crr hooks              # shows whether it is installed and the exact entry; changes nothing
+crr hooks --install    # adds crr's one entry to ~/.claude/settings.json
+crr hooks --uninstall  # removes that entry and nothing else
+```
+
+- **It is opt-in.** Nothing else in crr installs it: not the bootstrap, not
+  `crr systemd --install`, not the dashboard. `crr doctor` says whether it is
+  there.
+- **It edits a file that is yours.** `~/.claude/settings.json` (or
+  `$CLAUDE_CONFIG_DIR/settings.json`) is Claude Code's user settings file.
+  `--install` prints the entry before it writes, adds one `SessionEnd` command
+  hook, and leaves every other key and every other hook as they were. The
+  first time crr changes the file it keeps the original beside it as
+  `settings.json.crr-backup`. It refuses, and writes nothing, if the file is
+  not valid JSON, is not a JSON object, has `hooks` laid out in a way it does
+  not recognise, is read-only, or changed while crr was reading it. A
+  symlinked file stays a symlink.
+- **What it does.** When a session ends, Claude Code runs
+  `crr hook session-end` with the reason. crr records the end only for the
+  reason `prompt_input_exit`, which Claude Code documents as "User exited
+  while prompt input was visible". The watchdog then leaves that
+  conversation closed, by the same rule as an `/exit`: adopting, reopening
+  or resuming it afterwards brings it back. Every other reason (`clear`,
+  `resume`, `logout`, `other`) records nothing, so the session still
+  revives. The command exits 0 whatever it is given and runs for a fraction
+  of a second.
+- **What is not known.** The documentation lists the reasons but not which
+  keys produce which: that Ctrl+D and a double Ctrl+C report
+  `prompt_input_exit` is what its wording implies, and has not been checked
+  against a running Claude Code. It also does not say whether the hook runs
+  when a terminal window is closed or the process is killed, or which reason
+  it reports then. Any end that reports `other`, or runs no hook, is revived
+  as before. `session_end_hook.log` in crr's state directory has one line
+  per session end with the reason Claude Code gave, so you can see what your
+  version does. Claude Code also documents cases where it runs no user hook
+  at all: `disableAllHooks` in force, an administrator's
+  `allowManagedHooksOnly`, and a folder whose trust dialog has not been
+  accepted. Those sessions revive as before too.
+- **To remove it:** `crr hooks --uninstall`, before uninstalling crr. If crr
+  is already gone, delete the entry whose command ends in
+  `hook session-end --installed-by=crr-hooks/1` from
+  `~/.claude/settings.json` by hand. Until you do, the hook fails to start at
+  the end of each session, which Claude Code documents as a non-blocking
+  error: the session ends as usual.
+
 ## Commands
 
 | Command | What it does |
@@ -329,7 +391,9 @@ the Tailscale API**, so both are done by hand:
 | `crr adopt SID [--takeover] [--wait N]` | Adopt a discoverable session id. Plain, this is identical to `crr discover --adopt SID` — a session recorded as recoverable, not attached to any process. With `--takeover` (**destructive, default off**): first locate the live `claude --resume SID` process, wait for it to reach a clean turn boundary (an idle transcript ending in a finished assistant turn — never mid-tool-call or mid-reply), stop it in a way the shim's repair loop won't silently respawn, then adopt — so the watchdog's later revive is a genuine takeover: the sole `claude --resume SID` on that conversation, not a second one racing the first. Refuses (never kills) if: no live `--resume SID` process can be found (a freshly-started, non-`--resume` claude generates its sid internally and can't be located this way — start it with `--resume` first, or adopt without `--takeover`); it's still actively writing past `--wait` seconds (default: config `takeover_max_wait_seconds`, 180s); it goes quiet but is parked mid-turn or mid-reply, not a safe boundary; or the sid becomes tracked by something else in the small window before the kill Also works on a crashed session the watchdog is leaving alone: it stops the other copy, and the watchdog revives the session. |
 | `crr rescued` | List conversations the reviver already parked in tmux from a previous boot, awaiting re-home |
 | `crr diagnose [--json]` | Explain why the previous boot / sessions may have died |
-| `crr gc` | Drop archive records past the retention window |
+| `crr gc` | Drop archive records past the retention window, and deliberate ends the SessionEnd hook recorded more than `session_end_keep_days` (30) ago |
+| `crr hooks [--install\|--uninstall] [--crr-bin PATH]` | Report on (or install/uninstall) crr's opt-in Claude Code `SessionEnd` hook: one entry in your `~/.claude/settings.json`, written only by this command. Bare, it prints the entry and changes nothing. See [Ending a session without `/exit`](#ending-a-session-without-exit-optional) |
+| `crr hook session-end` | [hooks] What that entry runs; not for running by hand. Reads Claude Code's SessionEnd JSON on stdin, records an end Claude Code reports as `prompt_input_exit` so the watchdog won't revive it, always exits 0 |
 | `crr archive --list` | List archived (revival-preserved) sessions: reason, archived-at, sid8, cwd |
 | `crr recall <query> [--pid N \| --sid ID \| --all] [--cwd DIR] [-n N]` | Search a session's transcript for earlier conversation (print-only, never re-injects) |
 | `crr web [--port N]` | Serve the dashboard (loopback only) |

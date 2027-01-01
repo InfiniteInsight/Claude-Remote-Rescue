@@ -388,7 +388,62 @@ To turn it off: `session_input = false` removes typing and keeps the two
 reads; `session_view = false` removes all three endpoints (the reads then
 answer `404` and the input `503`). Both apply on a dashboard restart.
 
+## The SessionEnd hook: one entry in a file that is yours (opt-in)
+
+Everything else crr writes is in its own state directory. `crr hooks
+--install` is the one exception (#170): it adds one entry to Claude Code's
+user settings file, `~/.claude/settings.json` (or
+`$CLAUDE_CONFIG_DIR/settings.json`), and it does so **only when you run that
+command**. Nothing else in crr writes that file, and nothing installs the
+hook implicitly: not the bootstrap, not the service installers, not the
+dashboard, which has no endpoint for it.
+
+What the entry is: a `SessionEnd` command hook, so Claude Code runs
+`<absolute path to crr> hook session-end --installed-by=crr-hooks/1` each time
+a session ends, as you, with the environment Claude Code has. The path is
+resolved and quoted at install time (the deployed copy when there is one),
+never looked up on `PATH` when the hook runs.
+
+How the file is handled:
+
+- It is rewritten only if it is strict JSON holding one object, with no key
+  given twice and no `NaN`/`Infinity`, and with `hooks` and
+  `hooks.SessionEnd` shaped as Claude Code documents. Anything else is
+  refused and left byte for byte as it was.
+- Only crr's own entry changes. It is recognised by the end of its command
+  (`hook session-end --installed-by=crr-hooks/<n>`); `--uninstall` removes
+  every handler ending that way and nothing that does not. Other tools'
+  hooks on the same event, and every other key, are carried over.
+- The entry is printed before anything is written. The write is atomic
+  (temp file, fsync, rename), keeps the file's permission bits (a settings
+  file can hold secrets in `env`), follows a symlink to the real file
+  instead of replacing the link, and is refused for a read-only file or one
+  that changed after crr read it. The first write keeps the original as
+  `settings.json.crr-backup`, with the same permissions, and never
+  overwrites it.
+
+What the hook command does with its input: it reads one JSON object on
+stdin, requires `hook_event_name` to be `SessionEnd`, a session id that is a
+UUID, and a reason from the documented list, and for `prompt_input_exit`
+writes one small file, `session_ends/<session id>.json`, in crr's state
+directory. It runs nothing, opens no network connection, prints nothing on
+stdout and exits 0 on any input. Anything it refuses is named (never
+echoed) in `session_end_hook.log` there, capped at
+`session_end_log_max_bytes`.
+
+What that adds to the boundary: any process running as you can already
+write crr's state directory, so it can already make crr close or reopen a
+session. A forged hook input can do one thing, which is make the watchdog
+leave one crashed conversation closed; it stays in Discoverable and can be
+adopted back. The hook cannot start, resume or type into anything.
+
+To turn it off: `crr hooks --uninstall`.
+
 ## What crr does *not* do
+
+- It does not write any file outside its own state directory and the
+  service definitions you install, with one exception you have to ask for:
+  the `SessionEnd` hook entry above.
 
 - It does not open any inbound port beyond the loopback dashboard.
 - It does not phone home, and has **zero runtime dependencies** (stdlib-only
