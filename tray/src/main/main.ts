@@ -43,6 +43,7 @@ import { trayTooltip, windowTitle } from './buildInfo.js';
 import { controlView, type ControlView } from './controlView.js';
 import type { QrInfo } from './contracts.js';
 import { CrrClient, resolveCrrPath, type CrrResult } from './crrClient.js';
+import { HandoffController } from './handoffController.js';
 import { holds, machineBootSeconds, readHold } from './hold.js';
 import { LogsController } from './logsController.js';
 import { Poller, type PollState, type TrayIcon } from './poll.js';
@@ -59,6 +60,7 @@ import {
   realRunInDistro,
   runningDistros,
 } from './wsl.js';
+import { wtLauncher } from './wtLaunch.js';
 
 export { mainWindowWebPreferences };
 
@@ -359,6 +361,34 @@ const settings = new SettingsController({
   onApplied: () => void pollFresh(),
 });
 
+// ---- Tab handoff -------------------------------------------------------------
+
+/**
+ * Opening the terminal tabs crr asks for (#161, step 4). crr runs in WSL as a
+ * systemd service, where starting a Windows program is unreliable; this app
+ * is in the interactive Windows session, where it is not. So the app asks crr
+ * every couple of seconds (`crr tray poll`, which is also the heartbeat crr
+ * knows the app is alive by), opens what it is willing to with `wt.exe`, and
+ * reports back (`crr tray done`).
+ *
+ * Every poll, launch and report goes through the never-wake gate, so the loop
+ * never boots a stopped WSL and does nothing while the machine sleeps. What
+ * it will run is decided in handoff.ts alone.
+ */
+const handoff = new HandoffController({
+  appVersion: () => app.getVersion(),
+  pid: process.pid,
+  distro: () => distro,
+  gate: () => freshWslGate(gateDeps),
+  client: getClient,
+  launch: wtLauncher(),
+  schedule: (fn, ms) => {
+    const timer = setTimeout(fn, ms);
+    return () => clearTimeout(timer);
+  },
+  now: () => Date.now(),
+});
+
 /** The window, or the tab showing in it, changed: start or stop what depends on being seen. */
 function onVisibilityChange(): void {
   updateSessionsView();
@@ -483,6 +513,7 @@ async function chooseDistro(d: string): Promise<void> {
     // The other distro's settings and logs must not stay on screen as this one's.
     settings.forget();
     logs.forget();
+    handoff.forget();
     writeAppConfig({ ...readAppConfig(), distro: d, crrPath: undefined });
     // An explicit boot: the user chose this distro, so starting it is expected.
     const boot = await realRunInDistro(d)(['true']);
@@ -755,6 +786,7 @@ if (!app.requestSingleInstanceLock()) {
 
     void refreshDistros();
     poller.start();
+    handoff.start();
 
     app.on('activate', () => showWindow());
   });
@@ -762,6 +794,7 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  handoff.stop();
 });
 
 app.on('window-all-closed', () => {

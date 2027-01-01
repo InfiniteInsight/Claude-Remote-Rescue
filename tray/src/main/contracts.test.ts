@@ -2,10 +2,12 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   ContractError,
+  claimedRequestIds,
   parseConfig,
   parseQr,
   parseServiceStatus,
   parseSessionCounts,
+  parseTrayPoll,
 } from './contracts';
 
 const fixture = (name: string): string =>
@@ -400,6 +402,131 @@ describe('parseConfig', () => {
       ).toThrow(/unknown/);
       expect(() => parseConfig(edited('config-v1', (o) => (o.contract = 2)))).toThrow(/missing/);
       expect(() => parseConfig(edited('config', (o) => (o.contract = 1)))).toThrow(/unknown/);
+    });
+  });
+});
+
+describe('parseTrayPoll', () => {
+  const ID1 = '00000000000000000000000000000001';
+  const ID2 = '00000000000000000000000000000002';
+
+  it('reads what crr tray poll --json prints', () => {
+    // The fixture is real output of `crr tray poll --json`.
+    const p = parseTrayPoll(fixture('tray-poll'));
+    expect(p.poll_interval_seconds).toBe(2);
+    expect(p.requests.map((r) => r.id)).toEqual([ID1, ID2]);
+    expect(p.requests[0]).toMatchObject({
+      argv: ['tmux', 'attach', '-t', 'crr-8a1b2c3d'],
+      cwd: null,
+      title: '',
+      distro: 'Ubuntu-24.04',
+      profile: '',
+    });
+    expect(p.requests[1].cwd).toBe('/home/u/my project');
+    expect(p.requests[1].profile).toBe('Ubuntu (crr)');
+  });
+
+  it('reads an empty poll', () => {
+    const p = parseTrayPoll('{"contract": 1, "poll_interval_seconds": 2.0, "requests": []}');
+    expect(p.requests).toEqual([]);
+  });
+
+  it('rejects another contract version', () => {
+    expect(() => parseTrayPoll(edited('tray-poll', (o) => (o.contract = 2)))).toThrow(
+      ContractError,
+    );
+    expect(() => parseTrayPoll(edited('tray-poll', (o) => (o.contract = true)))).toThrow(
+      ContractError,
+    );
+  });
+
+  it('rejects missing and unknown keys, in the payload and in a request', () => {
+    expect(() => parseTrayPoll(edited('tray-poll', (o) => delete o.requests))).toThrow(/missing/);
+    expect(() => parseTrayPoll(edited('tray-poll', (o) => (o.extra = 1)))).toThrow(/unknown/);
+    expect(() =>
+      parseTrayPoll(edited('tray-poll', (o) => delete o.requests[0].profile)),
+    ).toThrow(/missing/);
+    expect(() =>
+      parseTrayPoll(edited('tray-poll', (o) => delete o.requests[1].distro)),
+    ).toThrow(/missing/);
+    // A stored request's own fields are not part of what is served.
+    expect(() =>
+      parseTrayPoll(edited('tray-poll', (o) => (o.requests[0].state = 'claimed'))),
+    ).toThrow(/unknown/);
+  });
+
+  it.each([
+    ['an id that is not 32 lowercase hex digits', (r: any) => (r.id = 'ABC')],
+    ['an id that is not a string', (r: any) => (r.id = 7)],
+    ['argv that is not a list', (r: any) => (r.argv = 'tmux attach')],
+    ['an empty argv', (r: any) => (r.argv = [])],
+    ['a non-string argument', (r: any) => (r.argv = ['tmux', 1])],
+    ['an argument with a NUL', (r: any) => (r.argv = ['tmux', 'a\u0000b'])],
+    ['an empty program name', (r: any) => (r.argv = ['', 'x'])],
+    ['an empty cwd (null means none)', (r: any) => (r.cwd = '')],
+    ['a cwd of the wrong type', (r: any) => (r.cwd = 5)],
+    ['a null title', (r: any) => (r.title = null)],
+    ['a null profile', (r: any) => (r.profile = null)],
+    ['an empty distro', (r: any) => (r.distro = '')],
+    ['a null distro', (r: any) => (r.distro = null)],
+    ['a created_at that is not a number', (r: any) => (r.created_at = '2027-01-01')],
+    ['a boolean created_at', (r: any) => (r.created_at = true)],
+    ['a request that is not a mapping', (_r: any, o: any) => (o.requests[0] = ['x'])],
+  ])('rejects %s', (_what, edit) => {
+    expect(() =>
+      parseTrayPoll(edited('tray-poll', (o) => edit(o.requests[0], o))),
+    ).toThrow(ContractError);
+  });
+
+  it.each([0, -1, '2', null, true])('rejects a poll interval of %j', (interval) => {
+    expect(() =>
+      parseTrayPoll(edited('tray-poll', (o) => (o.poll_interval_seconds = interval))),
+    ).toThrow(ContractError);
+  });
+
+  it('rejects requests that are not a list, and output that is not JSON', () => {
+    expect(() => parseTrayPoll(edited('tray-poll', (o) => (o.requests = {})))).toThrow(
+      ContractError,
+    );
+    expect(() => parseTrayPoll('Traceback (most recent call last):')).toThrow(ContractError);
+    expect(() => parseTrayPoll('')).toThrow(ContractError);
+  });
+
+  describe('claimedRequestIds', () => {
+    // crr claimed every request it printed. When the app cannot read the
+    // answer, these are the ids it still owes crr a refusal for.
+    it('finds the ids in an answer of another contract version', () => {
+      expect(claimedRequestIds(edited('tray-poll', (o) => (o.contract = 2)))).toEqual([ID1, ID2]);
+    });
+
+    it('finds the ids when one request is malformed', () => {
+      expect(
+        claimedRequestIds(edited('tray-poll', (o) => (o.requests[0].argv = 'tmux attach'))),
+      ).toEqual([ID1, ID2]);
+      expect(
+        claimedRequestIds(edited('tray-poll', (o) => (o.requests[1].surprise = 1))),
+      ).toEqual([ID1, ID2]);
+    });
+
+    it('skips what has no usable id, and never throws', () => {
+      expect(
+        claimedRequestIds(
+          edited('tray-poll', (o) => {
+            o.requests[0].id = '--ok';
+            o.requests.push('x', null, { id: 7 }, { id: ID1 });
+          }),
+        ),
+      ).toEqual([ID2, ID1]);
+      expect(claimedRequestIds('not json')).toEqual([]);
+      expect(claimedRequestIds('null')).toEqual([]);
+      expect(claimedRequestIds('{"requests": 5}')).toEqual([]);
+      expect(claimedRequestIds('[]')).toEqual([]);
+    });
+
+    it('lists an id once', () => {
+      expect(
+        claimedRequestIds(edited('tray-poll', (o) => o.requests.push({ ...o.requests[0] }))),
+      ).toEqual([ID1, ID2]);
     });
   });
 });

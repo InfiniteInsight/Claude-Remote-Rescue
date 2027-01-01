@@ -1,9 +1,10 @@
 /**
  * crr's JSON contracts, as the tray app reads them.
  *
- * `service`, `qr` and `config` mirror `validate_service_payload`,
- * `validate_qr_payload` and `validate_config_payload` in crr/core/contracts.py
- * exactly (exact key sets, exact contract version).
+ * `service`, `qr`, `config` and `tray poll` mirror `validate_service_payload`,
+ * `validate_qr_payload`, `validate_config_payload` and
+ * `validate_tray_poll_payload` in crr/core/contracts.py exactly (exact key
+ * sets, exact contract version).
  * `status` is read loosely: only `contract`, `sessions[].state`,
  * `.running_elsewhere` and `.conflict` matter, every other key is ignored.
  *
@@ -22,6 +23,8 @@ export const QR_CONTRACT = 1;
  */
 export const CONFIG_CONTRACTS = [1, 2] as const;
 export const SESSIONS_MIN_CONTRACT = 19;
+/** `crr tray poll --json`: the tab requests crr hands the app (#161). */
+export const TRAY_POLL_CONTRACT = 1;
 
 /** crr's output does not match what this app reads: wrong version, shape or type. */
 export class ContractError extends Error {
@@ -118,6 +121,35 @@ export interface ConfigPayload {
   degraded: boolean;
 }
 
+/**
+ * One tab crr wants opened. Parsing only establishes the shape; whether the
+ * app will run it is `decide` in handoff.ts.
+ */
+export interface TabRequest {
+  /** 32 lowercase hex digits; what `crr tray done --id` takes. */
+  id: string;
+  /** The command for the tab, to run inside the distro. Never empty. */
+  argv: string[];
+  /** A Linux path, or null for none. */
+  cwd: string | null;
+  /** '' for none. */
+  title: string;
+  /** Epoch seconds. */
+  created_at: number;
+  /** The WSL distro the request came from. */
+  distro: string;
+  /** The Windows Terminal profile to open the tab with; '' for the default. */
+  profile: string;
+}
+
+export interface TrayPoll {
+  contract: typeof TRAY_POLL_CONTRACT;
+  /** How often crr expects to be polled; it judges the app alive by this. */
+  poll_interval_seconds: number;
+  /** Requests crr has now claimed for this app: each is served exactly once. */
+  requests: TabRequest[];
+}
+
 export interface SessionCounts {
   total: number;
   live: number;
@@ -140,6 +172,11 @@ const QR_PAYLOAD_KEYS = [
   'contract', 'provider', 'url', 'loopback_url', 'hint', 'dashboard_reachable',
   'degraded',
 ] as const;
+const TRAY_POLL_PAYLOAD_KEYS = ['contract', 'poll_interval_seconds', 'requests'] as const;
+const TRAY_POLL_REQUEST_KEYS = [
+  'id', 'argv', 'cwd', 'title', 'created_at', 'distro', 'profile',
+] as const;
+const TRAY_REQUEST_ID = /^[0-9a-f]{32}$/;
 const SESSION_STATES = ['live', 'ghost', 'crashed', 'parked'] as const;
 const CONFIG_PAYLOAD_KEYS = ['contract', 'defaults_version', 'keys', 'degraded'] as const;
 const CONFIG_KEY_FIELDS = ['value', 'default', 'origin', 'type', 'apply'] as const;
@@ -264,6 +301,95 @@ export function parseQr(stdout: string): QrInfo {
   requireBool(payload.dashboard_reachable, "qr 'dashboard_reachable'");
   requireBool(payload.degraded, "qr 'degraded'");
   return payload as unknown as QrInfo;
+}
+
+/** Is this a tab request id, as `crr tray done --id` accepts it? */
+export function isTrayRequestId(v: unknown): v is string {
+  return typeof v === 'string' && TRAY_REQUEST_ID.test(v);
+}
+
+/** A finite number, never a boolean: crr's `_require_epoch`. */
+function requireNumber(v: unknown, what: string): number {
+  if (typeof v !== 'number') {
+    throw new ContractError(`${what} must be a number, got ${typeName(v)}`);
+  }
+  if (!Number.isFinite(v)) throw new ContractError(`${what} must be finite`);
+  return v;
+}
+
+function requireTabRequest(raw: unknown): void {
+  const what = 'tray poll request';
+  const request = requireMapping(raw, what);
+  requireExactKeys(request, TRAY_POLL_REQUEST_KEYS, what);
+  if (!isTrayRequestId(request.id)) {
+    throw new ContractError(
+      `${what} 'id' must be 32 lowercase hex digits, got ${JSON.stringify(request.id)}`,
+    );
+  }
+  const argv = request.argv;
+  if (!Array.isArray(argv)) {
+    throw new ContractError(`${what} 'argv' must be list, got ${typeName(argv)}`);
+  }
+  if (argv.length === 0) throw new ContractError(`${what} 'argv' must not be empty`);
+  for (const arg of argv) {
+    requireString(arg, `${what} 'argv' item`);
+    if ((arg as string).includes('\u0000')) {
+      throw new ContractError(`${what} 'argv' item contains a NUL`);
+    }
+  }
+  if (argv[0] === '') throw new ContractError(`${what} 'argv' must name a program`);
+  requireNullableString(request.cwd, `${what} 'cwd'`);
+  if (request.cwd === '') {
+    throw new ContractError(`${what} 'cwd' must be null, not empty, when there is none`);
+  }
+  for (const f of ['title', 'distro', 'profile'] as const) {
+    requireString(request[f], `${what} '${f}'`);
+  }
+  if (request.distro === '') throw new ContractError(`${what} 'distro' must name a distro`);
+  requireNumber(request.created_at, `${what} 'created_at'`);
+}
+
+export function parseTrayPoll(stdout: string): TrayPoll {
+  const payload = requireMapping(parseJson(stdout, 'tray poll'), 'tray poll payload');
+  requireExactKeys(payload, TRAY_POLL_PAYLOAD_KEYS, 'tray poll payload');
+  requireContract(payload, TRAY_POLL_CONTRACT, 'tray poll');
+  const interval = requireNumber(payload.poll_interval_seconds, "tray poll 'poll_interval_seconds'");
+  if (interval <= 0) {
+    throw new ContractError("tray poll 'poll_interval_seconds' must be above 0");
+  }
+  if (!Array.isArray(payload.requests)) {
+    throw new ContractError(
+      `tray poll 'requests' must be list, got ${typeName(payload.requests)}`,
+    );
+  }
+  payload.requests.forEach(requireTabRequest);
+  return payload as unknown as TrayPoll;
+}
+
+/**
+ * The request ids in a `crr tray poll` answer, read as loosely as possible;
+ * for an answer `parseTrayPoll` rejected. crr marked every request it printed
+ * as claimed, and a claimed request with no answer leaves crr waiting and
+ * then unsure whether a tab opened. The app opened nothing for a request it
+ * could not read, and with its id it can say so. Never throws.
+ */
+export function claimedRequestIds(stdout: string): string[] {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(stdout);
+  } catch {
+    return [];
+  }
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return [];
+  const requests = (payload as Mapping).requests;
+  if (!Array.isArray(requests)) return [];
+  const ids: string[] = [];
+  for (const request of requests) {
+    if (typeof request !== 'object' || request === null || Array.isArray(request)) continue;
+    const id = (request as Mapping).id;
+    if (isTrayRequestId(id) && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
 }
 
 export function parseSessionCounts(stdout: string): SessionCounts {

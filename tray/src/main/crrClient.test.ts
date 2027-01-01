@@ -385,3 +385,100 @@ describe('CRR_PATH_SCRIPT', () => {
     );
   });
 });
+
+describe('CrrClient tab handoff', () => {
+  const ID = '0123456789abcdef0123456789abcdef';
+  const ID1 = '00000000000000000000000000000001';
+  const ID2 = '00000000000000000000000000000002';
+
+  it('polls with the app version and pid, as an argv', async () => {
+    const { run, calls } = fake(() => ok(fixture('tray-poll')));
+    const r = await new CrrClient(run, PATH).trayPoll('0.1.0', 4242);
+    expect(calls).toEqual([
+      [PATH, 'tray', 'poll', '--json', '--app-version', '0.1.0', '--pid', '4242'],
+    ]);
+    expect(r.ok && r.value.requests.map((q) => q.id)).toEqual([ID1, ID2]);
+  });
+
+  it('a poll crr fails has claimed nothing', async () => {
+    const c = new CrrClient(
+      async () => ({ code: 1, stdout: '', stderr: 'crr tray poll: cannot use tray_queue.json\n' }),
+      PATH,
+    );
+    const r = await c.trayPoll('0.1.0', 1);
+    expect(r).toMatchObject({ ok: false, exit: 1, mismatch: false, unread: [] });
+  });
+
+  it('an older crr without the tray command is a mismatch', async () => {
+    const c = new CrrClient(
+      async () => ({
+        code: 2,
+        stdout: '',
+        stderr: "usage: crr [-h]\ncrr: error: argument command: invalid choice: 'tray' (choose from 'status')\n",
+      }),
+      PATH,
+    );
+    expect(await c.trayPoll('0.1.0', 1)).toMatchObject({ ok: false, mismatch: true, unread: [] });
+  });
+
+  it('a poll answer it cannot read still names the requests crr claimed', async () => {
+    const payload = JSON.parse(fixture('tray-poll'));
+    payload.contract = 2;
+    const c = new CrrClient(async () => ok(JSON.stringify(payload)), PATH);
+    const r = await c.trayPoll('0.1.0', 1);
+    expect(r).toMatchObject({ ok: false, mismatch: true, unread: [ID1, ID2] });
+    expect(!r.ok && r.error).toMatch(/contract/);
+  });
+
+  it('a poll answer that is not JSON names none', async () => {
+    const c = new CrrClient(async () => ok('Traceback'), PATH);
+    expect(await c.trayPoll('0.1.0', 1)).toMatchObject({ ok: false, mismatch: false, unread: [] });
+  });
+
+  it('reports each of the three answers', async () => {
+    const { run, calls } = fake(() => ok('recorded\n'));
+    const c = new CrrClient(run, PATH);
+    expect(await c.trayDone(ID, { ok: true })).toEqual({ ok: true, value: 'recorded' });
+    await c.trayDone(ID, { ok: false, error: 'refused: no' });
+    await c.trayDone(ID, { ok: null, unconfirmed: 'wt.exe did not answer' });
+    expect(calls).toEqual([
+      [PATH, 'tray', 'done', '--id', ID, '--ok'],
+      [PATH, 'tray', 'done', '--id', ID, '--error=refused: no'],
+      [PATH, 'tray', 'done', '--id', ID, '--unconfirmed=wt.exe did not answer'],
+    ]);
+  });
+
+  it('a reason can never be read as another option', async () => {
+    // `--error=TEXT`, one argv item: argparse takes everything after the `=`
+    // as the value, so a reason that starts with `-` stays a reason.
+    const { run, calls } = fake(() => ok('recorded\n'));
+    await new CrrClient(run, PATH).trayDone(ID, { ok: false, error: '--ok' });
+    expect(calls[0]).toEqual([PATH, 'tray', 'done', '--id', ID, '--error=--ok']);
+  });
+
+  it('never sends an empty reason', async () => {
+    const { run, calls } = fake(() => ok('recorded\n'));
+    const c = new CrrClient(run, PATH);
+    await c.trayDone(ID, { ok: false, error: '' });
+    await c.trayDone(ID, { ok: null, unconfirmed: '  ' });
+    expect(calls[0].at(-1)).toBe('--error=no reason given');
+    expect(calls[1].at(-1)).toBe('--unconfirmed=no reason given');
+  });
+
+  it('refuses to report an id that is not a request id, without running crr', async () => {
+    const { run, calls } = fake(() => ok('recorded\n'));
+    const r = await new CrrClient(run, PATH).trayDone('--ok', { ok: true });
+    expect(r).toMatchObject({ ok: false, exit: 2 });
+    expect(calls).toEqual([]);
+  });
+
+  it('passes on crr refusing the answer', async () => {
+    const c = new CrrClient(
+      async () => ({ code: 1, stdout: '', stderr: 'crr tray done: withdrawn\n' }),
+      PATH,
+    );
+    expect(await c.trayDone(ID, { ok: true })).toMatchObject({
+      ok: false, exit: 1, error: 'crr tray done: withdrawn',
+    });
+  });
+});

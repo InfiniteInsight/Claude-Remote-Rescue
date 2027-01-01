@@ -208,6 +208,34 @@ def test_done_refuses_an_id_that_is_not_one(sd, capsys, bad):
     assert "crr tray done:" in cap.err
 
 
+@pytest.mark.parametrize("flag, ok", [("--error", False), ("--unconfirmed", None)])
+@pytest.mark.parametrize("text", ["--ok", "-x", "--id 00", "refused: a; b"])
+def test_done_takes_a_reason_in_the_equals_form_the_app_sends(sd, capsys, flag, ok, text):
+    # The app sends `--error=TEXT` as ONE argv item, so a reason that starts
+    # with `-` (an argument crr itself echoed back, say) stays a reason and
+    # can never be read as `--ok`.
+    _enqueue(sd)
+    _poll(capsys)
+    assert cli.main(["tray", "done", "--id", ID, f"{flag}={text}"]) == 0
+    assert tray_queue.FileTrayQueue(sd).get(ID)["result"]["ok"] is ok
+    assert tray_queue.FileTrayQueue(sd).get(ID)["result"]["detail"] == text
+
+
+def test_the_apps_fixture_is_a_payload_this_crr_would_serve():
+    # tray/src/main/fixtures/tray-poll.json is what the app's parser is tested
+    # against. It must stay a valid `crr tray poll --json` body, or the two
+    # sides have drifted apart without a test noticing.
+    from pathlib import Path
+
+    fixture = (Path(__file__).resolve().parent.parent
+               / "tray" / "src" / "main" / "fixtures" / "tray-poll.json")
+    if not fixture.is_file():
+        pytest.skip("no tray/ checkout beside the tests")
+    payload = json.loads(fixture.read_text(encoding="utf-8"))
+    contracts.validate_tray_poll_payload(payload)
+    assert payload["requests"], "the fixture should carry requests"
+
+
 def test_tray_without_a_subcommand_is_a_usage_error(sd, capsys):
     assert cli.main(["tray"]) == 2
     assert "usage: crr tray" in capsys.readouterr().err
