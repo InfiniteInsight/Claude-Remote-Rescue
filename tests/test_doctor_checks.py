@@ -174,7 +174,7 @@ def test_doctor_warns_when_the_unit_runs_a_different_claude(tmp_path, monkeypatc
     assert f"revivals run {old}" in line
     assert f"this shell runs {new}" in line
     assert "crr systemd --install" in line
-    assert "systemctl --user restart crr-web" in line
+    assert "crr service restart --service web" in line
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX PATH and exec bits")
