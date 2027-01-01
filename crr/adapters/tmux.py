@@ -30,9 +30,50 @@ def _attached_sessions_cmd() -> list[str]:
     return ["tmux", "list-sessions", "-f", "#{session_attached}", "-F", "#{session_name}"]
 
 
+def _word(text: str) -> str:
+    """``text`` as one tmux command-line word that arrives unchanged.
+
+    tmux splits its own command line into a command SEQUENCE before it
+    parses any of it: a word that ends in ``;`` ends the command there, and
+    the words after it are run as the next tmux command. ``--`` does not
+    stop this, because the split happens first. Measured on tmux 3.4:
+    ``new-session ... -- claude 'hello;'`` gave claude ``hello``, and
+    ``... -- claude 'x;' after`` failed with "unknown command: after". So a
+    word crr does not write itself (a folder path, a first prompt) could
+    end one command and begin another.
+
+    tmux's own escape is a backslash before that final semicolon: it strips
+    the ``;`` and, if a ``\\`` now ends the word, replaces the backslash
+    with a literal ``;`` and does not split. Inserting one backslash before
+    a trailing ``;`` therefore round-trips every word, including one that
+    already ends in ``\\;``.
+    """
+    return text[:-1] + "\\;" if text.endswith(";") else text
+
+
+def _literal(text: str) -> str:
+    """``text`` for a tmux option whose value is a FORMAT, meaning itself.
+
+    ``new-session`` expands formats in ``-s`` and ``-c``, and ``#(command)``
+    inside a format runs the command in a shell. Measured on tmux 3.4:
+    ``new-session -c '/p/#(touch PWNED)'`` created PWNED, and the session
+    then started somewhere else because the expanded path did not exist. A
+    folder name is data someone else may have chosen (a directory inside a
+    cloned repository), so it must never be read as a format. ``##`` is
+    tmux's literal ``#``, and ``#`` is the only character that starts a
+    format, so doubling each one leaves nothing to expand. The words after
+    ``--`` are not expanded (measured: ``#(date)`` arrived as typed) and do
+    not go through this.
+    """
+    return text.replace("#", "##")
+
+
 def _new_session_cmd(name: str, cwd: str, argv: Sequence[str]) -> list[str]:
-    # `--` terminates option parsing; the rest is exec'd word-form.
-    return ["tmux", "new-session", "-d", "-s", name, "-c", cwd, "--", *argv]
+    # `--` terminates option parsing; the rest is exec'd word-form. Every
+    # word goes through `_word`, so none can end the command early, and the
+    # two format-expanded values through `_literal` first.
+    return ["tmux", "new-session", "-d", "-s", _word(_literal(name)),
+            "-c", _word(_literal(cwd)), "--", *(_word(arg) for arg in argv)]
 
 
 def _forward_title_cmds(name: str) -> list[list[str]]:

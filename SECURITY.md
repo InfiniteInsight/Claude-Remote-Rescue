@@ -107,6 +107,13 @@ allowlist above is what keeps strangers off it in the first place.
 - **argv lists, never shell strings**: every external command crr runs is an
   argv list. No user- or journal-derived value is ever interpolated into a
   shell command line.
+- **Nothing in a folder name is an instruction to tmux**: an argv list keeps
+  a value away from the shell, but tmux has parsing rules of its own. It
+  expands formats in a session's name and start directory (`#(command)` in
+  a format runs a command), and it ends a command at any word that ends in
+  `;`. crr escapes both (`#` as `##`, a final `;` as `\;`) wherever it
+  builds a `tmux new-session` command, so a folder called `#(curl ...)`
+  inside a repository you cloned is only ever a folder.
 - **DOM via `textContent` only**: untrusted fields (cwd, last-prompt,
   session ids) are written to the page with `textContent`, never `innerHTML`,
   so a crafted transcript line cannot inject script.
