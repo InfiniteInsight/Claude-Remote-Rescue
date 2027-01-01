@@ -2368,7 +2368,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
             _check("config.toml", False, f"{toml_path}: {exc}")
     else:
         config = cfg.Config(overlay=overlay)
-        print(f"  [ok  ] config.toml — none (using defaults); crr config --effective to view")
+        print("  [ok  ] config.toml — none (using defaults); crr config --effective to view")
     if overlay_store.is_degraded():
         _check("config_overrides.json", False,
                f"{overlay_path}: cannot be read; using config.toml and defaults "
@@ -4726,7 +4726,10 @@ def _cmd_rescued(_args: argparse.Namespace) -> int:
     restore-prompt UX; see crr.core.rescue)."""
     config = _load_config()
     try:
-        boot = boot_identity.detect()
+        # Called for its refusal only: the listing below never reads the boot
+        # id, but a platform with no boot-identity adapter is one crr cannot
+        # rescue on, and that must be said rather than "no rescued sessions".
+        boot_identity.detect()
     except NotImplementedError as exc:
         print(f"crr rescued: {exc}", file=sys.stderr)
         return 2

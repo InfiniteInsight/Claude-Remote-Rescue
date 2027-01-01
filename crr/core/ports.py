@@ -12,7 +12,7 @@ way: adapters import core to implement these, never the reverse.
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple, Protocol, Sequence, runtime_checkable
+from typing import Any, Mapping, NamedTuple, Protocol, Sequence, runtime_checkable
 
 
 class ResumeProcess(NamedTuple):

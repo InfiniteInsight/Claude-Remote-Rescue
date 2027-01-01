@@ -4173,6 +4173,27 @@ def test_rescued_reports_none(tmp_path, monkeypatch, capsys):
     assert "no rescued sessions" in capsys.readouterr().out
 
 
+def test_rescued_refuses_loudly_on_a_platform_without_boot_identity(
+        tmp_path, monkeypatch, capsys):
+    # `crr rescued` never reads the boot id, but it still asks for the
+    # adapter: on a platform crr cannot identify a boot on, every "restored
+    # after the last reboot" claim is unfounded, so it exits 2 with the
+    # adapter's own message instead of printing "no rescued sessions".
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+
+    def _unsupported():
+        raise NotImplementedError("no boot-identity adapter for 'Plan9' yet")
+
+    monkeypatch.setattr(cli.boot_identity, "detect", _unsupported)
+    monkeypatch.setattr(cli.tmux, "RealTmux", _FakeTmuxRescued)
+
+    rc = cli.main(["rescued"])
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert "crr rescued: no boot-identity adapter for 'Plan9' yet" in err
+    assert "no rescued sessions" not in out
+
+
 class _FakeTmuxUnknown:
     """F16: available() but list_sessions() can't determine liveness."""
 
