@@ -103,8 +103,13 @@ def test_git_has_no_input_to_read(tmp_path, monkeypatch):
 
 
 def test_git_leads_its_own_session_away_from_any_terminal(tmp_path, monkeypatch):
+    # Asked through Python, not `ps -o sid=`: macOS's ps has no such column.
+    # `exec` keeps the shell's pid, so these are the ids of the process the
+    # cloner started.
     out = _fake_git(tmp_path, monkeypatch,
-                    'ps -o sid= -o pgid= -p $$ > "$CRR_TEST_OUT/ids"; echo $$ > "$CRR_TEST_OUT/pid"\n')
+                    'echo $$ > "$CRR_TEST_OUT/pid"\n'
+                    f'exec "{sys.executable}" -c "import os; print(os.getsid(0), os.getpgid(0))" '
+                    '> "$CRR_TEST_OUT/ids"\n')
     _dest, run = _run(tmp_path)
     assert run.status == "cloned"
     pid = (out / "pid").read_text().strip()
