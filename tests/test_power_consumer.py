@@ -1749,3 +1749,99 @@ def test_schtasks_print_keeps_the_keep_awake_note_on_stdout(monkeypatch, capsys)
     cap = capsys.readouterr()
     assert cap.out.rstrip().endswith("`crr power` will report the hold either way.")
     assert cap.err == ""
+
+
+# --- the dashboard's keep-awake badge (sessions contract v21) --------------
+# `crr web` reports what `crr power` reports, from the same state file.
+
+def _web_provider(tmp_path, monkeypatch):
+    from crr.adapters import tmux
+    from test_cli import FakeReauthTmux  # tests/ is on sys.path (no __init__.py)
+
+    monkeypatch.setattr(cli.state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: FakeReauthTmux())
+    captured = {}
+
+    def fake_make_web_handler(sessions_provider, allowed, suffixes, **kw):
+        captured["provider"] = sessions_provider
+        return object()
+
+    class _FakeServer:
+        def __init__(self, addr, handler):
+            pass
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr(cli, "make_web_handler", fake_make_web_handler)
+    monkeypatch.setattr(cli, "ThreadingHTTPServer", _FakeServer)
+    assert cli.main(["web", "--port", "1"]) == 0
+    return captured["provider"]
+
+
+def test_web_reports_an_active_hold(tmp_path, monkeypatch):
+    provider = _web_provider(tmp_path, monkeypatch)
+    power_state.write(tmp_path, power.snapshot(
+        frozenset({"sleep"}), "crr: 2 Claude sessions live", os.getpid(), time.time(),
+        want=frozenset({"sleep"})))
+    assert provider()["keep_awake"] == {
+        "state": "holding", "held": ["sleep"], "missing": [],
+        "reason": "crr: 2 Claude sessions live"}
+
+
+def test_web_reports_nothing_held_with_the_reason(tmp_path, monkeypatch):
+    # The default host: power_block is off and no loop has ever run.
+    provider = _web_provider(tmp_path, monkeypatch)
+    view = provider()["keep_awake"]
+    assert view["state"] == "not_holding"
+    assert "power_block is off" in view["reason"]
+    assert "no keep-awake loop has reported" in view["reason"]
+
+
+def test_web_reports_unknown_for_a_report_it_cannot_trust(tmp_path, monkeypatch):
+    provider = _web_provider(tmp_path, monkeypatch)
+    power_state.path_for(tmp_path).write_text("{not json", encoding="utf-8")
+    view = provider()["keep_awake"]
+    assert view["state"] == "unknown" and "could not be read" in view["reason"]
+
+
+def test_web_reads_the_power_settings_fresh_on_every_poll(tmp_path, monkeypatch):
+    # power_block is a "live" key: `crr awake` picks a change up without a
+    # restart, so the badge's reason must not keep quoting the value
+    # `crr web` started with.
+    provider = _web_provider(tmp_path, monkeypatch)
+    assert "power_block is off" in provider()["keep_awake"]["reason"]
+    (tmp_path / "config.toml").write_text('power_block = "sleep"\n', encoding="utf-8")
+    reason = provider()["keep_awake"]["reason"]
+    assert "power_block is off" not in reason
+    assert "no live claude session" in reason
+
+
+def test_web_keeps_answering_when_config_toml_goes_bad(tmp_path, monkeypatch, capsys):
+    # A bad file must not take the poll down, nor print a line every poll.
+    provider = _web_provider(tmp_path, monkeypatch)
+    capsys.readouterr()
+    (tmp_path / "config.toml").write_text("power_block = [\n", encoding="utf-8")
+    for _ in range(3):
+        assert provider()["keep_awake"]["state"] == "not_holding"
+    assert capsys.readouterr().err == ""
+
+
+def test_web_asks_about_ac_only_when_the_answer_could_matter(tmp_path, monkeypatch):
+    # On macOS the AC probe is a subprocess, and this runs on every poll.
+    asked = []
+
+    class _Source:
+        def on_ac(self):
+            asked.append(1)
+            return False
+
+    monkeypatch.setattr(cli, "_power_source", lambda *a, **k: _Source())
+    provider = _web_provider(tmp_path, monkeypatch)
+    provider()                                  # power_block off: never asked
+    (tmp_path / "config.toml").write_text('power_block = "sleep"\n', encoding="utf-8")
+    provider()                                  # on, but no live session: still not
+    assert asked == []

@@ -90,7 +90,12 @@ JOURNAL_SCHEMA_VERSION = 4
 # v19 payload only withdrew the URL, which a reauth modal left open could not
 # tell from "no URL yet": it kept its link and code box, and Submit answered
 # "No reauth in progress". See REAUTH_STATES.
-SESSIONS_CONTRACT_VERSION = 20
+# v21 adds `keep_awake` to the PAYLOAD: whether crr is holding the machine
+# awake, what it holds, and why or why not — the dashboard badge the
+# power-block plan deferred. `crr power` and `crr doctor` were the only
+# places a hold could be seen, and neither is on a phone. See
+# KEEP_AWAKE_STATES.
+SESSIONS_CONTRACT_VERSION = 21
 # v2 adds the plain-English `summary` list (restored 2026-08-08, #38 — this
 #    entry was deleted rather than superseded when v3 landed)
 # v3 adds `params` — the generating caps/lookback/timeout
@@ -368,6 +373,18 @@ AUTH_SOURCES = ("credentials_file", "cli_probe", "none")
 #                 whose poll ran the timeout.
 REAUTH_STATES = ("none", "active", "timed_out")
 
+# Whether crr is holding this machine awake (v21), as `crr power` reports it
+# from the keep-awake loop's own state file:
+#   "holding"     - something is held; `held` names it, and `missing` names
+#                   what was asked for and not obtained (a partial hold must
+#                   not read as a complete one).
+#   "not_holding" - a POSITIVE claim: nothing is held, and `reason` says why.
+#   "unknown"     - the report cannot be trusted (unreadable, stale, its
+#                   writer gone), or this payload's producer never looked.
+#                   Never folded into "not_holding": a hold may be active.
+KEEP_AWAKE_STATES = ("holding", "not_holding", "unknown")
+KEEP_AWAKE_KEYS = ("state", "held", "missing", "reason")
+
 # --------------------------------------------------------------------------
 # Canonical key lists.
 # --------------------------------------------------------------------------
@@ -442,6 +459,7 @@ SESSIONS_PAYLOAD_KEYS = (
     "contract", "sessions",
     "auth_state", "auth_expires_in_seconds", "auth_reauth_url",
     "auth_source", "auth_reauth_state",
+    "keep_awake",
 )
 
 DIAGNOSTICS_PAYLOAD_KEYS = (
@@ -726,6 +744,30 @@ def validate_sessions_payload(payload: Any) -> None:
                 "/api/sessions 'auth_reauth_url' without an active reauth: "
                 "the link's sign-in is not running"
             )
+    validate_keep_awake(payload["keep_awake"])
+
+
+def validate_keep_awake(view: Any) -> None:
+    """Raise ContractError unless ``view`` is a valid ``keep_awake`` (v21)."""
+    what = "/api/sessions 'keep_awake'"
+    view = _require_mapping(view, what)
+    _require_exact_keys(view, KEEP_AWAKE_KEYS, what)
+    _require_enum(view["state"], KEEP_AWAKE_STATES, f"{what} 'state'")
+    for key in ("held", "missing"):
+        # A list, not any iterable: a bare "sleep" would render as s, l, e, e, p.
+        _require_type(view[key], list, f"{what} '{key}'")
+        for item in view[key]:
+            _require_type(item, str, f"{what} '{key}' item")
+    _require_type(view["reason"], str, f"{what} 'reason'")
+    if not view["reason"]:
+        raise ContractError(f"{what} 'reason' is empty: the reason is the message")
+    holding = view["state"] == "holding"
+    if holding and not view["held"]:
+        raise ContractError(f"{what} is 'holding' with nothing held")
+    if not holding and (view["held"] or view["missing"]):
+        raise ContractError(
+            f"{what} is {view['state']!r} but lists something held or missing"
+        )
 
 
 # --------------------------------------------------------------------------

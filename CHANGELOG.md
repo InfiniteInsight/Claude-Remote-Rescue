@@ -323,6 +323,18 @@ No tag or release has been cut yet. This section describes everything on
     the bytes it receives. Not verified against a real Claude Code session:
     how Claude Code's input box treats a paste followed by Enter after
     `session_input_key_delay_seconds`, and a multi-line paste, is untested.
+- A keep-awake badge in the dashboard header: **awake: on**, **awake: off**
+  or **awake: ?**, saying whether crr is holding the machine awake. Long-press
+  it (or hover) for the sentence behind it: what is held and for how many
+  sessions, why nothing is held (`power_block is off`, `on battery`, no
+  keep-awake loop running), or why crr cannot tell (a stale or unreadable
+  report, which is never shown as "off"). A hold that got only part of what
+  was asked reads **awake: partial** and names what is missing. It reports
+  what `crr power` reports, from the same state file, and reads the
+  `power_*` settings fresh on every poll. `/api/sessions` carries it as
+  `keep_awake` (`state`, `held`, `missing`, `reason`), which makes it
+  sessions contract v21; `crr status --json` does not look, and says
+  `unknown`.
 
 ### Changed
 

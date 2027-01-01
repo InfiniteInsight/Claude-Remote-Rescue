@@ -1,4 +1,4 @@
-"""Status assembler — journal entries -> /api/sessions payload (contract v20).
+"""Status assembler — journal entries -> /api/sessions payload (contract v21).
 
 Pure core: takes already-scanned entries plus the BootIdentity and
 ProcessProbe ports, classifies each entry, and emits the versioned
@@ -26,6 +26,7 @@ from collections import Counter
 from typing import Any, Callable, Mapping, Sequence
 
 from crr.core import contracts
+from crr.core import power
 from crr.core import reachability as _reachability
 from crr.core import settings as _settings
 from crr.core.config import DEFAULTS
@@ -181,6 +182,7 @@ def assemble_sessions(
     auth_reauth_url: str | None = None,
     auth_source: str = "none",
     auth_reauth_state: str = "none",
+    keep_awake: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the /api/sessions payload for ``entries``.
 
@@ -246,6 +248,11 @@ def assemble_sessions(
     ``auth_reauth_state`` (v20) is where the dashboard's own reauth flow
     stands (``contracts.REAUTH_STATES``). Only ``crr web`` runs one, so
     every other caller keeps the default.
+
+    ``keep_awake`` (v21) is whether crr holds the machine awake
+    (``power.keep_awake_view``). Reading that takes the keep-awake loop's
+    state file, so a caller that passes nothing gets the honest "unknown",
+    never "not holding".
     """
     autokick_session_overrides = autokick_session_overrides or {}
     reachability_by_sid = reachability_by_sid or {}
@@ -368,4 +375,5 @@ def assemble_sessions(
         "auth_reauth_url": auth_reauth_url,
         "auth_source": auth_source,
         "auth_reauth_state": auth_reauth_state,
+        "keep_awake": dict(keep_awake) if keep_awake is not None else power.keep_awake_unchecked(),
     }

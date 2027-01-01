@@ -1170,10 +1170,13 @@ def test_page_take_over_shows_progress_and_stays_disabled_across_polls():
     assert "Taking over" in page
 
 
-def test_page_version_is_87():
-    """v87: the reauth modal is told when its sign-in times out (or is otherwise
+def test_page_version_is_88():
+    """v88: a keep-awake badge in the header says whether crr is holding the
+    machine awake (on / partial / off / ?), and explains why on long-press
+    or hover, from the `keep_awake` field of sessions v21.
+    (v87: the reauth modal is told when its sign-in times out (or is otherwise
     gone): the link and code box give way to a notice and a Start again
-    button, instead of a Submit that answers "No reauth in progress" (#94).
+    button, instead of a Submit that answers "No reauth in progress" (#94).)
     (v86: Take over shows progress while it waits: a sticky notice, and a
     "Taking over…" button that stays disabled when a poll rebuilds the card
     (#164).)
@@ -1295,7 +1298,7 @@ def test_page_version_is_87():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 87
+    assert web.PAGE_VERSION == 88
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
@@ -3475,3 +3478,58 @@ def test_a_new_sign_in_starts_with_a_usable_code_box():
     fn = fn[:fn.index("\n}\n")]
     assert "getElementById('reauthSubmitBtn').disabled = false" in fn
     assert "getElementById('reauthCodeInput').value = ''" in fn
+
+
+# --------------------------------------------------------------------------
+# The keep-awake header badge (sessions v21): whether crr is holding the
+# machine awake, which `crr power` and `crr doctor` could say and the
+# dashboard could not.
+# --------------------------------------------------------------------------
+
+def _fn(page, name):
+    fn = page[page.index(name):]
+    return fn[:fn.index("\n}\n")]
+
+
+def test_header_has_a_keep_awake_badge_hidden_until_the_server_speaks():
+    page = web.render_page()
+    assert '<span id="awakeBadge" class="badge awake-badge" hidden></span>' in page
+    header = page[page.index("<header>"):page.index("</header>")]
+    assert 'id="awakeBadge"' in header
+    assert "if (payload) renderAwakeBadge(payload);" in page
+
+
+def test_keep_awake_badge_is_three_states_and_a_partial_hold_is_its_own():
+    page = web.render_page()
+    assert 'var AWAKE_LABEL = { holding: "awake: on", not_holding: "awake: off", unknown: "awake: ?" };' in page
+    fn = _fn(page, "function renderAwakeBadge(data)")
+    # A payload without the field (an older server) draws nothing, rather
+    # than "off".
+    assert "badge.hidden = true;" in fn
+    # Holding half of what was asked must not look like a complete hold.
+    assert '"awake: partial"' in fn
+    for css in (".awake-holding", ".awake-partial", ".awake-not-holding", ".awake-unknown"):
+        assert css + " {" in page, css
+
+
+def test_keep_awake_badge_explains_itself_on_long_press_and_hover():
+    page = web.render_page()
+    fn = _fn(page, "function renderAwakeBadge(data)")
+    assert 'badge.setAttribute("data-help", help);' in fn
+    assert "badge.title = help;" in fn
+    # The server's reason is untrusted text (it crossed a state file).
+    assert "innerHTML" not in fn
+    assert "innerHTML" not in _fn(page, "function awakeHelp(k)")
+    # The long-press detector listens on the header badge too: it used to be
+    # wired to the session list only.
+    assert 'lpWire(document.getElementById("sessions"));' in page
+    assert 'lpWire(document.getElementById("awakeBadge"));' in page
+
+
+def test_keep_awake_help_says_what_each_state_means():
+    page = web.render_page()
+    fn = _fn(page, "function awakeHelp(k)")
+    assert "crr power --release" in fn                   # a hold is never a trap
+    assert "asked for and not obtained" in fn            # the partial hold
+    assert "not a claim that nothing is held" in fn      # unknown is not off
+    assert "Closing the lid" in fn                       # what "sleep" does not cover

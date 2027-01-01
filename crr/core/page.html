@@ -166,6 +166,16 @@
     margin-left: 8px; background: transparent; color: #6b7280;
     border: 1px dashed #2f3745; text-transform: none; letter-spacing: 0;
   }
+  /* Keep-awake badge (header bar, sessions v21): is crr holding this
+     machine awake. Quiet on purpose — it answers a question, it is not an
+     alarm — and it borrows the card badges' shape so the long-press
+     explanation works the same way. "unknown" is the dashed gap, never drawn
+     as "off"; a partial hold is amber, never the green of a complete one. */
+  .badge.awake-badge { margin-left: 0; text-transform: none; letter-spacing: 0; cursor: help; }
+  .awake-holding { background: #123a22; color: #46c26a; }
+  .awake-partial { background: #3a2f12; color: #e0a53b; }
+  .awake-not-holding { background: #1c222c; color: #8a93a2; }
+  .awake-unknown { background: transparent; color: #6b7280; border: 1px dashed #2f3745; }
   /* Auth expiry badge (header bar). This page is dark-only (color-scheme:
      dark, no @media(prefers-color-scheme) elsewhere), so it uses the brief's
      dark-mode palette as the single rule set rather than pairing a
@@ -510,6 +520,7 @@
        the question the whole reachability feature exists to serve. -->
   <span class="meta" id="reachableSummary"></span>
   <span id="authBadge"></span>
+  <span id="awakeBadge" class="badge awake-badge" hidden></span>
   <!-- (user feedback 2026-09-18) A persistent control, not one more item
        in the "Other views" toolbar — a bare gear glyph, top right. -->
   <!-- Starts a conversation rather than rescuing one: pick a folder on this
@@ -1639,6 +1650,53 @@ function renderAuthBadge(data) {
   }
 }
 
+// Keep-awake badge (header, sessions v21): what `crr power` prints, where a
+// phone can see it. Three states, never two: "unknown" is not drawn as
+// "off", because a hold may be active behind a report crr cannot trust.
+var AWAKE_LABEL = { holding: "awake: on", not_holding: "awake: off", unknown: "awake: ?" };
+
+// The sentence behind the badge. `reason`, `held` and `missing` are the
+// server's, and the reason crossed a state file: text only, never markup.
+function awakeHelp(k) {
+  var reason = k.reason || "no reason given";
+  if (k.state === "holding") {
+    var t = "crr is keeping this machine awake: blocking " + k.held.join(" and ") +
+      " (" + reason + ").";
+    if (k.missing.length) {
+      t += " NOT blocking " + k.missing.join(" and ") +
+        ", which was asked for and not obtained.";
+    }
+    // "sleep" is automatic sleep only; the lid is never in scope.
+    if (k.held.indexOf("sleep") !== -1) t += " Closing the lid can still put it to sleep.";
+    return t + " Stop the hold with: crr power --release";
+  }
+  if (k.state === "not_holding") {
+    return "crr is not keeping this machine awake: " + reason +
+      ". It can go to sleep on its own while sessions are running. `crr power` says more.";
+  }
+  return "crr cannot tell whether it is keeping this machine awake: " + reason +
+    ". That is not a claim that nothing is held. `crr power` and `crr doctor` say more.";
+}
+
+function renderAwakeBadge(data) {
+  var badge = document.getElementById("awakeBadge");
+  if (!badge) return;
+  var k = data.keep_awake;
+  if (!k || !AWAKE_LABEL[k.state]) {
+    // A server that does not send the field yet. Nothing, not "off".
+    badge.hidden = true;
+    return;
+  }
+  var partial = k.state === "holding" && k.missing.length > 0;
+  badge.className = "badge awake-badge awake-" +
+    (partial ? "partial" : k.state.replace("_", "-"));
+  badge.textContent = partial ? "awake: partial" : AWAKE_LABEL[k.state];
+  var help = awakeHelp(k);
+  badge.setAttribute("data-help", help);
+  badge.title = help;
+  badge.hidden = false;
+}
+
 function authBadgeButton(label) {
   var btn = document.createElement('button');
   btn.type = 'button';
@@ -1958,6 +2016,7 @@ function logoutDashboard() {
 function render(payload) {
   if (payload) lastSessions = (payload.sessions) || [];
   if (payload) renderAuthBadge(payload);
+  if (payload) renderAwakeBadge(payload);
   if (payload) renderLoginSection(payload);
   var total = lastSessions;
   var visible = total.filter(passesFilter);
@@ -2938,26 +2997,30 @@ document.getElementById("key-less").addEventListener("click", function () {
 });
 
 // Wiring for the long-press detector above: delegated on #sessions so it
-// survives every poll's card rebuild. The #key legend above keeps its own
-// tap gesture, untouched — this is deliberately separate.
-var sessionsEl = document.getElementById("sessions");
-sessionsEl.addEventListener("touchstart", function (e) {
-  var t = e.touches[0];
-  lpBegin(e.target, t.clientX, t.clientY);
-}, { passive: true });
-sessionsEl.addEventListener("touchmove", function (e) {
-  var t = e.touches[0];
-  lpMove(t.clientX, t.clientY);
-}, { passive: true });
-sessionsEl.addEventListener("touchend", lpCancel);
-sessionsEl.addEventListener("touchcancel", lpCancel);
-// Desktop click-and-hold, for parity — hover title already covers desktop
-// (each badge keeps its own title= where it has one), so this is a
-// nice-to-have there, not the primary path.
-sessionsEl.addEventListener("mousedown", function (e) { if (e.button !== 0) return; lpBegin(e.target, e.clientX, e.clientY); });
-sessionsEl.addEventListener("mousemove", function (e) { lpMove(e.clientX, e.clientY); });
-sessionsEl.addEventListener("mouseup", lpCancel);
-sessionsEl.addEventListener("mouseleave", lpCancel);
+// survives every poll's card rebuild, and on the header's keep-awake badge,
+// which is one element for the life of the page. The #key legend above keeps
+// its own tap gesture, untouched — this is deliberately separate.
+function lpWire(root) {
+  root.addEventListener("touchstart", function (e) {
+    var t = e.touches[0];
+    lpBegin(e.target, t.clientX, t.clientY);
+  }, { passive: true });
+  root.addEventListener("touchmove", function (e) {
+    var t = e.touches[0];
+    lpMove(t.clientX, t.clientY);
+  }, { passive: true });
+  root.addEventListener("touchend", lpCancel);
+  root.addEventListener("touchcancel", lpCancel);
+  // Desktop click-and-hold, for parity — hover title already covers desktop
+  // (each badge keeps its own title= where it has one), so this is a
+  // nice-to-have there, not the primary path.
+  root.addEventListener("mousedown", function (e) { if (e.button !== 0) return; lpBegin(e.target, e.clientX, e.clientY); });
+  root.addEventListener("mousemove", function (e) { lpMove(e.clientX, e.clientY); });
+  root.addEventListener("mouseup", lpCancel);
+  root.addEventListener("mouseleave", lpCancel);
+}
+lpWire(document.getElementById("sessions"));
+lpWire(document.getElementById("awakeBadge"));
 
 document.getElementById("filter").addEventListener("change", function () { filterKey = this.value; render(null); });
 document.getElementById("sort").addEventListener("change", function () { sortKey = this.value; render(null); });

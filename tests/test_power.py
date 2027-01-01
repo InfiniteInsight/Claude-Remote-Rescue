@@ -517,3 +517,53 @@ def test_interpret_strips_control_characters_from_want_items():
         assert "\n" not in item and "\x1b" not in item and "\r" not in item
     assert r.unknown is not None        # wanted something, obtained nothing
     assert "\n" not in r.unknown and "\x1b" not in r.unknown
+
+
+# --- the dashboard's keep-awake view (sessions contract v21) ---------------
+
+def test_keep_awake_view_of_a_hold_names_what_is_held_and_why():
+    from crr.core.power import keep_awake_view
+    report = Report(frozenset({"sleep"}), "crr: 2 Claude sessions live", None,
+                    want=frozenset({"sleep"}))
+    assert keep_awake_view(report, "unused", "no reason recorded") == {
+        "state": "holding", "held": ["sleep"], "missing": [],
+        "reason": "crr: 2 Claude sessions live"}
+
+
+def test_keep_awake_view_of_a_partial_hold_names_what_is_missing():
+    from crr.core.power import keep_awake_view
+    report = Report(frozenset({"shutdown"}), "r", None,
+                    want=frozenset({"sleep", "shutdown"}))
+    view = keep_awake_view(report, "unused", "no reason recorded")
+    assert view["state"] == "holding"
+    assert view["held"] == ["shutdown"] and view["missing"] == ["sleep"]
+
+
+def test_keep_awake_view_of_a_hold_with_no_recorded_reason_uses_the_fallback():
+    from crr.core.power import keep_awake_view
+    report = Report(frozenset({"sleep"}), None, None, want=frozenset({"sleep"}))
+    assert keep_awake_view(report, "unused", "no reason recorded")["reason"] == "no reason recorded"
+
+
+def test_keep_awake_view_of_nothing_held_carries_the_why_not():
+    from crr.core.power import keep_awake_view
+    report = Report(frozenset(), "no keep-awake loop has reported", None, never_reported=True)
+    assert keep_awake_view(report, "power_block is off", "no reason recorded") == {
+        "state": "not_holding", "held": [], "missing": [], "reason": "power_block is off"}
+
+
+def test_keep_awake_view_of_an_untrustworthy_report_is_unknown_never_not_holding():
+    from crr.core.power import keep_awake_view
+    report = Report(frozenset(), None, "the keep-awake loop that wrote this is gone")
+    assert keep_awake_view(report, "power_block is off", "no reason recorded") == {
+        "state": "unknown", "held": [], "missing": [],
+        "reason": "the keep-awake loop that wrote this is gone"}
+
+
+def test_the_unchecked_view_is_a_valid_unknown():
+    from crr.core import contracts, power
+    view = power.keep_awake_unchecked()
+    assert view["state"] == "unknown" and view["reason"]
+    contracts.validate_keep_awake(view)
+    view["held"].append("sleep")            # a fresh copy each time
+    assert power.keep_awake_unchecked()["held"] == []

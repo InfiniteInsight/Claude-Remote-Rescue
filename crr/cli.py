@@ -1516,6 +1516,48 @@ def _power_report(sd: Path, config: cfg.Config) -> power.Report:
     return power.interpret(data, time.time(), pid_alive, max_age)
 
 
+def _fresh_config(fallback: cfg.Config) -> cfg.Config:
+    """The config as it is on disk now, for a "live" key read on the
+    dashboard's poll path (`crr web` otherwise keeps the one it started with).
+
+    ``_load_config`` with its stderr line left out: a bad config.toml falls
+    back to ``fallback`` silently here, because this runs every few seconds
+    and `crr doctor` and every CLI command already name the problem.
+    """
+    sd = state_dir.state_dir()
+    try:
+        return cfg.Config(cfg.load_toml_overrides(sd / "config.toml"),
+                          overlay=ConfigOverridesStore(sd).read())
+    except (cfg.ConfigError, ValueError, OSError):
+        return fallback
+
+
+def _keep_awake_view(sd: Path, fallback: cfg.Config,
+                     entries: Sequence[Mapping[str, Any]],
+                     owners: Mapping[int, Sequence[int]]) -> dict:
+    """The dashboard's ``keep_awake`` (sessions v21): what `crr power`
+    reports, from the same state file and the same decision.
+
+    The power_* keys are "live", so they are read fresh. The live decision is
+    only worked out when nothing is held, where it is the why-not; and its AC
+    probe (a subprocess on macOS) only when the answer could change it.
+    """
+    config = _fresh_config(fallback)
+    report = _power_report(sd, config)
+    withheld = None
+    if not report.unknown and not report.held:
+        live = _live_claude_count(entries, owners)
+        mode = str(config.get("power_block"))
+        requires_ac = bool(config.get("power_block_requires_ac"))
+        ac_matters = requires_ac and bool(power.MODES.get(mode)) and live > 0
+        on_ac = (_power_source(platform.system(),
+                               config.get("interop_timeout_seconds")).on_ac()
+                 if ac_matters else True)
+        withheld = power.decide(live_sessions=live, on_ac=on_ac, mode=mode,
+                                requires_ac=requires_ac).withheld
+    return power.keep_awake_view(report, _nothing_held_reason(report, withheld), _NO_REASON)
+
+
 def _nothing_held_reason(report: power.Report, withheld: str | None) -> str:
     """Why nothing is held, for the "holding: nothing" line.
 
@@ -6220,6 +6262,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
             auth_reauth_url=reauth_url_value,
             auth_source=auth_source_value,
             auth_reauth_state=reauth_state_value,
+            keep_awake=_keep_awake_view(sd, config, entries, _owners),
         )
         contracts.validate_sessions_payload(payload)
         return payload

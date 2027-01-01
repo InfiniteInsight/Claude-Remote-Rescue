@@ -18,6 +18,12 @@ from crr.core import contracts
 # Canonical valid fixtures (the v1 shapes, exactly)
 # --------------------------------------------------------------------------
 
+
+def _keep_awake(**over):
+    view = {"state": "unknown", "held": [], "missing": [], "reason": "not checked"}
+    view.update(over)
+    return view
+
 def _journal_entry():
     return {
         "v": 1,
@@ -89,6 +95,7 @@ def _sessions_payload():
         "auth_reauth_url": None,
         "auth_source": "none",
         "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
 
 
@@ -419,7 +426,7 @@ def test_valid_sessions_payload_passes():
     contracts.validate_sessions_payload(_sessions_payload())
 
 
-def test_sessions_contract_version_is_20():
+def test_sessions_contract_version_is_21():
     # v4 adds last_active (T-A) + context_pressure (F2) to the session card.
     # v7 adds remote_control (spec 2026-08-07 — dropped-Remote-Control watchdog).
     # v8 adds autokick (same spec, Slice 3).
@@ -453,7 +460,9 @@ def test_sessions_contract_version_is_20():
     # with it.
     # v20 adds `auth_reauth_state` to the PAYLOAD: the dashboard reauth's
     # own state, so a modal left open learns its sign-in timed out (#94).
-    assert contracts.SESSIONS_CONTRACT_VERSION == 20
+    # v21 adds `keep_awake` to the PAYLOAD: whether crr is holding the machine
+    # awake and why (or why not), for the dashboard's header badge.
+    assert contracts.SESSIONS_CONTRACT_VERSION == 21
 
 
 def test_states_enum_includes_parked():
@@ -665,6 +674,7 @@ def test_sessions_payload_validates_auth_state_enum():
         "auth_reauth_url": None,
         "auth_source": "none",
         "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     with pytest.raises(contracts.ContractError, match="auth_state"):
         contracts.validate_sessions_payload(payload)
@@ -680,6 +690,7 @@ def test_sessions_payload_accepts_valid_auth_fields():
             "auth_reauth_url": None,
             "auth_source": "none",
             "auth_reauth_state": "none",
+            "keep_awake": _keep_awake(),
         }
         contracts.validate_sessions_payload(payload)  # should not raise
 
@@ -693,6 +704,7 @@ def test_sessions_payload_rejects_non_int_auth_expires_in_seconds():
         "auth_reauth_url": None,
         "auth_source": "none",
         "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     with pytest.raises(contracts.ContractError, match="auth_expires_in_seconds"):
         contracts.validate_sessions_payload(payload)
@@ -707,6 +719,7 @@ def test_sessions_payload_rejects_non_str_auth_reauth_url():
         "auth_reauth_url": 7,
         "auth_source": "none",
         "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     with pytest.raises(contracts.ContractError, match="auth_reauth_url"):
         contracts.validate_sessions_payload(payload)
@@ -1061,6 +1074,7 @@ def test_sessions_payload_validates_auth_source_enum():
         "auth_reauth_url": None,
         "auth_source": "guesswork",
         "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     with pytest.raises(contracts.ContractError, match="auth_source"):
         contracts.validate_sessions_payload(payload)
@@ -1076,6 +1090,7 @@ def test_sessions_payload_accepts_every_auth_source():
             "auth_reauth_url": None,
             "auth_source": source,
             "auth_reauth_state": "none",
+            "keep_awake": _keep_awake(),
         }
         contracts.validate_sessions_payload(payload)  # should not raise
 
@@ -1093,6 +1108,7 @@ def test_sessions_payload_requires_auth_source():
         "auth_expires_in_seconds": None,
         "auth_reauth_url": None,
         "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     with pytest.raises(contracts.ContractError, match="missing key"):
         contracts.validate_sessions_payload(payload)
@@ -1364,6 +1380,7 @@ def _reauth_payload(**over):
         "auth_reauth_url": None,
         "auth_source": "none",
         "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     payload.update(over)
     return payload
@@ -1401,3 +1418,63 @@ def test_a_reauth_url_only_comes_with_an_active_reauth():
         with pytest.raises(contracts.ContractError, match="auth_reauth_url"):
             contracts.validate_sessions_payload(
                 _reauth_payload(auth_reauth_url=url, auth_reauth_state=state))
+
+
+# --- keep_awake (v21) ----------------------------------------------------------
+
+
+def _awake_payload(**over):
+    return _reauth_payload(keep_awake=_keep_awake(**over))
+
+
+def test_keep_awake_states_enum_members():
+    assert contracts.KEEP_AWAKE_STATES == ("holding", "not_holding", "unknown")
+
+
+def test_sessions_payload_accepts_each_keep_awake_state():
+    contracts.validate_sessions_payload(_awake_payload())
+    contracts.validate_sessions_payload(_awake_payload(state="not_holding", reason="power_block is off"))
+    contracts.validate_sessions_payload(_awake_payload(
+        state="holding", held=["sleep"], missing=["shutdown"], reason="crr: 2 Claude sessions live"))
+
+
+def test_sessions_payload_requires_keep_awake():
+    """A v20-shaped payload is now incomplete — the point of the bump."""
+    payload = _awake_payload()
+    del payload["keep_awake"]
+    with pytest.raises(contracts.ContractError, match="missing key"):
+        contracts.validate_sessions_payload(payload)
+
+
+@pytest.mark.parametrize("bad", [
+    {"state": "asleep"},
+    {"held": "sleep"},                       # a str is iterable: "e, l, p, s"
+    {"held": [5]},
+    {"missing": None},
+    {"reason": None},
+    {"reason": ""},                          # the reason is the whole message
+])
+def test_keep_awake_rejects_a_malformed_view(bad):
+    with pytest.raises(contracts.ContractError, match="keep_awake"):
+        contracts.validate_sessions_payload(_awake_payload(**bad))
+
+
+def test_keep_awake_must_have_exactly_its_keys():
+    view = _keep_awake()
+    del view["missing"]
+    with pytest.raises(contracts.ContractError, match="keep_awake"):
+        contracts.validate_sessions_payload(_reauth_payload(keep_awake=view))
+    with pytest.raises(contracts.ContractError, match="keep_awake"):
+        contracts.validate_sessions_payload(_reauth_payload(keep_awake=None))
+
+
+def test_keep_awake_holding_means_something_is_held_and_only_then():
+    # "holding" with nothing held is a hold with no name; anything held (or
+    # missing) beside another state contradicts the state.
+    with pytest.raises(contracts.ContractError, match="keep_awake"):
+        contracts.validate_sessions_payload(_awake_payload(state="holding", held=[]))
+    for state in ("not_holding", "unknown"):
+        with pytest.raises(contracts.ContractError, match="keep_awake"):
+            contracts.validate_sessions_payload(_awake_payload(state=state, held=["sleep"]))
+        with pytest.raises(contracts.ContractError, match="keep_awake"):
+            contracts.validate_sessions_payload(_awake_payload(state=state, missing=["sleep"]))

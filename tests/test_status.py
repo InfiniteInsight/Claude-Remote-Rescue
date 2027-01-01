@@ -651,3 +651,21 @@ def test_card_carries_revive_strikes():
     contracts.validate_sessions_payload(payload)
     (card,) = payload["sessions"]
     assert card["revive_strikes"] == 2
+
+
+def test_keep_awake_defaults_to_unknown_not_to_not_holding():
+    # v21: a caller that never looked (crr status) must not claim the machine
+    # is free to sleep.
+    payload = assemble_sessions([], FakeBoot(), FakeProbe())
+    assert payload["keep_awake"]["state"] == "unknown"
+    assert payload["keep_awake"]["held"] == []
+    assert payload["keep_awake"]["reason"]
+    contracts.validate_sessions_payload(payload)
+
+
+def test_keep_awake_is_wired_through_and_validates():
+    view = {"state": "holding", "held": ["sleep"], "missing": [],
+            "reason": "crr: 1 Claude session live"}
+    payload = assemble_sessions([], FakeBoot(), FakeProbe(), keep_awake=view)
+    assert payload["keep_awake"] == view
+    contracts.validate_sessions_payload(payload)
