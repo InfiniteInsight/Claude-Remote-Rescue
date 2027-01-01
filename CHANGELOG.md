@@ -796,6 +796,21 @@ No tag or release has been cut yet. This section describes everything on
   past the cut was lost, so the watchdog no longer saw that the conversation
   was already running. The snapshot now passes `-ww`. Today's launches use
   the bare `claude`, so the first case was latent.
+- The watchdog now sees a running conversation whose id is not on the command
+  line (#160): a plain `claude`, a `--continue`, and one switched with an
+  in-session `/resume`. It used to look only at `ps`, so it could start a
+  second copy of any of those. It now also reads Claude Code's own state files
+  (`~/.claude/sessions/<pid>.json`), and counts a file only while its pid is
+  still the process that wrote it: a file left by a crash, or one whose pid
+  has since gone to another program, holds nothing, and a pid crr cannot
+  identify is treated as not running, so the session revives as before. On
+  Linux the check compares the start time Claude Code records with the live
+  one; elsewhere it checks that the pid is a claude. Post-reauth recovery,
+  `crr status`, the card's "running elsewhere" badge and the Discoverable
+  list's `running` tag all use the same answer. Take over still finds a
+  process by its command line only, so a card for one of these conversations
+  says "running elsewhere" without offering Take over, and Take over on a
+  Discoverable row says to exit it in its own terminal.
 
 ### Security
 

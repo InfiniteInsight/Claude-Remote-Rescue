@@ -157,9 +157,14 @@ def assemble_sessions(
     # live_tmux_sessions; core does no I/O.
     attached_tmux_sessions: set[str] | None = None,
     reachability_by_sid: Mapping[str, tuple[str, str]] | None = None,
-    # (#159) Session ids a live claude names on its command line, resolved
-    # ONCE per poll by the caller. None means the caller didn't ask.
+    # (#159) Session ids a live claude is running, resolved ONCE per poll by
+    # the caller. None means the caller didn't ask.
     running_sids: set[str] | None = None,
+    # (#160) The ones among them Take over could stop: those a command line
+    # names. A conversation seen only in Claude Code's state file is running
+    # and is not in here. None means the caller didn't say, and every running
+    # conversation is then taken as stoppable, as before this existed.
+    stoppable_sids: set[str] | None = None,
     # (#48) pid -> claude process groups it owns, from the composition
     # root's single per-poll snapshot. None means the probe was not run or
     # could not answer: no conflict is claimed on absent evidence.
@@ -324,8 +329,8 @@ def assemble_sessions(
                 "adopted": adopted,
                 # (#159) The sweep's own test, so the card can't disagree with
                 # what the watchdog does: crashed, crr's tmux session isn't
-                # up, and a process names this conversation. Unknown tmux
-                # state claims nothing, and the sweep skips that pass too.
+                # up, and a live claude is running this conversation. Unknown
+                # tmux state claims nothing, and the sweep skips that pass too.
                 "running_elsewhere": bool(
                     state == CRASHED
                     and running_sids
@@ -341,9 +346,15 @@ def assemble_sessions(
 
     # (#158) Take over refuses a sid crr itself runs, so a live, ghost or parked
     # sibling withdraws the offer. The warning stands: Reopen is still a copy.
+    # (#160) And it cannot find a process whose command line names no
+    # conversation, so one known only from its state file isn't offered either.
     owned_sids = {card["session_id"] for card in cards if card["state"] != CRASHED}
     for card in cards:
-        card["can_take_over"] = card["running_elsewhere"] and card["session_id"] not in owned_sids
+        card["can_take_over"] = (
+            card["running_elsewhere"]
+            and card["session_id"] not in owned_sids
+            and (stoppable_sids is None or card["session_id"] in stoppable_sids)
+        )
     return {
         "contract": contracts.SESSIONS_CONTRACT_VERSION,
         "sessions": cards,

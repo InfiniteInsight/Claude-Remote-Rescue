@@ -30,6 +30,34 @@ class ResumeProcess(NamedTuple):
     pgid: int
 
 
+class RunningSessions(NamedTuple):
+    """The conversations a live claude is running right now, kept apart by
+    the evidence for each (#160). Returned by
+    ``ProcessController.running_sessions``.
+
+    ``named``: a live claude names it on its command line (``--resume <sid>``,
+    ``--session-id <sid>``). This is also the set ``find_resume_process`` can
+    find, so it is the set Take over can act on.
+
+    ``stated``: a live claude's own state file carries it. That covers what a
+    command line cannot show: a plain ``claude``, a ``--continue``, and a
+    conversation switched with an in-session ``/resume``. Each file counted
+    only after its pid was confirmed to still be the process that wrote it
+    (``process_identity.still_the_writer``), so a file left by a crash holds
+    nothing. Detection only: nothing is signalled on this evidence.
+
+    A conversation is usually in both. ``sids`` is the union, and is what
+    "is it running?" should ask.
+    """
+
+    named: frozenset[str]
+    stated: frozenset[str]
+
+    @property
+    def sids(self) -> frozenset[str]:
+        return self.named | self.stated
+
+
 @runtime_checkable
 class BootIdentity(Protocol):
     """Answers 'is this the same boot as when the entry was journaled?'.
@@ -117,14 +145,29 @@ class ProcessController(Protocol):
         window. Raises OSError if the initial signal cannot be delivered."""
         ...
 
-    def resume_session_ids(self) -> set[str]:
-        """Every session id a live claude names on its command line.
+    def running_sessions(self) -> "RunningSessions":
+        """Every conversation a live claude is running, from ONE process
+        snapshot: those named on a command line, and those a live claude's
+        own state file carries (#160).
 
-        The BATCH counterpart to ``find_resume_process`` (parallel to
-        ``controlling_ttys`` vs ``has_controlling_tty``): one probe answers
-        "already running?" for a whole page of discoverable rows, or a whole
-        revive sweep. An inconclusive probe degrades to an empty set, never a
-        fabricated answer."""
+        One probe answers "already running?" for a whole page of
+        discoverable rows, or a whole revive sweep. Tri-state underneath: a
+        state file counts only when its pid is CONFIRMED to be the process
+        that wrote it, so "dead", "recycled" and "could not tell" all leave
+        the conversation out. An inconclusive process snapshot degrades to
+        two empty sets, never a fabricated answer, and a caller that revives
+        on "not running" then revives as it did before this source existed.
+        """
+        ...
+
+    def resume_session_ids(self) -> set[str]:
+        """``running_sessions().sids`` as a plain set: every session id a
+        live claude is running, whichever way it is known.
+
+        The name is from when the command line was the only source. It is
+        kept because callers ask exactly this question, "already running?",
+        and a caller that needs to know whether Take over could stop the
+        process asks ``running_sessions().named`` instead."""
         ...
 
     def find_resume_process(self, session_id: str) -> "ResumeProcess | None":
@@ -143,6 +186,11 @@ class ProcessController(Protocol):
         before killing (closing the resolve-to-kill race), and it signals
         by the returned ``pgid`` — never by re-running this pattern match
         at kill time.
+
+        It does NOT find a conversation that only a state file names
+        (``RunningSessions.stated``), on purpose. What this returns gets
+        killed, and a file's word for which conversation a process is on has
+        not been checked against a real Claude Code closely enough for that.
         """
         ...
 

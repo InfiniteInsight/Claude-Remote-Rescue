@@ -19,7 +19,9 @@ import subprocess
 import time
 from typing import Sequence
 
-from crr.core.ports import ResumeProcess
+from crr.adapters import session_state
+from crr.core import process_identity
+from crr.core.ports import ResumeProcess, RunningSessions
 
 # tty strings that mean "no controlling terminal".
 _NO_TTY = {"?", "??"}
@@ -266,6 +268,34 @@ def _parse_ps_rows_full_args(stdout: str) -> list[tuple[int, int, int, str]]:
     return rows
 
 
+def _proc_start_ticks(pid: int) -> str | None:
+    """When ``pid`` started, as the kernel counts it, or None if unreadable.
+
+    Field 22 of ``/proc/<pid>/stat``: clock ticks since boot. It is the value
+    Claude Code writes into its state file as ``procStart`` (compared on a
+    live 2.1.358 on Linux: file ``"84"``, this field ``84``), which is what
+    makes it usable as a pid-reuse guard: the same pid with another start is
+    another process.
+
+    ``/proc`` here and ``ps`` everywhere else in this module, deliberately.
+    This is an extra check where it is available, not a portable probe: on
+    macOS there is no ``/proc``, this returns None, and the caller falls back
+    to the command check. A zombie is None too. It has exited, and its start
+    time would otherwise confirm it as running.
+    """
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    # The command name sits in parentheses and may itself contain spaces and
+    # parentheses, so count fields from the LAST ")": state is the first.
+    fields = raw.rsplit(")", 1)[-1].split()
+    if len(fields) < 20 or fields[0] == "Z":
+        return None
+    return fields[19]
+
+
 def _child_groups(
     rows: list[tuple[int, int, int, str]], shell_pid: int,
     include_shell_group: bool = False,
@@ -409,8 +439,13 @@ def _group_alive(pgid: int) -> bool:
 
 
 class PsProcessController:
-    def __init__(self, timeout_seconds: float) -> None:
+    def __init__(self, timeout_seconds: float, *, pid_files=None, proc_start=None) -> None:
         self._timeout = timeout_seconds
+        # Claude Code's state files and the live start-time reading, for
+        # ``running_sessions`` (#160). Injectable so tests need neither a
+        # home directory nor a /proc.
+        self._pid_files = pid_files or session_state.read_pid_files
+        self._proc_start = proc_start or _proc_start_ticks
 
     def claude_groups(self, shell_pid: int, *, include_shell_group: bool = False) -> list[int]:
         try:
@@ -452,6 +487,10 @@ class PsProcessController:
         returned ``pgid``, never by re-running this argv pattern at kill
         time.
 
+        Command lines only. A conversation that only a state file names
+        (``running_sessions().stated``, #160) is NOT found, on purpose: this
+        result is what gets killed.
+
         Returns the first match's ``(pid, ppid, pgid)``; ``None`` if no
         row matches, if ``ps`` exits non-zero, or if the subprocess call
         itself fails (mirrors ``claude_groups``'s degrade-to-empty policy —
@@ -474,40 +513,76 @@ class PsProcessController:
                 return ResumeProcess(pid, ppid, pgid)
         return None
 
-    def resume_session_ids(self) -> set[str]:
-        """Every session id that a live claude names on its command line.
+    def running_sessions(self) -> RunningSessions:
+        """Every conversation a live claude is running, from ONE ``ps``
+        snapshot and one read of Claude Code's state files.
 
         The batch counterpart to ``find_resume_process`` (and the direct
-        parallel to ``controlling_ttys``): ONE ``ps`` snapshot answers "is this
+        parallel to ``controlling_ttys``): one snapshot answers "is this
         conversation already running?" for a whole page of discoverable rows,
         instead of one snapshot per row. The dashboard uses it to warn that
-        a conversation is still live and steer to Take over. The revive sweep
-        uses it to leave those conversations alone (#153).
+        a conversation is still live. The revive sweep uses it to leave those
+        conversations alone (#153).
+
+        Two sources, kept apart in the result:
+
+        - ``named``: the session id on a claude command line.
+        - ``stated`` (#160): the ``sessionId`` in a state file whose pid is
+          CONFIRMED to still be the process that wrote it. Confirmed means
+          the pid is in this snapshot and either its start time equals the
+          one the file recorded, or there is no start time to compare and
+          the process is claude. Dead, recycled and "could not tell" all
+          leave the conversation out (``process_identity.still_the_writer``).
 
         Same degrade-to-empty policy as the other probes here: an
-        inconclusive ``ps`` yields an empty set (no warnings shown, and a
+        inconclusive ``ps`` yields two empty sets (no warnings shown, and a
         sweep revives as if nothing were running) rather than a fabricated
-        answer — the adopt path's own competing-resume disclosure remains
-        the backstop.
+        answer. The files are not consulted without a process table to
+        check them against. The adopt path's own competing-resume
+        disclosure remains the backstop.
         """
+        nothing = RunningSessions(frozenset(), frozenset())
         try:
             result = subprocess.run(
                 _ps_snapshot_argv(),
                 capture_output=True, text=True, timeout=self._timeout,
             )
         except (subprocess.SubprocessError, OSError):
-            return set()
+            return nothing
         if result.returncode != 0:
-            return set()
-        sids: set[str] = set()
-        for _pid, _ppid, _pgid, args in _parse_ps_rows_full_args(result.stdout):
+            return nothing
+        named: set[str] = set()
+        claude_by_pid: dict[int, bool] = {}
+        for pid, _ppid, _pgid, args in _parse_ps_rows_full_args(result.stdout):
             tokens = args.split()
-            if not tokens or not _is_claude_argv0(tokens[0]):
+            is_claude = bool(tokens) and _is_claude_argv0(tokens[0])
+            claude_by_pid[pid] = is_claude
+            if not is_claude:
                 continue
             sid = _named_session_id(tokens)
             if sid:
-                sids.add(sid)
-        return sids
+                named.add(sid)
+        stated: set[str] = set()
+        for state in self._pid_files():
+            if state.session_id in stated:
+                continue
+            alive = state.pid in claude_by_pid
+            # Read the live start only where it can settle something.
+            live_start = (self._proc_start(state.pid)
+                          if alive and state.proc_start else None)
+            if process_identity.still_the_writer(
+                in_process_table=alive,
+                recorded_start=state.proc_start,
+                live_start=live_start,
+                looks_like_claude=claude_by_pid.get(state.pid, False),
+            ) is True:
+                stated.add(state.session_id)
+        return RunningSessions(frozenset(named), frozenset(stated))
+
+    def resume_session_ids(self) -> set[str]:
+        """Every session id a live claude is running, as a plain set
+        (``running_sessions().sids``). See the port for the name."""
+        return set(self.running_sessions().sids)
 
     def terminate_group(self, pgid: int, grace_seconds: float) -> None:
         os.killpg(pgid, signal.SIGTERM)  # raises OSError if undeliverable

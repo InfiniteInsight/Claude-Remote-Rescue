@@ -2810,6 +2810,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     settings_store = settings.SettingsStore(sd)
     _owners = probe.claude_pids(
         [e["pid"] for e in scan.entries if e.get("claude") is not None])
+    _running = process_probe.PsProcessController(
+        config.get("interop_timeout_seconds")).running_sessions()
     payload = status.assemble_sessions(
         scan.entries,
         boot,
@@ -2819,8 +2821,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
         attached_tmux_sessions=_attached_tmux_sessions(config),
         reachability_by_sid=_reachability_by_sid(
             scan.entries, probe, config, owners=_owners),
-        running_sids=process_probe.PsProcessController(
-            config.get("interop_timeout_seconds")).resume_session_ids(),
+        # (#160) Running is either source. Stoppable is the command line only:
+        # that is all Take over can find.
+        running_sids=set(_running.sids),
+        stoppable_sids=set(_running.named),
         claude_owners=_owners,
         context_tight_fraction=config.get("context_tight_fraction"),
         context_compact_fraction=config.get("context_compact_fraction"),
@@ -3432,7 +3436,8 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
                 transcripts=transcript_source.RealTranscriptSource(),
                 attached=tmux_spawner.attached_sessions(),
                 # (#153) Without this the sweep starts a second claude on a
-                # conversation already running outside crr.
+                # conversation already running outside crr. (#160) Whether its
+                # id is on a command line or only in claude's own state file.
                 running_sids=controller.resume_session_ids(),
                 # (#167) And without this it revives a conversation the user
                 # ended with /exit in a tab crr doesn't track.
@@ -4590,7 +4595,10 @@ def _takeover(
     Ordering, each step load-bearing:
       1. Resolve the live process ONCE, up front. None -> refuse (the
          fresh-session / not-running home): no kill, no flag, no wait paid
-         for. This early resolve only confirms a target exists before the
+         for. A conversation seen running only through claude's state file
+         (#160) lands here too, with its own wording: its command line
+         names nothing, so there is no process to pick out.
+         This early resolve only confirms a target exists before the
          wait loop — it is NOT the tuple that gets killed (see step 3):
          the wait loop below can run up to ``max_wait`` seconds lock-free,
          long enough for this process to exit and its pid/ppid/pgid to be
@@ -4628,6 +4636,16 @@ def _takeover(
     """
     proc = controller.find_resume_process(sid)
     if proc is None:
+        if sid in controller.running_sessions().stated:
+            # (#160) Seen running, from claude's own state file, so "no live
+            # claude found" would contradict the row that offered this. But
+            # only a command line picks out a process to kill.
+            return False, (
+                f"{sid[:8]} is running, but its command line does not name the "
+                "conversation (a plain 'claude', a --continue, or an in-session "
+                "/resume), and crr only stops a process it can identify that way; "
+                "exit it in its own terminal first"
+            )
         return False, (
             f"no live 'claude --resume {sid}' found; adopt without --takeover, "
             "or exit it in its own terminal first"
@@ -6026,6 +6044,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
 
         _owners = probe.claude_pids(
             [e["pid"] for e in entries if e.get("claude") is not None])
+        _running = controller.running_sessions()
         payload = status.assemble_sessions(
             entries,
             boot,
@@ -6039,7 +6058,10 @@ def _cmd_web(args: argparse.Namespace) -> int:
             # the whole page rather than one per card (see its docstring).
             reachability_by_sid=_reachability_by_sid(
                 entries, probe, config, owners=_owners),
-            running_sids=controller.resume_session_ids(),
+            # (#160) As in `_cmd_status`: running is either source, stoppable
+            # is what Take over can find.
+            running_sids=set(_running.sids),
+            stoppable_sids=set(_running.named),
             claude_owners=_owners,
             context_tight_fraction=config.get("context_tight_fraction"),
             context_compact_fraction=config.get("context_compact_fraction"),
@@ -6151,7 +6173,9 @@ def _cmd_web(args: argparse.Namespace) -> int:
         # ALREADY running? Plain Adopt on a live one tracks a conversation crr
         # can't manage until it stops, and Reopen would start a second claude
         # on the same transcript — the row is tagged so the user takes over
-        # instead. Degrades to no tags if the probe is inconclusive.
+        # instead. Degrades to no tags if the probe is inconclusive. (#160) A
+        # plain `claude` is tagged too; Take over refuses that one and says
+        # to exit it in its own terminal.
         live = controller.resume_session_ids()
         for row in page["rows"]:
             row["sid8"] = row["session_id"][:8]

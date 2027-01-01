@@ -29,7 +29,7 @@ from crr.core import dashboard_auth
 from crr.core import discovery
 from crr.core.archive import ArchiveStore
 from crr.core.journal import JournalStore, new_entry
-from crr.core.ports import ResumeProcess
+from crr.core.ports import ResumeProcess, RunningSessions
 
 
 @pytest.mark.skipif(platform.system() != "Linux", reason="journald source is Linux-selected")
@@ -1950,8 +1950,8 @@ def test_status_json_says_when_a_crashed_session_is_running_elsewhere(tmp_path, 
     JournalStore(tmp_path).write(cli.discovery.build_adopted_entry(
         sid, "/home/u/proj", "2026-08-03T00:00:00+00:00", shell="fish"))
     monkeypatch.setattr(cli, "_live_tmux_sessions", lambda config: set())
-    monkeypatch.setattr(cli.process_probe.PsProcessController, "resume_session_ids",
-                        lambda self: {sid})
+    monkeypatch.setattr(cli.process_probe.PsProcessController, "running_sessions",
+                        lambda self: RunningSessions(frozenset({sid}), frozenset()))
     assert cli.main(["status", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["sessions"][0]["running_elsewhere"] is True
@@ -4941,7 +4941,10 @@ def test_reboot_pid_reuse_without_the_watchdog_ends_visible_everywhere(
                             "claude_pids": lambda s, pids: {},
                         })())
     monkeypatch.setattr(cli.process_probe, "PsProcessController",
-                        lambda t: type("C", (), {"resume_session_ids": lambda s: set()})())
+                        lambda t: type("C", (), {
+                            "resume_session_ids": lambda s: set(),
+                            "running_sessions": lambda s: RunningSessions(frozenset(), frozenset()),
+                        })())
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
 
@@ -5478,6 +5481,10 @@ class _FakeResumeController:
         if isinstance(self._proc, list):
             return self._proc.pop(0) if len(self._proc) > 1 else self._proc[0]
         return self._proc
+
+    def running_sessions(self):
+        # Asked only when nothing was found, to word the refusal (#160).
+        return RunningSessions(frozenset(), frozenset())
 
     def terminate_group(self, pgid, grace_seconds):
         self._calls.append(("terminate_group", pgid, grace_seconds))
@@ -6523,7 +6530,7 @@ def test_web_provider_passes_claude_owners_from_single_snapshot(tmp_path, monkey
             return {1687: [5001], 1957: [5002]}
 
     class FakeController:
-        def resume_session_ids(self): return {sid}
+        def running_sessions(self): return RunningSessions(frozenset({sid}), frozenset())
 
     monkeypatch.setattr(cli.process_probe, "PsProcessProbe", lambda *_a, **_k: FakeProbe())
     monkeypatch.setattr(cli.process_probe, "PsProcessController", lambda *_a, **_k: FakeController())
@@ -6799,8 +6806,8 @@ def test_the_dashboard_poll_says_when_a_session_is_running_elsewhere(tmp_path, m
     JournalStore(tmp_path).write(cli.discovery.build_adopted_entry(
         sid, "/home/u/proj", "2026-08-03T00:00:00+00:00", shell="fish"))
     monkeypatch.setattr(cli, "_live_tmux_sessions", lambda config: set())
-    monkeypatch.setattr(cli.process_probe.PsProcessController, "resume_session_ids",
-                        lambda self: {sid})
+    monkeypatch.setattr(cli.process_probe.PsProcessController, "running_sessions",
+                        lambda self: RunningSessions(frozenset({sid}), frozenset()))
     assert captured["provider"]()["sessions"][0]["running_elsewhere"] is True
 
 

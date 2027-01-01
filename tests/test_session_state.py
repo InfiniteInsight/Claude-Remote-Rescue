@@ -166,3 +166,66 @@ def test_archive_stale_does_not_rearchive_already_archived(tmp_path):
     session_state.archive_stale(home=tmp_path, is_alive=lambda pid: False)
     archive_dir = tmp_path / ".claude" / "sessions" / "archive"
     assert len(list(archive_dir.glob("100.json"))) == 1
+
+
+# --- read_pid_files: every file, for "is this conversation running?" (#160) --
+
+def test_read_pid_files_returns_every_file_not_the_newest_per_session(tmp_path):
+    # `read_all` keeps one file per session id. Liveness is asked per process:
+    # the older file may be the one whose claude is still up.
+    _write(tmp_path, 100, SID_A, procStart="84")
+    _write(tmp_path, 200, SID_A, procStart="9001")
+    _write(tmp_path, 300, SID_B)
+    got = sorted(session_state.read_pid_files(tmp_path))
+    assert got == [
+        session_state.PidFile(pid=100, session_id=SID_A, proc_start="84"),
+        session_state.PidFile(pid=200, session_id=SID_A, proc_start="9001"),
+        session_state.PidFile(pid=300, session_id=SID_B, proc_start=None),
+    ]
+
+
+def test_read_pid_files_falls_back_to_the_filename_for_the_pid(tmp_path):
+    d = tmp_path / ".claude" / "sessions"
+    d.mkdir(parents=True)
+    (d / "4242.json").write_text(json.dumps({"sessionId": SID_A}), encoding="utf-8")
+    assert session_state.read_pid_files(tmp_path) == [
+        session_state.PidFile(pid=4242, session_id=SID_A, proc_start=None)]
+
+
+@pytest.mark.parametrize("payload", [
+    "{not json",
+    json.dumps(["a", "list"]),
+    json.dumps({"pid": 100}),                          # no sessionId
+    json.dumps({"pid": 100, "sessionId": ""}),
+    json.dumps({"pid": 100, "sessionId": 7}),
+    json.dumps({"pid": True, "sessionId": SID_A}),     # a bool is not a pid
+    json.dumps({"pid": -5, "sessionId": SID_A}),
+    json.dumps({"pid": "100", "sessionId": SID_A}),    # and the name is no help
+])
+def test_read_pid_files_skips_what_it_cannot_read(tmp_path, payload):
+    d = tmp_path / ".claude" / "sessions"
+    d.mkdir(parents=True)
+    (d / "notapid.json").write_text(payload, encoding="utf-8")
+    assert session_state.read_pid_files(tmp_path) == []
+
+
+@pytest.mark.parametrize("value, want", [
+    ("84", "84"), (84, "84"), ("", None), (None, None), (True, None),
+    ({"ticks": 84}, None), (8.5, None),
+])
+def test_proc_start_is_carried_only_in_a_shape_it_can_be_compared_in(tmp_path, value, want):
+    _write(tmp_path, 100, SID_A, procStart=value)
+    (got,) = session_state.read_pid_files(tmp_path)
+    assert got.proc_start == want
+
+
+def test_read_pid_files_with_no_sessions_directory_is_empty(tmp_path):
+    assert session_state.read_pid_files(tmp_path) == []
+
+
+def test_read_pid_files_ignores_the_archive_of_stale_files(tmp_path):
+    # `archive_stale` moves dead files into sessions/archive/. They are not
+    # candidates: the glob is not recursive.
+    _write(tmp_path, 100, SID_A)
+    session_state.archive_stale(home=tmp_path, is_alive=lambda pid: False)
+    assert session_state.read_pid_files(tmp_path) == []

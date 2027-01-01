@@ -186,6 +186,29 @@ says so (`running_elsewhere`, from the sweep's own test) and asks for a confirm
 on Reopen. Take over refuses only what crr itself runs (`owns_a_process`, on the
 classifier), so it can reach any session the watchdog is leaving alone.
 
+**[lesson: a process's own word, checked]** (#160) The #153 snapshot read
+command lines, so a plain `claude`, a `--continue` and a conversation switched
+with an in-session `/resume` were invisible and could still be revived into a
+second copy. Claude Code writes the conversation it is on into
+`~/.claude/sessions/<pid>.json`, however it was started, so the sweep reads
+those files as a second source. A file outlives its process, though, and most
+of them are stale, so one counts only while its pid is still the process that
+wrote it. That is three-valued (`process_identity.still_the_writer`). The pid
+is gone: dead. The start time the file records (`procStart`) and the live one
+(`/proc/<pid>/stat`, Linux only) are both known: they decide alone, so a
+recycled pid is caught even when the new owner is a claude. Otherwise a pid
+that is a claude counts, and anything else is unknown. Only a confirmed file
+holds a revival back. Dead, recycled and unknown all revive, which is what
+happened before the files were read. The two sources stay apart in
+`RunningSessions`: `named` (command line) is also what Take over can find, and
+`stated` (state file) is detection only. Take over kills what it finds, and a
+file's word for which conversation a process is on hasn't been checked
+against a real Claude Code closely enough to kill on. So the card's
+`can_take_over` is true only for a `named` conversation. A command line's
+claim is also left standing after an in-session `/resume` away from it:
+nothing crr reads proves it has lapsed, so that conversation stays held until
+the process exits.
+
 **[lesson: /exit means closed]** (#167) The shim and the exit hook see a clean
 exit only where crr runs the shell or the pane. An `/exit` typed in a tab crr
 doesn't track was invisible, so the watchdog revived a conversation the user

@@ -21,6 +21,16 @@ from crr.adapters import process_probe, state_dir, tailscale, tmux
 from crr.adapters import process_probe as pp  # short alias used below
 
 
+@pytest.fixture(autouse=True)
+def _no_state_files_from_this_machine(monkeypatch):
+    """The process controller also reads `~/.claude/sessions` (#160). The
+    tests below fake `ps`, so a real state file whose pid matched a faked row
+    would add a real conversation to their answer. Tests of that source pass
+    their own files in.
+    """
+    monkeypatch.setattr(pp.session_state, "read_pid_files", lambda home=None: [])
+
+
 # --- state_dir resolution (pure) -----------------------------------------
 
 def test_state_dir_macos():
@@ -853,6 +863,166 @@ def test_resume_session_ids_degrades_to_empty_on_probe_failure(monkeypatch):
 
     monkeypatch.setattr(pp.subprocess, "run", boom)
     assert pp.PsProcessController(2.0).resume_session_ids() == set()
+
+
+# --- running_sessions: the state files as a second source (#160) ----------
+#
+# `ps` argv cannot see a plain `claude`, a `--continue`, or a conversation
+# switched with an in-session `/resume`. Claude Code's own state file can, but
+# it outlives its process, so each file counts only while its pid is still
+# the process that wrote it.
+
+from crr.adapters.session_state import PidFile  # noqa: E402
+from crr.core.ports import RunningSessions  # noqa: E402
+
+
+def _controller(monkeypatch, stdout, files, starts=None, returncode=0):
+    monkeypatch.setattr(pp.subprocess, "run",
+                        lambda *a, **k: _Result(returncode, stdout=stdout))
+    return pp.PsProcessController(
+        2.0, pid_files=lambda: list(files),
+        proc_start=lambda pid: (starts or {}).get(pid))
+
+
+@pytest.mark.parametrize("args", ["", " --continue", " -c", " --resume",
+                                  " --remote-control proj"])
+def test_a_conversation_not_named_on_the_command_line_is_seen(monkeypatch, args):
+    c = _controller(monkeypatch, f"500 100 500 claude{args}\n",
+                    [PidFile(500, _SID, None)])
+    assert c.running_sessions() == RunningSessions(
+        named=frozenset(), stated=frozenset({_SID}))
+    assert c.resume_session_ids() == {_SID}
+
+
+def test_an_in_session_resume_is_seen_beside_what_the_command_line_says(monkeypatch):
+    # Started on one conversation, switched to another with /resume. The file
+    # carries where it is now. The command line still says where it began,
+    # and that claim is left standing: nothing here proves it has lapsed.
+    c = _controller(monkeypatch, f"500 100 500 claude --resume {_OTHER_SID}\n",
+                    [PidFile(500, _SID, "84")], starts={500: "84"})
+    got = c.running_sessions()
+    assert got.named == {_OTHER_SID} and got.stated == {_SID}
+    assert got.sids == {_SID, _OTHER_SID}
+
+
+def test_a_state_file_left_by_a_dead_process_holds_nothing(monkeypatch):
+    c = _controller(monkeypatch, "100 1 100 -fish\n", [PidFile(500, _SID, "84")])
+    assert c.running_sessions().sids == frozenset()
+
+
+def test_a_recycled_pid_does_not_speak_for_the_stale_file(monkeypatch):
+    # Even one that is claude: it started at another time, so it is not the
+    # process that wrote this file.
+    c = _controller(monkeypatch, "500 100 500 claude mcp serve\n",
+                    [PidFile(500, _SID, "84")], starts={500: "90211"})
+    assert c.running_sessions().sids == frozenset()
+
+
+def test_a_recycled_pid_that_is_not_claude_is_not_running(monkeypatch):
+    c = _controller(monkeypatch, "500 100 500 sleep 3000\n",
+                    [PidFile(500, _SID, None)])
+    assert c.running_sessions().sids == frozenset()
+
+
+def test_a_matching_start_confirms_a_claude_the_command_check_misses(monkeypatch):
+    c = _controller(monkeypatch, "500 100 500 node /opt/claude/cli.js\n",
+                    [PidFile(500, _SID, "84")], starts={500: "84"})
+    assert c.running_sessions().stated == {_SID}
+
+
+def test_without_a_start_to_compare_the_command_check_decides(monkeypatch):
+    # macOS has no /proc, and an older Claude Code records no procStart.
+    c = _controller(monkeypatch, "500 100 500 /usr/local/bin/claude\n",
+                    [PidFile(500, _SID, "84")], starts={})
+    assert c.running_sessions().stated == {_SID}
+    c = _controller(monkeypatch, "500 100 500 /usr/local/bin/claude\n",
+                    [PidFile(500, _SID, None)], starts={500: "84"})
+    assert c.running_sessions().stated == {_SID}
+
+
+def test_the_live_start_is_read_only_for_a_pid_that_could_use_it(monkeypatch):
+    # One /proc read per candidate, not one per state file: most files are
+    # dead, and a file with no procStart has nothing to compare against.
+    asked = []
+    monkeypatch.setattr(pp.subprocess, "run", lambda *a, **k: _Result(
+        0, stdout="500 100 500 claude\n600 100 600 claude\n"))
+    c = pp.PsProcessController(
+        2.0,
+        pid_files=lambda: [PidFile(500, _SID, "84"), PidFile(600, _OTHER_SID, None),
+                           PidFile(700, _OTHER_SID, "12")],
+        proc_start=lambda pid: asked.append(pid) or "84")
+    c.running_sessions()
+    assert asked == [500]
+
+
+def test_an_unreadable_process_table_claims_nothing_from_the_files(monkeypatch):
+    # "Could not look" is not "running", and not "dead" either: the set is
+    # empty, as it always was, and the sweep revives as before.
+    c = _controller(monkeypatch, "", [PidFile(500, _SID, None)], returncode=1)
+    assert c.running_sessions() == RunningSessions(frozenset(), frozenset())
+
+    def boom(*a, **k):
+        raise OSError("no ps")
+
+    monkeypatch.setattr(pp.subprocess, "run", boom)
+    assert c.running_sessions() == RunningSessions(frozenset(), frozenset())
+
+
+def test_running_sessions_is_one_ps_call(monkeypatch):
+    calls = []
+
+    def fake_run(*a, **k):
+        calls.append(1)
+        return _Result(0, stdout="500 100 500 claude\n")
+
+    monkeypatch.setattr(pp.subprocess, "run", fake_run)
+    pp.PsProcessController(2.0, pid_files=lambda: [PidFile(500, _SID, None)],
+                           proc_start=lambda pid: None).running_sessions()
+    assert calls == [1]
+
+
+def test_the_state_files_are_read_from_this_users_home_by_default(monkeypatch, tmp_path):
+    # The wiring every `PsProcessController(timeout)` in crr.cli relies on.
+    from crr.adapters import session_state
+    from conftest import set_home
+    monkeypatch.undo()                       # drop this module's empty default
+    set_home(monkeypatch, tmp_path)
+    d = tmp_path / ".claude" / "sessions"
+    d.mkdir(parents=True)
+    (d / "500.json").write_text(
+        '{"pid": 500, "sessionId": "%s"}' % _SID, encoding="utf-8")
+    assert session_state.read_pid_files() == [PidFile(500, _SID, None)]
+    monkeypatch.setattr(pp.subprocess, "run",
+                        lambda *a, **k: _Result(0, stdout="500 100 500 claude\n"))
+    assert pp.PsProcessController(2.0).running_sessions().stated == {_SID}
+
+
+def test_take_over_cannot_find_a_conversation_only_a_state_file_names(monkeypatch):
+    # Deliberate. Take over KILLS what it finds, and the file's word for which
+    # conversation a process is on has not earned that. `named` is the set
+    # Take over can act on; `stated` alone is detection only.
+    c = _controller(monkeypatch, "500 100 500 claude\n", [PidFile(500, _SID, "84")],
+                    starts={500: "84"})
+    assert _SID in c.running_sessions().stated
+    assert c.find_resume_process(_SID) is None
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs Linux /proc")
+def test_the_live_start_of_a_real_process_is_stable_and_its_own():
+    mine = pp._proc_start_ticks(os.getpid())
+    assert mine and mine.isdigit()
+    assert pp._proc_start_ticks(os.getpid()) == mine
+    with open("/proc/self/stat", encoding="ascii") as fh:
+        assert fh.read().rsplit(")", 1)[1].split()[19] == mine
+
+
+def test_the_live_start_of_a_pid_that_is_not_there_is_unknown():
+    assert pp._proc_start_ticks(2 ** 31 - 2) is None
+
+
+def test_the_process_controller_still_satisfies_its_port():
+    from crr.core.ports import ProcessController
+    assert isinstance(pp.PsProcessController(2.0), ProcessController)
 
 
 # --- session_pid: who is actually running in a parked session (#58) -------
