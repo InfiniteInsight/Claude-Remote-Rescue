@@ -480,6 +480,133 @@ def test_archived_session_gives_up_in_place_past_limit(tmp_path):
     assert archive.read(_claude()["session_id"])["reason"] == "gave-up"  # terminal
 
 
+# --- an archive revival that cannot be journaled (#101 follow-up) ---------
+#
+# #101 moved a revived archive record into the journal, which is where its
+# strike is now written. But the move is refused when the pane pid is unknown
+# AND the archived pid is taken by another shell — which is what
+# superseded-on-register MEANS: the shell that superseded it sits on that
+# pid. The refusal used to write nothing at all, so the record stayed exactly
+# as it was and the next pass revived it again at the same strike count,
+# forever: the give-up guard never engaged.
+
+class _DiesAtOnceTmux:
+    """A tmux whose sessions never come up: nothing is ever live, and the
+    pane pid is never known."""
+
+    def __init__(self):
+        self.created = []
+
+    def list_sessions(self):
+        return set()
+
+    def new_detached_session(self, name, cwd, argv):
+        self.created.append((name, cwd, list(argv)))
+
+    def session_pid(self, name):
+        return None
+
+
+def test_archive_revival_that_cannot_be_journaled_still_counts_its_strike(tmp_path):
+    store = JournalStore(tmp_path)
+    _seed(store, 99, boot=FakeBoot().current(), claude=None)  # the superseding shell
+    archive = _archived_entry(tmp_path, pid=99)
+    sid = _claude()["session_id"]
+    tmux = _DiesAtOnceTmux()
+
+    outcome = _run(store, tmux, max_strikes=3, archive=archive)
+
+    assert outcome.revived == [99]
+    record = archive.read(sid)
+    assert record["reason"] == "superseded-on-register"  # still a candidate
+    assert record["entry"]["revive_strikes"] == 1
+    assert record["entry"]["tmux_session"] == session_name({"claude": _claude()})
+    assert store.read(99)["claude"] is None  # the bystander shell is untouched
+
+
+def test_archive_revival_that_cannot_be_journaled_gives_up_at_the_cap(tmp_path):
+    store = JournalStore(tmp_path)
+    _seed(store, 99, boot=FakeBoot().current(), claude=None)
+    archive = _archived_entry(tmp_path, pid=99)
+    tmux = _DiesAtOnceTmux()
+
+    outcomes = [_run(store, tmux, max_strikes=3, archive=archive) for _ in range(6)]
+
+    assert len(tmux.created) == 3, "revived past the strike cap"
+    assert outcomes[3].gave_up == [99]
+    assert archive.read(_claude()["session_id"])["reason"] == "gave-up"
+    assert store.read(99)["claude"] is None
+
+
+def test_archive_reset_that_cannot_be_journaled_clears_strikes_in_place(tmp_path):
+    # Seen alive and healthy, but there is no slot to journal it in: the
+    # cleared strikes must still land somewhere, or the next death counts
+    # from a stale total.
+    store = JournalStore(tmp_path)
+    _seed(store, 99, boot=FakeBoot().current(), claude=None)
+    archive = _archived_entry(tmp_path, pid=99, strikes=2)
+    name = session_name({"claude": _claude()})
+    tmux = FakeTmux(live={name})  # pane pid unknown
+
+    outcome = _run(store, tmux, archive=archive)
+
+    assert 99 in outcome.reset
+    record = archive.read(_claude()["session_id"])
+    assert record["entry"]["revive_strikes"] == 0
+    assert record["entry"]["tmux_session"] == name
+    assert store.read(99)["claude"] is None
+
+
+def test_archive_record_held_alive_is_still_journaled(tmp_path):
+    # "hold" means the strikes are kept, not that the conversation stays
+    # hidden: a session alive in tmux with only an archive record has no
+    # card and no rescue prompt (#101). Journal it as it is.
+    store = JournalStore(tmp_path)
+    _seed(store, 99, boot=FakeBoot().current(), claude=None)
+    sid = _claude()["session_id"]
+    name = session_name({"claude": _claude()})
+    entry = new_entry(
+        pid=99, cwd="/home/u/p99", host="tmux", shell="zsh",
+        boot_id=_ENTRY_BOOT, now=_NOW, claude=_claude(), tmux_session=name,
+        revive_strikes=2, revived_tx_mtime=100.0,
+    )
+    archive = ArchiveStore(tmp_path)
+    archive.archive(entry, "superseded-on-register", _NOW)
+    tmux = _PidTmux(live={name}, pane_pid=7000)
+    tx = FakeTranscripts({sid: TranscriptProbe(True, 100.0)})  # alive, no progress
+
+    outcome = _run(store, tmux, archive=archive, transcripts=tx)
+
+    assert outcome.reset == []  # held: nothing was cleared
+    journaled = store.read(7000)
+    assert journaled["claude"]["session_id"] == sid
+    assert journaled["revive_strikes"] == 2  # kept
+    with pytest.raises(KeyError):
+        archive.read(sid)
+    assert store.read(99)["claude"] is None
+
+
+def test_archive_record_held_alive_with_no_slot_is_left_untouched(tmp_path):
+    store = JournalStore(tmp_path)
+    _seed(store, 99, boot=FakeBoot().current(), claude=None)
+    sid = _claude()["session_id"]
+    name = session_name({"claude": _claude()})
+    entry = new_entry(
+        pid=99, cwd="/home/u/p99", host="tmux", shell="zsh",
+        boot_id=_ENTRY_BOOT, now=_NOW, claude=_claude(), tmux_session=name,
+        revive_strikes=2, revived_tx_mtime=100.0,
+    )
+    archive = ArchiveStore(tmp_path)
+    before = archive.archive(entry, "superseded-on-register", _NOW)
+    tmux = FakeTmux(live={name})  # pane pid unknown
+    tx = FakeTranscripts({sid: TranscriptProbe(True, 100.0)})
+
+    _run(store, tmux, archive=archive, transcripts=tx)
+
+    assert archive.read(sid) == before
+    assert store.read(99)["claude"] is None
+
+
 def test_duplicate_sids_spawn_one_session_not_two(tmp_path):
     # Two entries journal the same sid (the documented 2026-07-21 case).
     # They collapse to one crr-<sid8> name; the reviver must spawn it once,

@@ -642,6 +642,17 @@ No tag or release has been cut yet. This section describes everything on
 - `crr revive`/`crr gc` reported gave-up/removed sessions as bare counts;
   they now name the pids/sid8s, matching the naming discipline every
   sibling problem-loop already uses.
+- A session revived from the archive that could not be given a journal entry
+  no longer revives forever (#101). That happens when tmux cannot report the
+  new pane's pid and the session's old pid belongs to another shell, which
+  after a reboot is the shell that reused it. The revival's strike was only
+  ever written to the journal entry, so with no entry it was lost, and the
+  watchdog started the session again on every pass without reaching the
+  `zombie_strikes` cap. The strike, or a cleared one, is now written to the
+  archive record instead. A session like this that is alive but not yet
+  counted as healthy also gets its journal entry, so it shows on the
+  dashboard and in `crr rescued` rather than waiting out the stability
+  window unseen.
 
 ### Security
 

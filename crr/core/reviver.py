@@ -820,6 +820,25 @@ def revive_crashed(
     #    stable host from the next round of the loop. The two 'superseded-*'
     #    reasons stay revivable on purpose: their archives exist to preserve
     #    revival data.)
+    def _promote(record: dict, to_journal: Mapping[str, Any], name: str,
+                 *, keep_in_archive: bool) -> None:
+        # (#101) A revived archive record belongs in the journal: that is
+        # where the dashboard and the rescue prompt look. The move is refused
+        # when there is no slot to take — the pane pid is unknown AND the
+        # archived pid belongs to another shell, which for
+        # superseded-on-register is the shell that superseded it. Then
+        # ``keep_in_archive`` writes the new state onto the record instead, so
+        # a strike (or a cleared one) is never lost with the refusal: a
+        # record left as it was is revived again at the same count on every
+        # pass, and the give-up guard never engages.
+        if _journal_from_archive(store, tmux, boot_identity, to_journal, name, now):
+            sid = (to_journal.get("claude") or {}).get("session_id")
+            if sid:
+                archive.remove(sid)
+        elif keep_in_archive:
+            record["entry"] = dict(to_journal)
+            archive.write(record)
+
     for record in archive.scan().records:
         if record["reason"] in TERMINAL_ARCHIVE_REASONS:
             continue
@@ -831,7 +850,6 @@ def revive_crashed(
                                         max_host_deaths=max_host_deaths,
                                         host_death_stable_seconds=host_death_stable_seconds)
         pid = entry["pid"]
-        sid = (entry.get("claude") or {}).get("session_id")
         if _is_running_elsewhere(action, entry):
             running_elsewhere.append(pid)
         elif _was_exited(action, entry):
@@ -841,16 +859,14 @@ def revive_crashed(
             archive.write(record)
             closed.append(pid)
         elif action == "hold":
-            pass  # alive but frozen: strikes kept, record untouched
+            # Alive but frozen: the strikes are kept. It is still alive in
+            # tmux, though, so it still gets its journal entry — unchanged.
+            _promote(record, entry, name, keep_in_archive=False)
         elif action == "reset-nochange":
-            if _journal_from_archive(store, tmux, boot_identity, entry, name, now):
-                if sid:
-                    archive.remove(sid)
+            _promote(record, entry, name, keep_in_archive=False)
             reset.append(pid)
         elif action == "reset":
-            if _journal_from_archive(store, tmux, boot_identity, updated, name, now):
-                if sid:
-                    archive.remove(sid)
+            _promote(record, updated, name, keep_in_archive=True)
             reset.append(pid)
         elif action == "give_up":
             record["reason"] = "gave-up"
@@ -871,9 +887,7 @@ def revive_crashed(
         else:  # revive
             tmux.new_detached_session(name, entry["cwd"], _spawn_argv(entry))
             live.add(name)  # dedupe within the pass (shared sid)
-            if _journal_from_archive(store, tmux, boot_identity, updated, name, now):
-                if sid:
-                    archive.remove(sid)
+            _promote(record, updated, name, keep_in_archive=True)
             revived.append(pid)
             strike_counts[pid] = updated["revive_strikes"]
 
