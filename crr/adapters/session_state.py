@@ -3,7 +3,8 @@
 Claude Code writes `~/.claude/sessions/<pid>.json` for each running
 process and updates it on every state change. The field that matters here
 is ``bridgeSessionId``: non-null while the phone's Remote Control link is
-up, null when it is down.
+up, null when it is down. The file also names the Claude Code ``version``
+that wrote it, which the session cards show.
 
 That it is authoritative was established by reading the shipped bundle,
 not inferred. The bridge session lives in one module-level variable with
@@ -23,6 +24,8 @@ import os
 from pathlib import Path
 from typing import Callable, NamedTuple
 
+from crr.core import contracts
+
 
 class SessionState(NamedTuple):
     pid: int | None
@@ -35,6 +38,9 @@ class SessionState(NamedTuple):
     field_present: bool
     status: str | None
     waiting_for: str
+    #: The Claude Code version that wrote this file (its ``version`` key), or
+    #: None when the key is absent or is not a version string crr will show.
+    version: str | None = None
 
 
 def _bridge(data: dict) -> tuple[str | None, bool]:
@@ -102,6 +108,7 @@ def read_all(home: Path | None = None) -> dict[str, SessionState]:
             field_present=readable,
             status=status if isinstance(status, str) else None,
             waiting_for=waiting_for if isinstance(waiting_for, str) else "",
+            version=contracts.readable_claude_version(data.get("version")),
         ))
     return {sid: state for sid, (_m, state) in newest.items()}
 

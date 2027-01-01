@@ -2098,6 +2098,109 @@ def test_status_json_remote_control_is_unknown_when_watch_is_disabled(tmp_path, 
     assert json.loads(capsys.readouterr().out)["sessions"][0]["remote_control"] == "unknown"
 
 
+# --- the Claude Code version per card (sessions contract v22) ---------------
+
+def _vstate(version, *, pid):
+    return session_state.SessionState(
+        pid=pid, bridge_session_id="bridge-abc", field_present=True,
+        status="idle", waiting_for="", version=version)
+
+
+def test_claude_versions_needs_the_same_pid_match_as_reachability():
+    entries = [
+        {"pid": 1, "claude": {"session_id": "a"}},     # state pid is its claude
+        {"pid": 2, "claude": {"session_id": "b"}},     # state pid is a stranger's
+        {"pid": 3, "claude": {"session_id": "c"}},     # no state file
+        {"pid": 4, "claude": {"session_id": "d"}},     # matched, version unreadable
+        {"pid": 5, "claude": None},                    # a plain shell
+    ]
+    states = {"a": _vstate("2.1.358", pid=77), "b": _vstate("2.0.1", pid=88),
+              "d": _vstate(None, pid=99)}
+    owners = {1: [77], 2: [55], 4: [99]}
+    assert cli._claude_versions(entries, owners, states) == {1: "2.1.358"}
+
+
+def test_claude_versions_of_two_entries_sharing_a_sid_goes_to_the_one_that_runs_it():
+    entries = [{"pid": 1, "claude": {"session_id": "a"}},
+               {"pid": 2, "claude": {"session_id": "a"}}]
+    assert cli._claude_versions(
+        entries, {2: [77]}, {"a": _vstate("2.1.358", pid=77)}) == {2: "2.1.358"}
+
+
+@pytest.mark.skipif(platform.system() not in ("Linux", "Darwin"), reason="needs the boot-identity adapter (Linux or macOS)")
+def test_status_json_reports_the_claude_code_version_of_a_matched_process(tmp_path, monkeypatch, capsys):
+    boot_id = boot_identity.detect().current()
+    shell_pid = os.getpid()
+    JournalStore(tmp_path).write(_live_entry(pid=shell_pid, boot_id=boot_id))
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    _no_tail_facts(monkeypatch)
+    reads = []
+    monkeypatch.setattr(cli.session_state, "read_all",
+                        lambda: (reads.append(1), {_SID: _vstate("2.1.358", pid=4242)})[1])
+    monkeypatch.setattr(process_probe.PsProcessProbe, "claude_pids",
+                        lambda self, pids: {shell_pid: [4242]})
+
+    assert cli.main(["status", "--json"]) == 0
+    card = json.loads(capsys.readouterr().out)["sessions"][0]
+    assert card["claude_version"] == "2.1.358"
+    assert card["remote_control"] == "reachable"
+    # ONE directory scan feeds both the version and the reachability badge.
+    assert len(reads) == 1
+
+
+@pytest.mark.skipif(platform.system() not in ("Linux", "Darwin"), reason="needs the boot-identity adapter (Linux or macOS)")
+def test_status_json_claude_version_is_null_for_a_state_file_that_is_not_ours(tmp_path, monkeypatch, capsys):
+    boot_id = boot_identity.detect().current()
+    JournalStore(tmp_path).write(_live_entry(pid=os.getpid(), boot_id=boot_id))
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    _no_tail_facts(monkeypatch)
+    monkeypatch.setattr(cli.session_state, "read_all",
+                        lambda: {_SID: _vstate("2.1.358", pid=4242)})
+    monkeypatch.setattr(process_probe.PsProcessProbe, "claude_pids",
+                        lambda self, pids: {})
+
+    assert cli.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["sessions"][0]["claude_version"] is None
+
+
+@pytest.mark.skipif(platform.system() not in ("Linux", "Darwin"), reason="needs the boot-identity adapter (Linux or macOS)")
+def test_status_json_reports_the_version_with_the_remote_control_watch_off(tmp_path, monkeypatch, capsys):
+    # The watch switch turns off the phone-link diagnosis. Which Claude Code
+    # a session runs is not part of it.
+    boot_id = boot_identity.detect().current()
+    shell_pid = os.getpid()
+    JournalStore(tmp_path).write(_live_entry(pid=shell_pid, boot_id=boot_id))
+    (tmp_path / "config.toml").write_text("remote_control_watch = false\n", encoding="utf-8")
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    _no_tail_facts(monkeypatch)
+    monkeypatch.setattr(cli.session_state, "read_all",
+                        lambda: {_SID: _vstate("2.1.358", pid=4242)})
+    monkeypatch.setattr(process_probe.PsProcessProbe, "claude_pids",
+                        lambda self, pids: {shell_pid: [4242]})
+
+    assert cli.main(["status", "--json"]) == 0
+    card = json.loads(capsys.readouterr().out)["sessions"][0]
+    assert card["claude_version"] == "2.1.358"
+    assert card["remote_control"] == "unknown"
+
+
+def test_web_provider_reports_the_claude_code_version_from_one_read(tmp_path, monkeypatch):
+    captured = _web_captured(monkeypatch, tmp_path)
+    boot_id = boot_identity.detect().current()
+    shell_pid = os.getpid()
+    JournalStore(tmp_path).write(_live_entry(pid=shell_pid, boot_id=boot_id))
+    _no_tail_facts(monkeypatch)
+    reads = []
+    monkeypatch.setattr(cli.session_state, "read_all",
+                        lambda: (reads.append(1), {_SID: _vstate("2.1.358", pid=4242)})[1])
+    monkeypatch.setattr(process_probe.PsProcessProbe, "claude_pids",
+                        lambda self, pids: {shell_pid: [4242]})
+
+    card = captured["provider"]()["sessions"][0]
+    assert card["claude_version"] == "2.1.358"
+    assert len(reads) == 1
+
+
 def test_reachability_lookup_is_skipped_entirely_when_watch_is_off():
     # Review fix-wave 2026-08-07, FIX 2 (IMPORTANT), restated for the new
     # detector: `remote_control_watch` gates the READ, not just the badge.

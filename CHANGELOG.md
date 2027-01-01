@@ -335,6 +335,22 @@ No tag or release has been cut yet. This section describes everything on
   `keep_awake` (`state`, `held`, `missing`, `reason`), which makes it
   sessions contract v21; `crr status --json` does not look, and says
   `unknown`.
+- The dashboard's **Show** dropdown filters by each card state: **Live**,
+  **Attached**, **Restored**, **Ghost** and **Crashed**, beside the
+  **Not crashed** and **Phone: not connected** options it already had. Every
+  option carries its count (`Crashed (3)`), counted inside a transcript
+  search when one is scoping the list, so the five states add up to **All**.
+  On a phone the Show / Sort / Group row now wraps instead of running off the
+  right edge.
+- Each card shows the Claude Code **version** its session is running, read
+  from the `version` Claude Code writes in its own per-process state file
+  (`~/.claude/sessions/<pid>.json`). It is shown only for a process crr has
+  matched to the session, so a crashed card, or a leftover file from an
+  earlier process, shows none; a value that is not a version string is not
+  shown either. `/api/sessions` and `crr status --json` carry it on the card
+  as `claude_version` (a string or null), which makes it sessions contract
+  v22. Unlike the phone-link badge, it does not depend on
+  `remote_control_watch`.
 
 ### Changed
 

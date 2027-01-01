@@ -80,7 +80,9 @@
   }
   #key-less:hover { color: #cdd3dd; }
 
-  #controls { display: flex; gap: 16px; padding: 0 16px 8px; font-size: 12px; color: #8a93a2; align-items: center; }
+  /* Wraps: with a count on every Show option the three selects no longer
+     fit one line at phone width. */
+  #controls { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 0 16px 8px; font-size: 12px; color: #8a93a2; align-items: center; }
   #controls select {
     font: inherit; font-size: 12px; margin-left: 4px; padding: 3px 6px; border-radius: 6px;
     background: #1c222c; color: #cdd3dd; border: 1px solid #2f3745;
@@ -218,6 +220,9 @@
     display: inline-block; font-family: ui-monospace, monospace; font-size: 11px;
     color: #9fb0f5; background: #1a2030; padding: 1px 8px; border-radius: 999px;
   }
+  /* The Claude Code version a session runs: plain monospace, quieter than
+     the model chip beside it. */
+  .ccver { font-family: ui-monospace, monospace; font-size: 11px; color: #aeb6c2; }
   .prompt { margin-top: 6px; color: #cdd3dd; font-size: 13px; }
   /* claude's preceding reply: dimmer than the user's prompt, so the card
      still reads "what I asked" first at a glance. */
@@ -544,6 +549,10 @@
   <label>Show
     <select id="filter">
       <option value="all">All</option>
+      <option value="live">Live</option>
+      <option value="attached">Attached</option>
+      <option value="restored">Restored</option>
+      <option value="ghost">Ghost</option>
       <option value="crashed">Crashed</option>
       <option value="active">Not crashed</option>
       <option value="unreachable">Phone: not connected</option>
@@ -873,15 +882,54 @@ var FLASH_MS = @FLASH_MS@;
 // abandons a session to the archive when its strikes reach this.
 var STRIKE_MAX = @ZOMBIE_STRIKES@;
 
-function passesFilter(s) {
-  if (searchMatchSids && !searchMatchSids[s.session_id]) return false;
-  if (filterKey === "crashed") return s.state === "crashed";
-  if (filterKey === "active") return s.state !== "crashed";
+// The state a card SHOWS, which is what the Show filter offers: the
+// contract's "parked" reads "attached" when a tmux client has it open (#32)
+// and "restored" when nobody does. One rule for the badge and the filter.
+function cardState(s) {
+  if (s.state === "parked") return (s.attached ? "attached" : "restored");
+  return s.state;
+}
+
+// Does card `s` belong under Show option `key`. live / attached / restored /
+// ghost / crashed are the five card states and split the list exactly, so
+// their counts add up to All; "active" and "unreachable" cut across them.
+function filterMatches(key, s) {
+  if (key === "all") return true;
+  if (key === "active") return s.state !== "crashed";
   // Deliberately NOT `!== "reachable"`: `unknown` means crr could not
   // establish the link, and sweeping it in here would present a failure to
   // read as a failure to connect — the claim this whole design refuses.
-  if (filterKey === "unreachable") return s.remote_control === "unreachable";
-  return true;  // "all"
+  if (key === "unreachable") return s.remote_control === "unreachable";
+  return cardState(s) === key;
+}
+
+function passesFilter(s) {
+  if (searchMatchSids && !searchMatchSids[s.session_id]) return false;
+  return filterMatches(filterKey, s);
+}
+
+// Each Show option says how many cards it would show: "Crashed (3)".
+// Counted inside the search scope, like the list itself, so a count is what
+// picking that option gives you.
+function renderFilterCounts() {
+  var scoped = lastSessions.filter(function (s) {
+    return !searchMatchSids || searchMatchSids[s.session_id];
+  });
+  var opts = document.getElementById("filter").options;
+  for (var i = 0; i < opts.length; i++) {
+    var opt = opts[i];
+    var label = opt.getAttribute("data-label");
+    if (label === null) {
+      label = opt.textContent;
+      opt.setAttribute("data-label", label);
+    }
+    var n = 0;
+    for (var j = 0; j < scoped.length; j++) {
+      if (filterMatches(opt.value, scoped[j])) n += 1;
+    }
+    var text = label + " (" + n + ")";
+    if (opt.textContent !== text) opt.textContent = text;
+  }
 }
 
 // Scroll to a card and flash it. Used when a search result is clicked: the
@@ -1065,9 +1113,7 @@ function renderCard(s, uncertain, groupColor, latest) {
   // shows at a glance which ones are already back.
   var parkedAttached = s.state === "parked" && s.attached;
   var badge = el("span", "badge " + (parkedAttached ? "attached" : s.state));
-  badge.textContent = s.state === "parked"
-    ? (s.attached ? "attached" : "restored")
-    : s.state;
+  badge.textContent = cardState(s);
   badge.setAttribute("data-help", STATE_HELP[parkedAttached ? "attached" : s.state] || "");
   top.appendChild(badge);
   // (#31) A worktree checkout is a side branch, not the main thread — tag it
@@ -1204,6 +1250,19 @@ function renderCard(s, uncertain, groupColor, latest) {
     model.textContent = s.model;
     modelRow.appendChild(model);
     card.appendChild(modelRow);
+  }
+  // (sessions v22) The Claude Code version this session's RUNNING process
+  // reports. Null when nothing matched is running or the version could not
+  // be read, and then there is no row: a blank is not a claim. From a file
+  // another program writes — untrusted -> textContent.
+  if (s.claude_version) {
+    var verRow = el("div", "time");
+    verRow.appendChild(fieldLabel("version"));
+    var ver = el("span", "ccver");
+    ver.textContent = s.claude_version;
+    ver.title = "the Claude Code version this session's running process reports";
+    verRow.appendChild(ver);
+    card.appendChild(verRow);
   }
   // Chronological: claude's preceding reply, then the user's latest prompt.
   // The reply is TAIL-truncated (its payoff is the conclusion) while the
@@ -2019,6 +2078,7 @@ function render(payload) {
   if (payload) renderAwakeBadge(payload);
   if (payload) renderLoginSection(payload);
   var total = lastSessions;
+  renderFilterCounts();
   var visible = total.filter(passesFilter);
   var list = document.getElementById("sessions");
   list.textContent = "";

@@ -95,7 +95,12 @@ JOURNAL_SCHEMA_VERSION = 4
 # power-block plan deferred. `crr power` and `crr doctor` were the only
 # places a hold could be seen, and neither is on a phone. See
 # KEEP_AWAKE_STATES.
-SESSIONS_CONTRACT_VERSION = 21
+# v22 adds `claude_version` to the CARD: the Claude Code version the
+# session's running claude reports in its own per-process state file, or
+# null when there is no matched running process or no readable version
+# (tray design 2026-11-05, "Dashboard additions"). See
+# readable_claude_version.
+SESSIONS_CONTRACT_VERSION = 22
 # v2 adds the plain-English `summary` list (restored 2026-08-08, #38 — this
 #    entry was deleted rather than superseded when v3 landed)
 # v3 adds `params` — the generating caps/lookback/timeout
@@ -382,6 +387,25 @@ REAUTH_STATES = ("none", "active", "timed_out")
 #   "unknown"     - the report cannot be trusted (unreadable, stale, its
 #                   writer gone), or this payload's producer never looked.
 #                   Never folded into "not_holding": a hold may be active.
+# What crr accepts as a Claude Code version (v22): it comes from a file
+# another program writes, and goes onto a card. A leading digit, then only
+# characters a version string uses, and short enough for a card row — a
+# semver with a prerelease and build tag fits with room to spare. Anything
+# else is "no readable version" (null), never a cleaned-up guess.
+CLAUDE_VERSION_RE = re.compile(r"[0-9][0-9A-Za-z.+-]{0,31}")
+
+
+def readable_claude_version(value: Any) -> str | None:
+    """``value`` if it is a version string crr will show, else None.
+
+    The one rule for both ends: the adapter that reads the state file and
+    the validator that checks the card.
+    """
+    if isinstance(value, str) and CLAUDE_VERSION_RE.fullmatch(value):
+        return value
+    return None
+
+
 KEEP_AWAKE_STATES = ("holding", "not_holding", "unknown")
 KEEP_AWAKE_KEYS = ("state", "held", "missing", "reason")
 
@@ -454,6 +478,10 @@ SESSION_CARD_KEYS = (
     # would tell the reader to kill something on no evidence.
     "conflict",
     "skip_permissions",
+    # (v22) The Claude Code version this session's running process
+    # reports, or None: nothing matched is running, or the file carried no
+    # version crr can read. Never "" and never a guess.
+    "claude_version",
 )
 SESSIONS_PAYLOAD_KEYS = (
     "contract", "sessions",
@@ -704,6 +732,11 @@ def validate_session_card(card: Any) -> None:
         )
     _require_type(card["skip_permissions"], bool, "session 'skip_permissions'")
     _require_type(card["revive_strikes"], int, "session 'revive_strikes'")
+    version = card["claude_version"]
+    if version is not None and readable_claude_version(version) != version:
+        raise ContractError(
+            f"session 'claude_version' must be a version string or null, got {version!r}"
+        )
 
 
 def validate_sessions_payload(payload: Any) -> None:

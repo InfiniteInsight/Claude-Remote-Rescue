@@ -1170,10 +1170,13 @@ def test_page_take_over_shows_progress_and_stays_disabled_across_polls():
     assert "Taking over" in page
 
 
-def test_page_version_is_88():
-    """v88: a keep-awake badge in the header says whether crr is holding the
+def test_page_version_is_89():
+    """v89: the Show dropdown filters by each card state, every option carrying
+    its count, and a card shows the Claude Code version its running
+    process reports (`claude_version`, sessions v22).
+    (v88: a keep-awake badge in the header says whether crr is holding the
     machine awake (on / partial / off / ?), and explains why on long-press
-    or hover, from the `keep_awake` field of sessions v21.
+    or hover, from the `keep_awake` field of sessions v21.)
     (v87: the reauth modal is told when its sign-in times out (or is otherwise
     gone): the link and code box give way to a notice and a Start again
     button, instead of a Submit that answers "No reauth in progress" (#94).)
@@ -1298,7 +1301,7 @@ def test_page_version_is_88():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 88
+    assert web.PAGE_VERSION == 89
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
@@ -2153,7 +2156,9 @@ def test_a_not_reachable_filter_exists():
     see only the sessions that need attention instead of scanning 17 cards."""
     page = web.load_page()
     assert 'value="unreachable"' in page
-    assert 'filterKey === "unreachable"' in page
+    # (page v89) the filter rule moved into filterMatches(key, s), which the
+    # option counts share.
+    assert 'key === "unreachable"' in page
 
 
 # --- the served action envelope satisfies its own validator (#55) ---------
@@ -3533,3 +3538,73 @@ def test_keep_awake_help_says_what_each_state_means():
     assert "asked for and not obtained" in fn            # the partial hold
     assert "not a claim that nothing is held" in fn      # unknown is not off
     assert "Closing the lid" in fn                       # what "sleep" does not cover
+
+
+# --------------------------------------------------------------------------
+# State filters in the Show dropdown, with counts, and the Claude Code
+# version on each card (tray design 2026-11-05, "Dashboard additions";
+# sessions v22).
+# --------------------------------------------------------------------------
+
+def test_show_dropdown_has_every_card_state_and_keeps_its_old_options():
+    page = web.render_page()
+    sel = page[page.index('<select id="filter">'):]
+    sel = sel[:sel.index("</select>")]
+    import re
+    assert re.findall(r'<option value="([a-z]+)">([^<]+)</option>', sel) == [
+        ("all", "All"), ("live", "Live"), ("attached", "Attached"),
+        ("restored", "Restored"), ("ghost", "Ghost"), ("crashed", "Crashed"),
+        # Added to, not replaced: the two options that were already here.
+        ("active", "Not crashed"), ("unreachable", "Phone: not connected"),
+    ]
+
+
+def test_state_filters_split_parked_the_way_the_badge_does():
+    page = web.render_page()
+    fn = _fn(page, "function cardState(s)")
+    # One rule for the badge and the filter: parked with a client attached is
+    # "attached", parked with none is "restored".
+    assert 'if (s.state === "parked") return (s.attached ? "attached" : "restored");' in fn
+    assert "return s.state;" in fn
+    match = _fn(page, "function filterMatches(key, s)")
+    assert 'if (key === "all") return true;' in match
+    assert 'if (key === "active") return s.state !== "crashed";' in match
+    assert 'if (key === "unreachable") return s.remote_control === "unreachable";' in match
+    assert "return cardState(s) === key;" in match
+    # The search scope still applies on top, in one place.
+    passes = _fn(page, "function passesFilter(s)")
+    assert "searchMatchSids" in passes and "return filterMatches(filterKey, s);" in passes
+
+
+def test_each_show_option_carries_its_count():
+    page = web.render_page()
+    fn = _fn(page, "function renderFilterCounts()")
+    # Counted inside the search scope, so a count is what picking that
+    # option would show, and the five states add up to All.
+    assert "searchMatchSids" in fn
+    assert 'var text = label + " (" + n + ")";' in fn
+    # Only written when it changed: the list re-renders every poll, and
+    # rewriting an open <select>'s options makes some pickers jump.
+    assert "if (opt.textContent !== text) opt.textContent = text;" in fn
+    assert "renderFilterCounts();" in _fn(page, "function render(payload)")
+    # The label is read from the markup once, not from the counted text.
+    assert 'opt.getAttribute("data-label")' in fn
+
+
+def test_card_shows_the_claude_code_version_when_there_is_one():
+    page = web.render_page()
+    assert "if (s.claude_version) {" in page
+    block = page[page.index("if (s.claude_version) {"):]
+    block = block[:block.index("\n  }\n")]
+    assert 'fieldLabel("version")' in block
+    assert "ver.textContent = s.claude_version;" in block      # untrusted -> text
+    assert "innerHTML" not in block
+    assert ".ccver {" in page
+
+
+def test_controls_row_wraps_instead_of_running_off_a_phone():
+    # The counts make the Show select wider ("Phone: not connected (12)"),
+    # and at 390px Show + Sort + Group no longer fit on one line.
+    page = web.render_page()
+    rule = page[page.index("#controls {"):]
+    assert "flex-wrap: wrap;" in rule[:rule.index("}")]

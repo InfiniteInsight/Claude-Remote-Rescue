@@ -669,3 +669,22 @@ def test_keep_awake_is_wired_through_and_validates():
     payload = assemble_sessions([], FakeBoot(), FakeProbe(), keep_awake=view)
     assert payload["keep_awake"] == view
     contracts.validate_sessions_payload(payload)
+
+
+def test_claude_version_is_null_unless_the_caller_read_one():
+    # v22. No version map (or no entry for this pid) is "could not tell".
+    cards = assemble_sessions(
+        [_entry(100, "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")], FakeBoot(), FakeProbe())["sessions"]
+    assert cards[0]["claude_version"] is None
+
+
+def test_claude_version_is_keyed_by_the_journaled_pid_not_the_sid():
+    # Two entries can journal one sid (a crashed copy and its live revival).
+    # Only the one whose process was matched runs that version.
+    sid = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    payload = assemble_sessions(
+        [_entry(100, sid), _entry(101, sid)], FakeBoot(), FakeProbe(),
+        claude_versions={100: "2.1.358"})
+    by_pid = {c["pid"]: c["claude_version"] for c in payload["sessions"]}
+    assert by_pid == {100: "2.1.358", 101: None}
+    contracts.validate_sessions_payload(payload)

@@ -1,4 +1,4 @@
-"""Status assembler — journal entries -> /api/sessions payload (contract v21).
+"""Status assembler — journal entries -> /api/sessions payload (contract v22).
 
 Pure core: takes already-scanned entries plus the BootIdentity and
 ProcessProbe ports, classifies each entry, and emits the versioned
@@ -183,6 +183,7 @@ def assemble_sessions(
     auth_source: str = "none",
     auth_reauth_state: str = "none",
     keep_awake: Mapping[str, Any] | None = None,
+    claude_versions: Mapping[int, str] | None = None,
 ) -> dict[str, Any]:
     """Build the /api/sessions payload for ``entries``.
 
@@ -249,6 +250,12 @@ def assemble_sessions(
     stands (``contracts.REAUTH_STATES``). Only ``crr web`` runs one, so
     every other caller keeps the default.
 
+    ``claude_versions`` (v22) maps a journaled pid to the Claude Code
+    version its running claude reports (the caller reads Claude Code's state
+    files and matches them to live processes). Keyed by pid, not session id:
+    two entries can journal one id, and only the one running it has a
+    version. No entry is "could not tell" and the card says null.
+
     ``keep_awake`` (v21) is whether crr holds the machine awake
     (``power.keep_awake_view``). Reading that takes the keep-awake loop's
     state file, so a caller that passes nothing gets the honest "unknown",
@@ -256,6 +263,7 @@ def assemble_sessions(
     """
     autokick_session_overrides = autokick_session_overrides or {}
     reachability_by_sid = reachability_by_sid or {}
+    claude_versions = claude_versions or {}
     sessions = [e for e in entries if e.get("claude") is not None]
     sid_counts = Counter(e["claude"]["session_id"] for e in sessions)
 
@@ -353,6 +361,7 @@ def assemble_sessions(
                 "can_take_over": False,  # needs every card's state, set below
                 "skip_permissions": entry["claude"].get("skip_permissions", False),
                 "revive_strikes": entry["revive_strikes"],
+                "claude_version": claude_versions.get(entry["pid"]),
             }
         )
 

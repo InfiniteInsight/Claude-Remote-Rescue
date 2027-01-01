@@ -74,6 +74,7 @@ def _session_card():
         "attached": False,
         "skip_permissions": False,
         "revive_strikes": 0,
+        "claude_version": None,
     }
 
 
@@ -426,7 +427,7 @@ def test_valid_sessions_payload_passes():
     contracts.validate_sessions_payload(_sessions_payload())
 
 
-def test_sessions_contract_version_is_21():
+def test_sessions_contract_version_is_22():
     # v4 adds last_active (T-A) + context_pressure (F2) to the session card.
     # v7 adds remote_control (spec 2026-08-07 — dropped-Remote-Control watchdog).
     # v8 adds autokick (same spec, Slice 3).
@@ -462,7 +463,9 @@ def test_sessions_contract_version_is_21():
     # own state, so a modal left open learns its sign-in timed out (#94).
     # v21 adds `keep_awake` to the PAYLOAD: whether crr is holding the machine
     # awake and why (or why not), for the dashboard's header badge.
-    assert contracts.SESSIONS_CONTRACT_VERSION == 21
+    # v22 adds `claude_version` to the CARD: the Claude Code version the
+    # session's running process reports, or null.
+    assert contracts.SESSIONS_CONTRACT_VERSION == 22
 
 
 def test_states_enum_includes_parked():
@@ -1478,3 +1481,43 @@ def test_keep_awake_holding_means_something_is_held_and_only_then():
             contracts.validate_sessions_payload(_awake_payload(state=state, held=["sleep"]))
         with pytest.raises(contracts.ContractError, match="keep_awake"):
             contracts.validate_sessions_payload(_awake_payload(state=state, missing=["sleep"]))
+
+
+# --- claude_version on the card (v22) ------------------------------------------
+
+
+def _versioned_card(value):
+    card = _session_card()
+    card["claude_version"] = value
+    return card
+
+
+@pytest.mark.parametrize("value", [None, "2.1.358", "2.1.0-beta.3", "10.0.0+build.7"])
+def test_session_card_accepts_a_claude_version_or_null(value):
+    contracts.validate_session_card(_versioned_card(value))
+
+
+def test_session_card_requires_claude_version():
+    card = _session_card()
+    del card["claude_version"]
+    with pytest.raises(contracts.ContractError, match="missing key"):
+        contracts.validate_session_card(card)
+
+
+@pytest.mark.parametrize("bad", [
+    "",                      # "no version" is null, never an empty string
+    2,                       # a number is not a version
+    "v" * 40,                # not a version, and it would break the card
+    "latest",                # a version starts with a digit
+    "2.1.358 <b>",           # nothing but version characters
+    "2.1\n3",
+])
+def test_session_card_rejects_a_claude_version_that_is_not_one(bad):
+    with pytest.raises(contracts.ContractError, match="claude_version"):
+        contracts.validate_session_card(_versioned_card(bad))
+
+
+def test_readable_claude_version_is_the_one_rule_for_reader_and_validator():
+    assert contracts.readable_claude_version("2.1.358") == "2.1.358"
+    for junk in (None, "", 3, ["2.1"], "latest", "2.1 ", "9" * 33, True):
+        assert contracts.readable_claude_version(junk) is None, junk

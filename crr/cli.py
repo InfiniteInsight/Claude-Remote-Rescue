@@ -471,6 +471,53 @@ def _installed_revive_path() -> tuple[str | None, str]:
     return None, ""
 
 
+def _read_once(read: Callable[[], Any]) -> Callable[[], Any]:
+    """``read``, called at most once however many callers ask.
+
+    One poll's scan of ``~/.claude/sessions`` feeds two consumers (the
+    reachability badge and the version row); each asks through this so the
+    directory is read once.
+    """
+    cache: list[Any] = []
+
+    def once() -> Any:
+        if not cache:
+            cache.append(read())
+        return cache[0]
+
+    return once
+
+
+def _claude_versions(
+    entries: Sequence[Mapping[str, Any]],
+    owners: Mapping[int, Sequence[int]],
+    states: Mapping[str, Any],
+) -> dict[int, str]:
+    """``{journaled pid: Claude Code version}`` for ``assemble_sessions``.
+
+    The version is the one Claude Code writes into its own per-process state
+    file. It is believed under the rule ``_reachability_by_sid`` uses for the
+    bridge id, for the same reason: the file's pid must be one of this
+    entry's live claude processes, or the file is a leftover from a dead (or
+    recycled) pid and describes a version that is not running. Keyed by the
+    journaled pid so that of two entries sharing a session id, only the one
+    running it gets the version.
+
+    Not gated by ``remote_control_watch``: that switch turns off the
+    phone-link diagnosis, and this is not part of it.
+    """
+    out: dict[int, str] = {}
+    for entry in entries:
+        if entry.get("claude") is None:
+            continue
+        state = states.get(entry["claude"]["session_id"])
+        if state is None or not state.version:
+            continue
+        if state.pid is not None and state.pid in owners.get(entry["pid"], ()):
+            out[entry["pid"]] = state.version
+    return out
+
+
 def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
     """The tmux adapter, set to start sessions under the installed
     watchdog's PATH (#189). Every RealTmux in crr.cli is built here.
@@ -2931,6 +2978,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         [e["pid"] for e in scan.entries if e.get("claude") is not None])
     _running = process_probe.PsProcessController(
         config.get("interop_timeout_seconds")).running_sessions()
+    # Resolved here, at call time (see `_reachability_by_sid`).
+    read_states = _read_once(lambda: session_state.read_all())
     payload = status.assemble_sessions(
         scan.entries,
         boot,
@@ -2939,7 +2988,9 @@ def _cmd_status(args: argparse.Namespace) -> int:
         live_tmux_sessions=_live_tmux_sessions(config),
         attached_tmux_sessions=_attached_tmux_sessions(config),
         reachability_by_sid=_reachability_by_sid(
-            scan.entries, probe, config, owners=_owners),
+            scan.entries, probe, config, owners=_owners,
+            read_session_state=read_states),
+        claude_versions=_claude_versions(scan.entries, _owners, read_states()),
         # (#160) Running is either source. Stoppable is the command line only:
         # that is all Take over can find.
         running_sids=set(_running.sids),
@@ -6233,6 +6284,9 @@ def _cmd_web(args: argparse.Namespace) -> int:
         _owners = probe.claude_pids(
             [e["pid"] for e in entries if e.get("claude") is not None])
         _running = controller.running_sessions()
+        # One scan of Claude Code's state files per poll, for both the
+        # reachability badge and the version row.
+        read_states = _read_once(lambda: session_state.read_all())
         payload = status.assemble_sessions(
             entries,
             boot,
@@ -6245,7 +6299,9 @@ def _cmd_web(args: argparse.Namespace) -> int:
             # Likewise re-asked each poll, and likewise ONE probe pair for
             # the whole page rather than one per card (see its docstring).
             reachability_by_sid=_reachability_by_sid(
-                entries, probe, config, owners=_owners),
+                entries, probe, config, owners=_owners,
+                read_session_state=read_states),
+            claude_versions=_claude_versions(entries, _owners, read_states()),
             # (#160) As in `_cmd_status`: running is either source, stoppable
             # is what Take over can find.
             running_sids=set(_running.sids),

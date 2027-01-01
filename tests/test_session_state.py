@@ -229,3 +229,41 @@ def test_read_pid_files_ignores_the_archive_of_stale_files(tmp_path):
     _write(tmp_path, 100, SID_A)
     session_state.archive_stale(home=tmp_path, is_alive=lambda pid: False)
     assert session_state.read_pid_files(tmp_path) == []
+
+
+# --- the Claude Code version (sessions contract v22) ------------------------
+
+def _write_state(home, pid, **fields):
+    sessions = home / ".claude" / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    data = {"pid": pid, "sessionId": "sid-v", "bridgeSessionId": None}
+    data.update(fields)
+    (sessions / f"{pid}.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_read_all_carries_the_claude_code_version(tmp_path):
+    _write_state(tmp_path, 41, version="2.1.358")
+    assert session_state.read_all(tmp_path)["sid-v"].version == "2.1.358"
+
+
+@pytest.mark.parametrize("fields", [
+    {},                                   # an older Claude Code: no such key
+    {"version": None},
+    {"version": 2},
+    {"version": {"major": 2}},            # a reshaped field is not a version
+    {"version": "<script>alert(1)</script>"},
+    {"version": "2." + "1" * 64},
+])
+def test_an_unreadable_version_is_absent_never_invented(tmp_path, fields):
+    _write_state(tmp_path, 41, **fields)
+    state = session_state.read_all(tmp_path)["sid-v"]
+    assert state.version is None
+    # ...and it does not spoil the rest of the file.
+    assert state.pid == 41 and state.field_present is True
+
+
+def test_session_state_version_defaults_to_unknown():
+    # Every existing construction (tests, fakes) predates the field.
+    state = session_state.SessionState(
+        pid=1, bridge_session_id=None, field_present=True, status=None, waiting_for="")
+    assert state.version is None
