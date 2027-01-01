@@ -223,3 +223,134 @@ claude() {
   done
   _crr claude-exit --pid "$$"
 }
+
+# qwen() wrapper (#146): the same care for a Qwen Code session, and only
+# when `qwen_tracking` is on in crr's config (it is off by default). crr is
+# asked on every launch; unless it answers with a session id, `qwen` runs
+# exactly as typed, with no journal entry and no repair loop. So an older
+# crr, a missing crr and tracking turned off all mean "not wrapped".
+#
+# What is tracked is an interactive session whose id crr KNOWS: a fresh one
+# (crr picks the id and starts qwen with `--session-id <id>`, placed before
+# the user's own arguments), or `--resume <id>` / `--session-id <id>` as
+# typed. Never guessed: `--continue`, the `--resume` picker, a title after
+# `--resume` and `--fork-session` name no id crr could resume, and run
+# untracked. Nothing of Claude Code's is added (no --remote-control).
+#
+# Endings follow the claude wrapper (#144): exit 0 is a clean end and
+# retires other crashed copies of the conversation; a kick resumes by id; a
+# close ends this shell; any other exit offers a resume (≤2 attempts).
+# One addition: 130 (ended by Ctrl+C) is the user stopping it, so nothing is
+# offered and nothing is retired. The wrapper returns qwen's exit code.
+qwen() {
+  : "${_CRR_OFFER_TIMEOUT:=30}"
+  : "${_CRR_MAX_RESUMES:=2}"
+  # qwen is interactive only with a terminal on stdin and no prompt on its
+  # command line; its first argument being a word is a subcommand or a
+  # one-shot prompt. Those are not sessions to keep.
+  if [ ! -t 0 ] || [ ! -x "$_CRR_BIN" ]; then
+    command qwen "$@"
+    return $?
+  fi
+  case "${1-}" in
+    ''|-*) ;;
+    *) command qwen "$@"; return $? ;;
+  esac
+  # Whole arguments only. _how: how the command line names its conversation
+  # (resume | fresh), with _sid the id it gives; _plain: run as typed.
+  local _arg _want= _how= _sid= _plain=
+  for _arg in "$@"; do
+    if [ -n "$_want" ]; then
+      _want=
+      case "$_arg" in
+        -*) _plain=1 ;;   # `--resume --yolo`: no value, so the picker
+        *) _sid="$_arg"; continue ;;
+      esac
+    fi
+    case "$_arg" in
+      -p|--prompt|--prompt=*|-h|--help|-v|--version|--acp|-c|--continue|--fork-session)
+        _plain=1 ;;
+      -r|--resume) _want=1; _how=resume ;;
+      --session-id) _want=1; _how=fresh ;;
+      --resume=*) _sid="${_arg#--resume=}"; _how=resume ;;
+      --session-id=*) _sid="${_arg#--session-id=}"; _how=fresh ;;
+    esac
+  done
+  # A resume flag with nothing after it is the picker as well.
+  if [ -n "$_how" ] && [ -z "$_sid" ]; then _plain=1; fi
+  if [ -n "$_plain" ]; then
+    command qwen "$@"
+    return $?
+  fi
+
+  local _cur_sid= _code= _cc=
+  if [ "$_how" = resume ]; then
+    # Refuse to become a second qwen on a conversation that already has
+    # one. 2 means this crr does not know `--agent` (older than this shim):
+    # unanswered is not a refusal, and crr must never break a launch.
+    _crr conflict-check --sid "$_sid" --agent qwen
+    _cc=$?
+    if [ "$_cc" -ne 0 ] && [ "$_cc" -ne 2 ]; then
+      return 1
+    fi
+    _cur_sid="$(_crr claude-resume --pid "$$" --cwd "$PWD" --agent qwen --session-id "$_sid")"
+  elif [ "$_how" = fresh ]; then
+    _cur_sid="$(_crr claude-launch --pid "$$" --agent qwen --session-id "$_sid")"
+  else
+    _cur_sid="$(_crr claude-launch --pid "$$" --agent qwen)"
+  fi
+  if [ -z "$_cur_sid" ]; then
+    # crr journaled nothing: tracking is off, or it could not.
+    command qwen "$@"
+    return $?
+  fi
+  # [lesson: flag files] A stale flag from a prior action must never act on
+  # this launch.
+  _crr repair-check --pid "$$" --clear >/dev/null
+  if [ -n "$_how" ]; then
+    command qwen "$@"
+  else
+    command qwen --session-id "$_cur_sid" "$@"
+  fi
+  _code=$?
+
+  local _crashes=0 _flagline _kind _fsid _rest _ans
+  while [ -x "$_CRR_BIN" ]; do
+    # Read, then clear: two calls by design (re-arm window accepted).
+    _flagline="$(_crr repair-check --pid "$$")"
+    _crr repair-check --pid "$$" --clear >/dev/null
+    _kind= _fsid= _rest=
+    [ -n "$_flagline" ] && read -r _kind _fsid _rest <<< "$_flagline"
+    if [ "$_kind" = relaunch ] && [ -n "$_fsid" ]; then
+      _cur_sid="$_fsid"
+      _crashes=0
+      command qwen --resume "$_fsid"
+      _code=$?
+      continue
+    fi
+    if [ "$_kind" = close ]; then
+      _crr claude-exit --pid "$$"
+      exit
+    fi
+    # A clean exit ends the conversation: --clean also retires any crashed
+    # copy of it elsewhere, or the reviver brings it back (#144).
+    if [ "$_code" -eq 0 ]; then
+      _crr claude-exit --pid "$$" --clean
+      break
+    fi
+    # Ended by Ctrl+C: not a crash to resume, not a clean end to retire on.
+    [ "$_code" -eq 130 ] && break
+    [ "$_crashes" -ge "$_CRR_MAX_RESUMES" ] && break
+    _ans=
+    if [ -t 0 ]; then
+      printf 'crr: qwen exited unexpectedly (%s). Resume this conversation? [Y/n] ' "$_code" >&2
+      IFS= read -r -t "$_CRR_OFFER_TIMEOUT" _ans || _ans=
+    fi
+    case "$_ans" in n|N|no|No|NO) break ;; esac
+    _crashes=$((_crashes + 1))
+    command qwen --resume "$_cur_sid"
+    _code=$?
+  done
+  _crr claude-exit --pid "$$"
+  return "$_code"
+}

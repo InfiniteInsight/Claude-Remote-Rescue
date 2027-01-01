@@ -271,3 +271,174 @@ function claude
     end
     _crr claude-exit --pid $fish_pid
 end
+
+# qwen wrapper (#146): the same care for a Qwen Code session, and only when
+# `qwen_tracking` is on in crr's config (it is off by default). crr is asked
+# on every launch; unless it answers with a session id, `qwen` runs exactly
+# as typed, with no journal entry and no repair loop. So an older crr, a
+# missing crr and tracking turned off all mean "not wrapped".
+#
+# What is tracked is an interactive session whose id crr KNOWS: a fresh one
+# (crr picks the id and starts qwen with `--session-id <id>`, placed before
+# the user's own arguments), or `--resume <id>` / `--session-id <id>` as
+# typed. Never guessed: `--continue`, the `--resume` picker, a title after
+# `--resume` and `--fork-session` name no id crr could resume, and run
+# untracked. Nothing of Claude Code's is added (no --remote-control).
+#
+# Endings follow the claude wrapper (#144): exit 0 is a clean end and
+# retires other crashed copies of the conversation; a kick resumes by id; a
+# close ends this shell; any other exit offers a resume (≤2 attempts).
+# One addition: 130 (ended by Ctrl+C) is the user stopping it, so nothing is
+# offered and nothing is retired. The wrapper returns qwen's exit code.
+function qwen
+    set -q _CRR_MAX_RESUMES; or set -l _CRR_MAX_RESUMES 2
+    # qwen is interactive only with a terminal on stdin and no prompt on its
+    # command line; its first argument being a word is a subcommand or a
+    # one-shot prompt. Those are not sessions to keep.
+    if not test -t 0; or not test -x "$_CRR_BIN"
+        command qwen $argv
+        return $status
+    end
+    if test (count $argv) -gt 0
+        switch "$argv[1]"
+            case '' '-*'
+            case '*'
+                command qwen $argv
+                return $status
+        end
+    end
+    # Whole arguments only. _how: how the command line names its
+    # conversation (resume | fresh), with _sid the id it gives; _plain: run
+    # as typed.
+    set -l _want 0
+    set -l _how ""
+    set -l _sid ""
+    set -l _plain 0
+    for _arg in $argv
+        if test $_want -eq 1
+            set _want 0
+            switch "$_arg"
+                case '-*'
+                    # `--resume --yolo`: no value, so the picker
+                    set _plain 1
+                case '*'
+                    set _sid $_arg
+                    continue
+            end
+        end
+        switch "$_arg"
+            case '-p' '--prompt' '--prompt=*' '-h' '--help' '-v' '--version' '--acp' '-c' '--continue' '--fork-session'
+                set _plain 1
+            case '-r' '--resume'
+                set _want 1
+                set _how resume
+            case '--session-id'
+                set _want 1
+                set _how fresh
+            case '--resume=*'
+                set _sid (string replace -- '--resume=' '' $_arg)
+                set _how resume
+            case '--session-id=*'
+                set _sid (string replace -- '--session-id=' '' $_arg)
+                set _how fresh
+        end
+    end
+    # A resume flag with nothing after it is the picker as well.
+    if test -n "$_how"; and test -z "$_sid"
+        set _plain 1
+    end
+    if test $_plain -eq 1
+        command qwen $argv
+        return $status
+    end
+
+    set -l _cur_sid ""
+    if test "$_how" = resume
+        # Refuse to become a second qwen on a conversation that already has
+        # one. 2 means this crr does not know `--agent` (older than this
+        # shim): unanswered is not a refusal, and crr must never break a
+        # launch.
+        _crr conflict-check --sid $_sid --agent qwen
+        set -l _cc $status
+        if test $_cc -ne 0; and test $_cc -ne 2
+            return 1
+        end
+        set _cur_sid (_crr claude-resume --pid $fish_pid --cwd $PWD --agent qwen --session-id $_sid)
+    else if test "$_how" = fresh
+        set _cur_sid (_crr claude-launch --pid $fish_pid --agent qwen --session-id $_sid)
+    else
+        set _cur_sid (_crr claude-launch --pid $fish_pid --agent qwen)
+    end
+    if test -z "$_cur_sid"
+        # crr journaled nothing: tracking is off, or it could not.
+        command qwen $argv
+        return $status
+    end
+    # [lesson: flag files] A stale flag from a prior action must never act
+    # on this launch.
+    _crr repair-check --pid $fish_pid --clear >/dev/null
+    if test -n "$_how"
+        command qwen $argv
+    else
+        command qwen --session-id $_cur_sid $argv
+    end
+    set -l _code $status
+
+    set -l _crashes 0
+    while test -x "$_CRR_BIN"
+        # Command substitution splits on newlines only — split the single
+        # flag line on spaces ourselves. Absent = no output = empty list.
+        set -l _flag (_crr repair-check --pid $fish_pid | string split ' ')
+        set -l _kind ""
+        if test "$_flag[1]" = relaunch; and test -n "$_flag[2]"
+            set _kind relaunch
+        else if test "$_flag[1]" = close
+            set _kind close
+        end
+        # A clean exit with no kick or close pending ends the conversation
+        # (#144). Said to crr BEFORE the flag is cleared below, so a tab
+        # closed right after quitting has the shortest window in which the
+        # entry still looks like a live session [/exit revival 2026-08-24].
+        if test -z "$_kind"; and test $_code -eq 0
+            _crr claude-exit --pid $fish_pid --clean
+        end
+        _crr repair-check --pid $fish_pid --clear >/dev/null
+        if test "$_kind" = relaunch
+            set _cur_sid $_flag[2]
+            set _crashes 0
+            command qwen --resume $_flag[2]
+            set _code $status
+            continue
+        end
+        if test "$_kind" = close
+            _crr claude-exit --pid $fish_pid
+            exit
+        end
+        if test $_code -eq 0
+            break
+        end
+        # Ended by Ctrl+C: not a crash to resume, not a clean end to retire on.
+        if test $_code -eq 130
+            break
+        end
+        if test $_crashes -ge $_CRR_MAX_RESUMES
+            break
+        end
+        set -l _ans ""
+        if test -t 0
+            # Newline-terminated: fish's read repaints its own prompt on the
+            # current line (see the claude wrapper).
+            printf 'crr: qwen exited unexpectedly (%s). Resume this conversation? [Y/n]\n' $_code >&2
+            read _ans
+        end
+        switch $_ans
+            case n N no No NO
+                break
+        end
+        set _crashes (math $_crashes + 1)
+        command qwen --resume $_cur_sid
+        set _code $status
+    end
+    _crr claude-exit --pid $fish_pid
+    return $_code
+end
