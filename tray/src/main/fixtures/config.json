@@ -1,6 +1,6 @@
 {
   "contract": 2,
-  "defaults_version": 41,
+  "defaults_version": 42,
   "keys": {
     "archive_retention_days": {
       "value": 14,
@@ -670,6 +670,14 @@
         "max": 2147483647,
         "zero_ok": false
       }
+    },
+    "qwen_tracking": {
+      "value": false,
+      "default": false,
+      "origin": "default",
+      "type": "bool",
+      "apply": "live",
+      "range": null
     },
     "reauth_success_display_ms": {
       "value": 2000,

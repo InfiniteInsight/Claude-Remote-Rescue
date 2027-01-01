@@ -5,7 +5,7 @@
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [
         "sleep"
@@ -17,6 +17,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "global-off",
         "can_take_over": false,
@@ -48,6 +49,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "global-off",
         "can_take_over": false,
@@ -85,7 +87,7 @@
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [
         "sleep"
@@ -97,6 +99,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "degraded",
         "can_take_over": false,
@@ -128,6 +131,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "degraded",
         "can_take_over": false,
@@ -165,7 +169,7 @@
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [
         "sleep"
@@ -179,6 +183,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -210,6 +215,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "off",
         "can_take_over": false,
@@ -247,7 +253,7 @@
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [],
       "missing": [],
@@ -257,6 +263,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -288,6 +295,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "off",
         "can_take_over": false,
@@ -325,7 +333,7 @@
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [],
       "missing": [],
@@ -335,6 +343,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -366,6 +375,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "off",
         "can_take_over": false,
@@ -403,7 +413,7 @@
     "auth_reauth_url": "https://fixture.invalid/oauth/authorize?code=true",
     "auth_source": "credentials_file",
     "auth_state": "expired",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [
         "sleep"
@@ -415,6 +425,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -446,6 +457,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "off",
         "can_take_over": false,
@@ -483,7 +495,7 @@
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "expiring",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [
         "sleep"
@@ -495,6 +507,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -526,6 +539,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "off",
         "can_take_over": false,
@@ -563,7 +577,7 @@
     "auth_reauth_url": null,
     "auth_source": "cli_probe",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [
         "sleep"
@@ -575,6 +589,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -606,6 +621,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "off",
         "can_take_over": false,
@@ -643,7 +659,7 @@
     "auth_reauth_url": null,
     "auth_source": "none",
     "auth_state": "unknown",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [
         "sleep"
@@ -655,6 +671,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -686,6 +703,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "off",
         "can_take_over": false,
@@ -723,7 +741,7 @@
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [
         "sleep"
@@ -735,6 +753,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -766,6 +785,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "off",
         "can_take_over": false,
@@ -797,6 +817,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -828,6 +849,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -859,6 +881,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -890,6 +913,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": true,
@@ -921,6 +945,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -952,6 +977,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -983,6 +1009,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": true,
         "autokick": "on",
         "can_take_over": false,
@@ -1014,6 +1041,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1045,6 +1073,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1076,6 +1105,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1107,6 +1137,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1138,6 +1169,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1169,6 +1201,7 @@
       },
       {
         "adopted": true,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1200,6 +1233,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1231,6 +1265,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1262,6 +1297,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1293,6 +1329,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1321,6 +1358,38 @@
         "tmux_session": "crr-fixture-parked",
         "updated": "2027-01-14T09:00:00+00:00",
         "waiting_for": ""
+      },
+      {
+        "adopted": false,
+        "agent": "qwen",
+        "attached": false,
+        "autokick": "off",
+        "can_take_over": false,
+        "claude_version": null,
+        "conflict": false,
+        "context_pressure": "unknown",
+        "cwd": "/fixture/project-21",
+        "duplicate_group": null,
+        "host": "tab",
+        "last_active": "",
+        "last_prompt": "",
+        "last_reply": "",
+        "model": "",
+        "pid": 3101,
+        "remote_control": "unknown",
+        "revive_strikes": 0,
+        "running_elsewhere": false,
+        "session_id": "f1c7ed00-0000-4000-8000-000000000021",
+        "shell": "zsh",
+        "sid8": "f1c7ed00",
+        "sid_source": "injected",
+        "skip_permissions": false,
+        "slug": "",
+        "state": "live",
+        "title": "",
+        "tmux_session": null,
+        "updated": "2027-01-14T09:00:00+00:00",
+        "waiting_for": ""
       }
     ]
   },
@@ -1330,7 +1399,7 @@
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 23,
     "keep_awake": {
       "held": [
         "sleep"
@@ -1342,6 +1411,7 @@
     "sessions": [
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1373,6 +1443,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,
@@ -1404,6 +1475,7 @@
       },
       {
         "adopted": false,
+        "agent": "claude",
         "attached": false,
         "autokick": "on",
         "can_take_over": false,

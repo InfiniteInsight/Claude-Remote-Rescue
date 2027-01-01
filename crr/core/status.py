@@ -1,4 +1,4 @@
-"""Status assembler — journal entries -> /api/sessions payload (contract v22).
+"""Status assembler — journal entries -> /api/sessions payload (contract v23).
 
 Pure core: takes already-scanned entries plus the BootIdentity and
 ProcessProbe ports, classifies each entry, and emits the versioned
@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any, Callable, Mapping, Sequence
 
+from crr.core import agents
 from crr.core import contracts
 from crr.core import power
 from crr.core import reachability as _reachability
@@ -184,6 +185,7 @@ def assemble_sessions(
     auth_reauth_state: str = "none",
     keep_awake: Mapping[str, Any] | None = None,
     claude_versions: Mapping[int, str] | None = None,
+    agent_running_sids: Mapping[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Build the /api/sessions payload for ``entries``.
 
@@ -256,6 +258,14 @@ def assemble_sessions(
     two entries can journal one id, and only the one running it has a
     version. No entry is "could not tell" and the card says null.
 
+    ``agent`` (v23, #146) is which coding agent the conversation belongs
+    to. Everything injected above except the tty, tmux and owner readings
+    is Claude Code's own data, keyed by session id or pid; a card for
+    another agent takes none of it, whatever the maps happen to contain.
+    Its ``running_elsewhere`` comes from ``agent_running_sids[kind]`` (the
+    conversations a live process of THAT agent is running) and it is never
+    offered Take over, which stops a ``claude`` it found on a command line.
+
     ``keep_awake`` (v21) is whether crr holds the machine awake
     (``power.keep_awake_view``). Reading that takes the keep-awake loop's
     state file, so a caller that passes nothing gets the honest "unknown",
@@ -284,15 +294,25 @@ def assemble_sessions(
     for entry in sessions:
         sid = entry["claude"]["session_id"]
         adopted = entry.get("boot_id") == ADOPTED_BOOT_ID
-        facts = tail_facts(entry)
+        agent = agents.of(entry)
+        # (#146) Claude Code's transcript reader is never pointed at another
+        # agent's id: "nothing read" must stay distinguishable from "read,
+        # and it was empty" all the way to the pressure level below.
+        facts = tail_facts(entry) if agent.transcript_reader else _empty_facts(entry)
         # Defaulting to the module's own constant rather than a third copy
         # of the literal "unknown" — `contracts.REMOTE_CONTROL_STATES` and
         # `reachability`'s constants are bound by a test, so this cannot
         # drift from either.
-        reach, waiting_for = reachability_by_sid.get(
-            sid, (_reachability.UNKNOWN, "")
-        )
+        reach, waiting_for = (reachability_by_sid.get(sid, (_reachability.UNKNOWN, ""))
+                              if agent.remote_control else (_reachability.UNKNOWN, ""))
         state = _display_state(entry, boot_identity, probe, live_tmux_sessions)
+        # The conversations a live process of this entry's OWN agent runs.
+        # Asked for a crashed card only: for another agent the answer can
+        # cost the caller a process snapshot, and no other state uses it.
+        elsewhere = None
+        if state == CRASHED:
+            elsewhere = (running_sids if agent.kind == agents.CLAUDE
+                         else (agent_running_sids or {}).get(agent.kind))
         # (#32) "attached" is only meaningful for a restored (PARKED) card:
         # it separates a session the user has already reopened (a client is
         # attached) from one still merely parked. A None attached set is
@@ -337,15 +357,18 @@ def assemble_sessions(
                     tight=context_tight_fraction,
                     compact=context_compact_fraction,
                     bytes_per_token=context_bytes_per_token,
-                ),
+                ) if agent.transcript_reader else "unknown",
                 "remote_control": reach,
                 "waiting_for": waiting_for,
+                # Autokick restarts a claude whose phone link dropped. It
+                # never acts on another agent's session, and "off" is the
+                # member that says this session will not be auto-kicked.
                 "autokick": _settings.autokick_card_state(
                     config_default=autokick_config_default,
                     global_override=autokick_global_override,
                     session_override=autokick_session_overrides.get(sid),
                     degraded=autokick_degraded,
-                ),
+                ) if agent.remote_control else "off",
                 "adopted": adopted,
                 # (#159) The sweep's own test, so the card can't disagree with
                 # what the watchdog does: crashed, crr's tmux session isn't
@@ -353,15 +376,19 @@ def assemble_sessions(
                 # tmux state claims nothing, and the sweep skips that pass too.
                 "running_elsewhere": bool(
                     state == CRASHED
-                    and running_sids
-                    and sid in running_sids
+                    and elsewhere
+                    and sid in elsewhere
                     and live_tmux_sessions is not None
                     and resolved_session_name(entry) not in live_tmux_sessions
                 ),
                 "can_take_over": False,  # needs every card's state, set below
-                "skip_permissions": entry["claude"].get("skip_permissions", False),
+                "skip_permissions": bool(
+                    agent.skip_permissions_flag
+                    and entry["claude"].get("skip_permissions", False)),
                 "revive_strikes": entry["revive_strikes"],
-                "claude_version": claude_versions.get(entry["pid"]),
+                "claude_version": (claude_versions.get(entry["pid"])
+                                   if agent.claude_state_files else None),
+                "agent": agent.kind,
             }
         )
 
@@ -373,6 +400,8 @@ def assemble_sessions(
     for card in cards:
         card["can_take_over"] = (
             card["running_elsewhere"]
+            # Take over finds and stops a `claude` command line (#146).
+            and card["agent"] == agents.CLAUDE
             and card["session_id"] not in owned_sids
             and (stoppable_sids is None or card["session_id"] in stoppable_sids)
         )

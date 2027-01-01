@@ -444,6 +444,36 @@ adopted back. The hook cannot start, resume or type into anything.
 
 To turn it off: `crr hooks --uninstall`.
 
+## Qwen Code sessions: what tracking a second agent adds
+
+Off unless `qwen_tracking` is set. With it on:
+
+- **One more command is started unattended.** The watchdog runs
+  `qwen --resume <session id>` in tmux for a crashed qwen session, as it
+  runs `claude --resume` for a claude one. The command is an argv list. The
+  binary name is fixed in crr (`qwen`, found on the watchdog's PATH); the
+  id is validated as a UUID before it is journaled and again when the argv
+  is built, and nothing else from the journal reaches the command line. A
+  revived qwen gets no permission-skipping flag: crr records none for it.
+- **One more kind of process can be signalled.** Close, Kick and Reopen
+  signal the process group of the agent a session belongs to. For a qwen
+  session that is a direct child of the journaled process whose command is
+  `qwen…`, or `node`/`nodejs`/`bun` running a script called `qwen…`. The
+  match is by ancestry under a classifier-confirmed pid, as for claude, and
+  the two never cross: a claude under a qwen session's shell is not
+  signalled for it, and a qwen is never matched for a Claude session or
+  found by Take over. A `node` process running any other script is not
+  matched. When no such process is found the operation refuses; it does not
+  fall back to a wider match.
+- **One more place is read.** Whether a transcript file exists, and its
+  modification time, under `~/.qwen/projects/*/chats/` (and the same path
+  under `QWEN_RUNTIME_DIR` and `QWEN_HOME`). The file is not opened, and no
+  qwen conversation text is read or served. `~/.qwen/sessions/`, which
+  holds per-process IPC tokens, is not read.
+- **The shim changes what `qwen` runs.** A fresh interactive launch becomes
+  `qwen --session-id <uuid> …`. Every other launch, and every launch with
+  tracking off, is passed through unchanged.
+
 ## What crr does *not* do
 
 - It does not write any file outside its own state directory and the

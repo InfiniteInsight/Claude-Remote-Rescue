@@ -75,6 +75,7 @@ def _session_card():
         "skip_permissions": False,
         "revive_strikes": 0,
         "claude_version": None,
+        "agent": "claude",
     }
 
 
@@ -334,11 +335,11 @@ def test_journal_v2_rejects_revived_tx_mtime():
         contracts.validate_journal_entry(e)
 
 
-def test_new_entry_is_v5_with_null_stamps_and_no_claimed_origin(tmp_path):
+def test_new_entry_is_v6_with_null_stamps_and_no_claimed_origin(tmp_path):
     from crr.core.journal import new_entry
     e = new_entry(pid=7, cwd="/home/u/p", host="tmux", shell="zsh",
                   boot_id="b", now="2026-08-29T00:00:00Z")
-    assert e["v"] == contracts.JOURNAL_SCHEMA_VERSION == 5
+    assert e["v"] == contracts.JOURNAL_SCHEMA_VERSION == 6
     assert e["revived_tx_mtime"] is None
     assert e["revived_boot"] is None
     # Nothing said how this entry began, so nothing is claimed.
@@ -493,7 +494,7 @@ def test_valid_sessions_payload_passes():
     contracts.validate_sessions_payload(_sessions_payload())
 
 
-def test_sessions_contract_version_is_22():
+def test_sessions_contract_version_is_23():
     # v4 adds last_active (T-A) + context_pressure (F2) to the session card.
     # v7 adds remote_control (spec 2026-08-07 — dropped-Remote-Control watchdog).
     # v8 adds autokick (same spec, Slice 3).
@@ -531,7 +532,9 @@ def test_sessions_contract_version_is_22():
     # awake and why (or why not), for the dashboard's header badge.
     # v22 adds `claude_version` to the CARD: the Claude Code version the
     # session's running process reports, or null.
-    assert contracts.SESSIONS_CONTRACT_VERSION == 22
+    # v23 adds `agent` to the CARD: which coding agent the conversation
+    # belongs to (#146).
+    assert contracts.SESSIONS_CONTRACT_VERSION == 23
 
 
 def test_states_enum_includes_parked():

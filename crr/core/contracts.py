@@ -43,7 +43,17 @@ from typing import Any, Iterable, Mapping
 #    this way from a name or a flag. Entries stamped v1-v4 stay valid as
 #    they are; `journal.upgrade_entry` gives them origin null, which is the
 #    honest value: nothing recorded how they began. See JOURNAL_ORIGINS.
-JOURNAL_SCHEMA_VERSION = 5
+# v6 adds agent to the claude sub-object (#146) — which coding agent the
+#    conversation belongs to ("claude" or "qwen"; see AGENT_KINDS and
+#    crr.core.agents), so a revival runs the right program with that
+#    program's own resume arguments. The sub-object keeps its name: it is
+#    "the conversation", whichever agent holds it. Entries stamped v1-v5
+#    stay valid as they are and carry no such key; every one of them was
+#    written when crr tracked Claude Code only, so `agents.kind_of` reads a
+#    missing key as "claude" and `journal.upgrade_entry` writes that. An
+#    archive record follows its nested entry (no archive bump: the record's
+#    own keys and reasons are unchanged).
+JOURNAL_SCHEMA_VERSION = 6
 # v3 adds `tmux_session` (nullable per-session field; `detmux` op — 57195a5).
 #    Restored 2026-08-08 (#38): this line was DELETED by a later edit rather
 #    than superseded, which is how a ledger silently loses its own history.
@@ -108,7 +118,16 @@ JOURNAL_SCHEMA_VERSION = 5
 # null when there is no matched running process or no readable version
 # (tray design 2026-11-05, "Dashboard additions"). See
 # readable_claude_version.
-SESSIONS_CONTRACT_VERSION = 22
+# v23 adds `agent` to the CARD (#146): which coding agent the conversation
+# belongs to, verbatim from the journal ("claude" for every entry that does
+# not say). A card for another agent reports Claude Code's own facts as
+# not known rather than as read: `remote_control` and `context_pressure`
+# are "unknown", `last_prompt`/`last_reply`/`title`/`slug`/`model`/
+# `last_active`/`waiting_for` are "", `claude_version` is null,
+# `running_elsewhere`/`can_take_over`/`skip_permissions` are false, and
+# `autokick` is "off" (it never acts on one). A v22 consumer would show
+# those as a Claude session that crr failed to read.
+SESSIONS_CONTRACT_VERSION = 23
 # v2 adds the plain-English `summary` list (restored 2026-08-08, #38 — this
 #    entry was deleted rather than superseded when v3 landed)
 # v3 adds `params` — the generating caps/lookback/timeout
@@ -378,6 +397,9 @@ HOSTS = ("tab", "tmux", "ssh")
 JOURNAL_ORIGINS = ("new-session",)
 SHELLS = ("zsh", "bash", "fish")
 SID_SOURCES = ("injected", "guessed", "verified")
+# Which coding agent a journaled conversation belongs to (journal v6,
+# #146). crr.core.agents holds what each one means; a test binds the two.
+AGENT_KINDS = ("claude", "qwen")
 # "parked" (spec 2026-08-09, Phase 0) is a DISPLAY state only — a session
 # the reviver restored into a live tmux session. `classify()` still calls
 # it CRASHED, which is what `ops.detmux`/`ops.untmux` require; the card
@@ -525,7 +547,8 @@ _JOURNAL_KEYS_V3 = _JOURNAL_KEYS_V12 + ("revived_tx_mtime",)
 _JOURNAL_KEYS_V4 = _JOURNAL_KEYS_V3 + ("revived_boot", "revived_at", "host_deaths")
 JOURNAL_KEYS = _JOURNAL_KEYS_V4 + ("origin",)
 _JOURNAL_CLAUDE_KEYS_V1 = ("session_id", "sid_source", "started")
-JOURNAL_CLAUDE_KEYS = ("session_id", "sid_source", "started", "skip_permissions")
+_JOURNAL_CLAUDE_KEYS_V25 = _JOURNAL_CLAUDE_KEYS_V1 + ("skip_permissions",)
+JOURNAL_CLAUDE_KEYS = _JOURNAL_CLAUDE_KEYS_V25 + ("agent",)
 
 SESSION_CARD_KEYS = (
     "pid",
@@ -577,6 +600,9 @@ SESSION_CARD_KEYS = (
     # reports, or None: nothing matched is running, or the file carried no
     # version crr can read. Never "" and never a guess.
     "claude_version",
+    # (v23) Which coding agent the conversation belongs to (AGENT_KINDS),
+    # verbatim from the journal; "claude" for an entry that does not say.
+    "agent",
 )
 SESSIONS_PAYLOAD_KEYS = (
     "contract", "sessions",
@@ -711,7 +737,7 @@ def validate_journal_entry(entry: Any) -> None:
     entry = _require_mapping(entry, "journal entry")
     # 'v' selects the key set, so it is checked before the exact-keys pass.
     _require_type(entry.get("v"), int, "journal 'v'")
-    if entry["v"] not in (1, 2, 3, 4, JOURNAL_SCHEMA_VERSION):
+    if entry["v"] not in (1, 2, 3, 4, 5, JOURNAL_SCHEMA_VERSION):
         raise ContractError(
             f"journal 'v' is {entry['v']}, this build understands 1..{JOURNAL_SCHEMA_VERSION}"
         )
@@ -748,7 +774,12 @@ def validate_journal_entry(entry: Any) -> None:
     # session exists (None). Once present it must be fully formed.
     if entry["claude"] is not None:
         claude = _require_mapping(entry["claude"], "journal 'claude'")
-        claude_keys = JOURNAL_CLAUDE_KEYS if entry["v"] >= 2 else _JOURNAL_CLAUDE_KEYS_V1
+        if entry["v"] >= 6:
+            claude_keys = JOURNAL_CLAUDE_KEYS
+        elif entry["v"] >= 2:
+            claude_keys = _JOURNAL_CLAUDE_KEYS_V25
+        else:
+            claude_keys = _JOURNAL_CLAUDE_KEYS_V1
         _require_exact_keys(claude, claude_keys, "journal 'claude'")
         _require_type(claude["session_id"], str, "journal 'claude.session_id'")
         if not valid_session_id(claude["session_id"]):
@@ -757,6 +788,8 @@ def validate_journal_entry(entry: Any) -> None:
         _require_type(claude["started"], str, "journal 'claude.started'")
         if entry["v"] >= 2:
             _require_type(claude["skip_permissions"], bool, "journal 'claude.skip_permissions'")
+        if entry["v"] >= 6:
+            _require_enum(claude["agent"], AGENT_KINDS, "journal 'claude.agent'")
 
     # v3: nullable numeric revival stamp (transcript mtime at last revival).
     if entry["v"] >= 3 and entry["revived_tx_mtime"] is not None:
@@ -837,6 +870,7 @@ def validate_session_card(card: Any) -> None:
         raise ContractError(
             f"session 'claude_version' must be a version string or null, got {version!r}"
         )
+    _require_enum(card["agent"], AGENT_KINDS, "session 'agent'")
 
 
 def validate_sessions_payload(payload: Any) -> None:

@@ -82,6 +82,10 @@ One JSON file per session, `state_dir/tabs/<pid>.json`, schema v1:
 }
 ```
 
+Later schema versions add fields; `crr/core/contracts.py` keeps the ledger.
+v6 adds `agent` to the `claude` object: which coding agent the conversation
+belongs to (see "Agents" below).
+
 State dir: `$XDG_STATE_HOME/crr` (Linux), `~/Library/Application
 Support/crr` (macOS). Writes are tmp-file+rename. Entries are created by
 the shim at shell start, updated on cwd change / preexec, deleted by the
@@ -160,6 +164,82 @@ reboot-recycled pid gets an unrelated process killed.
   them as truth.
   ccresume shipped without this and two tabs journaled the same sid in
   production (2026-07-21) — the laundering is observed, not theoretical.
+
+### Agents: which coding agent a session is (#146)
+
+crr began with one agent, and `claude` was written into every argv it
+built. A journal entry now says which agent its conversation belongs to:
+`claude.agent` (journal v6), `"claude"` or `"qwen"`. The sub-object keeps
+its name. An entry written before v6 has no such key and reads as claude.
+Archive records wrap a journal entry, so they carry it too.
+
+`crr.core.agents` describes each agent, and everything that starts, resumes
+or signals a session asks it instead of spelling a command:
+
+- the binary, the argv that resumes a conversation by id
+  (`<binary> --resume <id>`), and the argv that starts a fresh one under an
+  id crr chose (`<binary> --session-id <id>`). Both refuse a value that is
+  not a session id: an empty one opens the agent's picker, and qwen reads
+  any other as a title to search for;
+- where the transcript for an id lives
+  (`~/.claude/projects/*/<id>.jsonl`;
+  `~/.qwen/projects/*/chats/<id>.jsonl`, also under `QWEN_RUNTIME_DIR` and
+  `QWEN_HOME`);
+- which features are Claude Code's alone: Remote Control (the argument, the
+  reachability reading, its watchdog and autokick), the Claude login, its
+  per-process state files and command history, the transcript reader behind
+  cards and the Chat view, Un-tmux, and the skip-permissions flag;
+- which process "is" the agent: for claude, argv0's basename starts with
+  `claude`, as before; for qwen, argv0's basename starts with `qwen`, or
+  argv0 is `node`/`nodejs`/`bun` and the script it runs is called `qwen…`
+  (Qwen Code is a Node program, so that is how an npm install shows up).
+  Still by ancestry under the journaled pid, never a pattern searched for
+  on every command line.
+
+Claude Code's behaviour is unchanged, argv for argv; tests pin it.
+
+**The rule for what is Claude-only: say "not known", never borrow.** Each
+of those readings is keyed by a session id or a pid, and a map lookup would
+happily answer for a qwen session with whatever Claude Code's files hold
+under the same key. So the session card takes none of them for another
+agent (`remote_control` and `context_pressure` are `unknown`, text fields
+are empty, `claude_version` is null, `autokick` is `off` because it never
+acts on one), the Chat view answers `no-transcript` with the reason, the
+bridge watchdog, guessed-id verification and post-reauth recovery skip the
+session, and Take over, Un-tmux and the skip-permissions switch refuse with
+a reason. The Terminal view and typing go through tmux and work for any
+agent.
+
+**The reviver never judges one agent by another's evidence.** Claude's
+transcript source would *confirm* a qwen id absent, and a confirmed-absent
+conversation is archived as unresumable, so a qwen entry is probed only
+through its own source, which answers found or unknown and never absent
+(qwen's data directory can be moved by a setting crr does not read). A
+conversation that really is gone fails its `--resume` and the strike cap
+bounds it. "Already running elsewhere" is asked of qwen processes for a
+qwen session (the id on a command line) and of the journal (a live entry
+holding the same conversation, which covers a qwen crr cannot recognise in
+the process table). An expired Claude login skips Claude sessions only.
+
+**The `qwen` wrapper** sits beside `claude()` in each shim and is off by
+default (`qwen_tracking`). It asks crr before every interactive launch and
+changes nothing unless crr answers with a session id, so tracking off, an
+older crr and a missing crr all mean `qwen` runs as typed. It tracks only a
+session whose id is known: a fresh one (crr's id, injected) or one the
+command line names. `--continue`, the picker, a title and a fork are left
+untracked: for claude the newest transcript is a prediction crr has checked
+against real behaviour, and for qwen it has checked nothing. Endings follow
+#144: exit 0 ends the conversation, everything else does not. 130 (ended by
+Ctrl+C) is additionally not offered a resume.
+
+**What is not measured.** Nothing here has run against a real Qwen Code.
+The flags, the transcript layout and the interactive rule come from its
+published package and documentation (0.25.3 and 0.36.0). Its exit codes
+(0 on a normal quit, 129 on SIGHUP, 130 on a double Ctrl+C, 143 on SIGTERM)
+come from reading that code, and the only one crr acts on as a fact is 0.
+Qwen Code also writes `~/.qwen/sessions/<pid>.json`, which would give the
+id of a session started without one; crr does not read it yet, and that
+file holds an IPC token.
 
 ### Reviver
 

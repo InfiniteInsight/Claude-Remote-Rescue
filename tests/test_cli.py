@@ -1914,6 +1914,7 @@ def _live_entry(pid, boot_id):
             "sid_source": "injected",
             "started": "2026-07-23T00:00:00Z",
             "skip_permissions": False,
+            "agent": "claude",
         },
         "last_cmd": "claude",
         "tmux_session": None,
@@ -2319,8 +2320,10 @@ def test_register_creates_claude_less_entry(tmp_path, monkeypatch):
 
 
 def _claude_field(sid="8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", skip_permissions=False):
+    # The current (v6) conversation sub-object: tests assign it straight onto
+    # an entry, so it must be whole.
     return {"session_id": sid, "sid_source": "injected", "started": "2026-07-24T00:00:00Z",
-            "skip_permissions": skip_permissions}
+            "skip_permissions": skip_permissions, "agent": "claude"}
 
 
 @pytest.mark.skipif(platform.system() not in ("Linux", "Darwin"), reason="register needs the boot adapter (Linux or macOS)")
