@@ -498,6 +498,7 @@ No tag or release has been cut yet. This section describes everything on
     script called `qwen`) and refuse with the reason when they cannot.
     Take over, Un-tmux, `crr recall --pid` and the skip-permissions switch
     refuse for a qwen session.
+  - Keep-awake counts a live tracked qwen session whose process it finds.
   - `claude-launch`, `claude-resume` and `conflict-check` take
     `--agent claude|qwen`. Claude Code's own command lines are unchanged.
 

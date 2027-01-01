@@ -701,3 +701,18 @@ def test_post_reauth_recovery_leaves_a_qwen_session_to_the_ordinary_sweep(sd, mo
                               None, cfg.Config(), sd, _Tmux())
     assert reopened == []
 
+
+
+# --- keep-awake ------------------------------------------------------------------
+
+def test_keep_awake_counts_a_live_qwen_session_by_its_own_process(sd):
+    store = JournalStore(sd)
+    store.write(_entry(41, agent="claude", sid=SID))
+    store.write(_entry(42, sid=SID2))
+    # A claude under the qwen session's shell is not that session's process.
+    probe = _Probe(claude={41: [1], 42: [2]}, qwen={42: []})
+    entries, owners = cli._power_entries_and_owners(store, probe)
+    assert cli._live_claude_count(entries, owners) == 1
+    probe = _Probe(claude={41: [1]}, qwen={42: [7]})
+    entries, owners = cli._power_entries_and_owners(store, probe)
+    assert cli._live_claude_count(entries, owners) == 2

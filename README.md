@@ -383,6 +383,9 @@ What it does:
   is not recognised, and those two then refuse and say so. **Take over**,
   **Un-tmux** and the skip-permissions switch are Claude-only and refuse.
 
+- **Keep-awake** (`crr awake`, when `power_block` is set) counts a live
+  tracked qwen session like a live claude one, when its process is found.
+
 Not covered: Qwen Code's own remote or daemon modes, and any wrapper that
 replaces the `qwen` command with something that does not accept
 `--session-id` and `--resume <id>` as upstream does.
