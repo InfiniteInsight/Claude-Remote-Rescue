@@ -121,13 +121,26 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # new_session_settle_seconds (the dashboard's "New session" folder picker).
     # v33 (2027-01-01): reauth_timeout_seconds (#94 — a dashboard reauth
     # nobody finishes is given up after this long).
-    # v34-v36: held by parallel branches.
+    # v34 (2027-01-01): diagnose_window_minutes (#176 — the journald host-event
+    # and restart scans read this long before the previous boot's last entry).
+    # v35, v36: not used.
     # v37 (2027-01-01): the session_* keys (the dashboard's Terminal and
     # Chat views; see tests/test_session_config.py).
     assert cfg.CONFIG_DEFAULTS_VERSION == 37
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
     assert cfg.APPLY_RULES["logs_default_lines"] == "live"
+
+
+def test_diagnose_window_default_bounds_and_how_it_applies():
+    # #176: the last hour of the previous boot. 0 scans the whole boot, which
+    # is what every build before this did.
+    assert cfg.DEFAULTS["diagnose_window_minutes"] == 60
+    assert cfg.APPLY_RULES["diagnose_window_minutes"] == "restart-web"
+    assert cfg.BOUNDS["diagnose_window_minutes"].zero_ok is True
+    cfg.Config({"diagnose_window_minutes": 0})
+    with pytest.raises(cfg.ConfigError):
+        cfg.Config({"diagnose_window_minutes": -5})
 
 
 def test_reauth_timeout_default_and_how_it_applies():

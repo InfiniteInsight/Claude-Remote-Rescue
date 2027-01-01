@@ -154,3 +154,44 @@ def test_build_payload_caps_host_events_by_params_event_cap_after_classifying():
     assert len(payload["host_events"]) == 10
     assert payload["host_events"][0] == oom
     assert any("node" in s for s in payload["summary"])
+
+
+# --- #176: where the previous boot ended ------------------------------------
+
+_TWO_BOOTS = (
+    '[{"index": -1, "boot_id": "prev", "first_entry": 1700000000000000,'
+    ' "last_entry": 1700090000500000},'
+    ' {"index": 0, "boot_id": "cur", "first_entry": 1700090100000000,'
+    ' "last_entry": 1700099999000000}]'
+)
+
+
+def test_boot_last_entry_is_the_chosen_boots_last_entry_in_seconds():
+    assert diagnostics.boot_last_entry(_TWO_BOOTS, 1) == 1700090000.5
+    assert diagnostics.boot_last_entry(_TWO_BOOTS, 0) == 1700099999.0
+
+
+def test_boot_last_entry_is_unknown_rather_than_guessed():
+    # No such boot, no usable timestamp, or no JSON: None, never the current
+    # boot's end or "now" standing in for it.
+    assert diagnostics.boot_last_entry(_TWO_BOOTS, 2) is None
+    assert diagnostics.boot_last_entry("not json", 1) is None
+    assert diagnostics.boot_last_entry('{"index": -1}', 1) is None
+    assert diagnostics.boot_last_entry('[{"index": -1, "last_entry": 0}]', 1) is None
+    assert diagnostics.boot_last_entry('[{"index": -1, "last_entry": "soon"}]', 1) is None
+    assert diagnostics.boot_last_entry('[{"index": -1}, 7]', 1) is None
+
+
+def test_build_payload_words_a_windowed_restart_count_as_windowed():
+    # A count taken from the boot's last hour must not be worded as the
+    # whole boot's: earlier starts were never read.
+    starts = [f"2026-10-09T10:0{i}:00+0000 host systemd[1]: Startup finished in 1.2s."
+              for i in range(3)]
+    windowed = diagnostics.build_payload(
+        source="journald", boots=[], prev_boot_errors=[], host_events=starts,
+        degraded=[], params={"window_minutes": 60})
+    assert "3 times in the last 60 minutes of this one kernel boot" in " ".join(windowed["summary"])
+    whole = diagnostics.build_payload(
+        source="journald", boots=[], prev_boot_errors=[], host_events=starts,
+        degraded=[], params={"window_minutes": 0})
+    assert "3 times within this one kernel boot" in " ".join(whole["summary"])

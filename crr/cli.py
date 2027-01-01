@@ -5549,6 +5549,7 @@ def _diagnostics_params(source, config: cfg.Config) -> dict:
             "event_cap": config.get("diagnose_event_cap"),
             "line_cap": config.get("diagnose_line_cap"),
             "scan_cap": config.get("diagnose_scan_cap"),
+            "window_minutes": config.get("diagnose_window_minutes"),
             "timeout_seconds": config.get("interop_timeout_seconds"),
         }
     # No implicit fallthrough: a future source falling through to

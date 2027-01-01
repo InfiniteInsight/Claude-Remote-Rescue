@@ -56,6 +56,31 @@ def parse_boots(json_output: str, cap: int) -> list[dict[str, Any]]:
     return boots
 
 
+def boot_last_entry(json_output: str, lookback: int) -> float | None:
+    """When the boot ``lookback`` boots back logged its last entry, in epoch
+    seconds, from ``journalctl --list-boots -o json`` (#176).
+
+    The anchor for a scan window: "the last hour of the previous boot" needs
+    to know when that boot ended. None when the list has no such boot or its
+    timestamp is unusable — a caller must then scan without a window, never
+    anchor one to a guess (another boot's end, or now).
+    """
+    try:
+        data = json.loads(json_output)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, list):
+        return None
+    for entry in data:
+        if not isinstance(entry, dict) or entry.get("index") != -lookback:
+            continue
+        micros = entry.get("last_entry")
+        if isinstance(micros, bool) or not isinstance(micros, (int, float)) or micros <= 0:
+            return None
+        return micros / 1_000_000
+    return None
+
+
 def parse_mac_boottime(sysctl_output: str) -> list[dict[str, Any]]:
     """Turn ``sysctl -n kern.boottime`` into a single current-boot record.
 
@@ -135,7 +160,8 @@ def build_payload(
 
     if summary is None:
         # From the FULL list: replay counts must survive the dedupe below.
-        summary = explain.summarize(host_events, prev_boot_errors)
+        summary = explain.summarize(host_events, prev_boot_errors,
+                                    window_minutes=params.get("window_minutes"))
     host_events = select_host_events(host_events, params.get("event_cap") or 0)
     payload = {
         "contract": contracts.DIAGNOSTICS_CONTRACT_VERSION,

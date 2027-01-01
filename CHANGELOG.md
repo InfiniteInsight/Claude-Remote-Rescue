@@ -907,6 +907,22 @@ No tag or release has been cut yet. This section describes everything on
   sent earlier used to leave disabled. `/api/sessions` carries the new
   `auth_reauth_state` (`none`, `active`, `timed_out`), which makes it sessions
   contract v20.
+- `crr diagnose` and the dashboard's "Why did sessions die?" read the end of
+  the previous boot instead of all of it (#176). The host-event and restart
+  scans (`journalctl -g`) read the whole previous boot whenever they found
+  fewer matches than their cap, which on a 1 GB journal took 27s against the
+  5s `interop_timeout_seconds`, so both were cut off and the verdict had
+  neither. They now read the last `diagnose_window_minutes` (new, default 60,
+  defaults v34) before that boot's last entry; `0` scans the whole boot as
+  before. The restart count is worded to match ("started 3 times in the last
+  60 minutes of this one kernel boot"), and the window is recorded in the
+  payload's `params` as `window_minutes`. A scan that is still too slow inside
+  its window is cut off and listed in `degraded`, as before.
+- A journal scan that finds nothing is reported as empty, not as a failed
+  source. `journalctl -g` exits 1 when no entry matches, and crr read that as
+  an error: a previous boot with no shutdown, out-of-memory or watchdog line
+  at all (a power loss, for one) listed `host_events` under `degraded`
+  instead of showing none.
 
 ### Security
 

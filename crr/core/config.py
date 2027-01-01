@@ -141,9 +141,11 @@ from crr.core import contracts
 # activity for this long is given up: its tmux pane is closed and a new one
 # can start. Before it, one abandoned flow refused every later attempt for
 # the life of the web process. 0 turns the timeout off)
-# v34: (reserved by a parallel branch; its entry replaces this line at merge)
-# v35: (reserved by a parallel branch; its entry replaces this line at merge)
-# v36: (reserved by a parallel branch; its entry replaces this line at merge)
+# v34: added diagnose_window_minutes (#176 — the journald host-event and
+# restart scans read only this long before the previous boot's last entry;
+# they read the whole boot before, which a large journal could not finish
+# inside interop_timeout_seconds. 0 scans the whole boot again)
+# v35, v36: not used (numbers set aside for parallel work that needed none)
 # v37: added session_view / session_input / session_input_max_chars /
 # session_input_key_delay_seconds / session_pane_scrollback_lines /
 # session_pane_max_chars / session_view_poll_seconds /
@@ -181,6 +183,15 @@ DEFAULTS: dict[str, Any] = {
     # repeats ~5 lines x restarts. 5000 covers hundreds of restarts of a tight
     # pre-filter; it bounds memory, it is not a severity judgment.
     "diagnose_scan_cap": 5000,
+    # #176: how far before the previous boot's LAST entry the two journald
+    # `-g` scans (host events, system-manager starts) read. `-n` caps matches,
+    # not lines read, so without a window a scan with few matches read the
+    # whole boot: 27s on a 1 GB journal against a 5s guard, and the verdict
+    # lost both sources. What the verdict reads is the lead-up to the host
+    # going down — the OOM kills, the shutdown lines, a run of restarts — and
+    # an hour holds that with room to spare while staying a small part of a
+    # long boot. Widen it for a slow death; 0 scans the whole boot as before.
+    "diagnose_window_minutes": 60,
     # #161: `crr logs` without --lines. A display size, not a severity judgment.
     "logs_default_lines": 200,
     "diagnose_macos_lookback": "1d",  # macOS `log show --last` window (no boot index on macOS)
@@ -526,6 +537,7 @@ APPLY_RULES: dict[str, str] = {
     "diagnose_event_cap": "restart-web",
     "diagnose_line_cap": "restart-web",
     "diagnose_scan_cap": "restart-web",
+    "diagnose_window_minutes": "restart-web",
     "diagnose_macos_lookback": "restart-web",
     "diagnose_macos_timeout_seconds": "restart-web",
     "dashboard_poll_seconds": "restart-web",
@@ -734,6 +746,8 @@ BOUNDS: dict[str, Bounds] = {
     "diagnose_event_cap": _count(),
     "diagnose_line_cap": _count(),
     "diagnose_scan_cap": _count(),
+    # 0 = no window: scan the whole boot. A century of minutes at most.
+    "diagnose_window_minutes": Bounds(1, _MAX_DAYS * 1440, True),
     "logs_default_lines": _count(),
     # --- dashboard ------------------------------------------------------------
     "dashboard_port": Bounds(1, 65535, False),       # a TCP port; 0 is "any port"
