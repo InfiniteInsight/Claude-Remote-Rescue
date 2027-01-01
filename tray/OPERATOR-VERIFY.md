@@ -25,9 +25,11 @@ Three things do that:
 
 Save your work first, and run those steps only when the sessions are
 disposable or you trust crr's revival (the watchdog normally revives them; it
-is not guaranteed). Checks 5, 6, 7, 21, 22, 34, 41, 42 and 54 are the ⚠ ones.
-Check 3 kills a session's `claude`, so it uses a throwaway session. Checks 46
-to 53 change crr settings; each says how to put the setting back.
+is not guaranteed). Checks 5, 6, 7, 21, 22, 34, 41, 42, 54 and 68 are the ⚠
+ones. Check 3 kills a session's `claude`, so it uses a throwaway session.
+Checks 46 to 53 change crr settings; each says how to put the setting back.
+Checks 59, 60, 66 and 67 untrack or un-tmux a session, so they use a throwaway
+one too.
 
 A check that fails becomes an issue or a fix PR. The three known gaps are
 marked "Known gap" and are not failures.
@@ -554,3 +556,150 @@ your shell, and ideally the Windows npm `claude` installed as well
     install says so and the tasks still work; report the PowerShell error
     it printed.
 
+## L. Tab handoff (#161, step 4)
+
+**None of this section has been run.** The handoff was written and tested on
+Linux, where there is no Electron, no `wt.exe` and no `wsl.exe`. The unit
+tests cover the decision of what to run, the `wt.exe` arguments, the loop
+against fakes, and crr's queue and its two commands; crr's real commands were
+also run against the app's loop with the launcher faked. Only the checks below
+can show that `wt.exe` starts from the app, that Windows Terminal reads the
+arguments as intended, and that the tab lands where you can see it.
+
+You need crr running as its systemd services (`crr service status` says
+running), the app pointed at that distro, and throwaway sessions in tmux
+(`crr new ~` starts one; `crr status` lists their pids). Two commands are used
+throughout:
+
+```
+crr doctor | grep -E "tray app|tab spawn"
+Q="${XDG_STATE_HOME:-$HOME/.local/state}/crr/tray_queue.json"
+```
+
+Checks 61 to 65 put a request in crr's queue by hand, the way crr would. Run
+this in WSL with the app running. Replace `ARGV` with the check's list and
+`DISTRO` with the name `wsl -l` shows for the distro the app is set to, and
+change `"cwd"`, `"profile"` or `"distro"` only where a check says so:
+
+```
+printf '%s\n' '{"v": 1, "requests": [{"id": "00000000000000000000000000000001",
+ "argv": ARGV, "cwd": null, "title": "", "distro": "DISTRO", "profile": "",
+ "created_at": '"$(date +%s)"', "state": "pending", "claimed_at": null,
+ "result": null}]}' > "$Q"; sleep 4; python3 -m json.tool "$Q"
+```
+
+The app takes it at its next poll. What the last command prints is crr's
+record of the request: `"state": "done"` with a `"result"` whose `"ok"` is
+`true` (opened), `false` (`"detail"` says why not) or `null` (could not
+tell). crr drops an answered request after a couple of minutes. Don't do this
+while crr is opening a tab of its own: the file is crr's, and this overwrites
+it.
+
+63. **crr sees the app.** With the app running for 5 seconds, run the doctor
+    command. *Expected:* `[ok  ] tray app — running (version …, Windows pid
+    N), polled Ns ago — tabs are handed to it first`, and N is the pid of one
+    of the `CRR.exe` processes in Task Manager. Quit the app from the tray
+    menu and wait 15 seconds. *Expected:* `tray app — not running (last
+    polled … ago) — tabs open through crr's own launchers`. Start the app
+    again for the checks below.
+
+64. **A tab opens through the app.** Run `crr untrack <pid>` for a throwaway
+    tmux session (or press Untrack on it in the dashboard). *Expected:*
+    within about 2 seconds **exactly one** new Windows Terminal tab, attached
+    to that session; the command does not sit for 8 seconds first. The doctor
+    command shows `tab spawn — opened by the tray app — …`. `crr retrack
+    --last 1` puts the session back.
+
+65. **A command with `;` in it (Un-tmux, fish).** For a throwaway tmux
+    session whose shell is fish, run `crr untmux <pid>` (or press Un-tmux).
+    *Expected:* exactly one new tab, in which `claude --resume …` starts
+    under fish. No second tab or pane, no Windows Terminal error dialog, and
+    no tab whose command line starts at `claude`: crr sends `status
+    job-control full; claude --resume …` as one argument, and an unescaped
+    `;` would make Windows Terminal split it there.
+
+66. **`;` by hand.** Put a request in the queue (see above) with `ARGV` set
+    to `["bash", "-c", "echo one; echo two; sleep 30"]`. *Expected:* one tab
+    that prints `one` and `two` and closes after 30 seconds; no second tab;
+    the result is `"ok": true`.
+
+67. **The profile and the working directory are the request's.** Run `mkdir
+    -p "/tmp/crr tab test"`. Put a request in the queue with `ARGV` `["bash",
+    "-c", "pwd; sleep 30"]`, `"cwd": "/tmp/crr tab test"`, and `"profile"`
+    set to the name of a Windows Terminal profile other than your default,
+    one with a space in its name if you have one (`Windows PowerShell`
+    works). *Expected:* one tab, opened with that profile (its icon, colours
+    and tab name), printing `/tmp/crr tab test`.
+
+68. **A program off the allowlist is refused.** Put a request in the queue
+    with `ARGV` `["sh", "-c", "id"]`. *Expected:* **no tab**. The result is
+    `"ok": false` with `"detail": "refused: the tray app does not run 'sh'
+    (only tmux attach, crr, fish, bash and zsh)"`. Repeat with `ARGV`
+    `["/usr/bin/bash", "-c", "id"]`: refused the same way (a path is not a
+    bare name).
+
+69. **tmux is allowed only as `tmux attach`.** Put a request in the queue
+    with `ARGV` `["tmux", "list-sessions"]`. *Expected:* no tab; `"detail":
+    "refused: the tray app runs tmux only as 'tmux attach', not 'tmux
+    list-sessions'"`.
+
+70. **A request for another distro, or with a quote, is refused.** Put a
+    request in the queue with `ARGV` `["bash", "-c", "sleep 30"]` and
+    `"distro": "NoSuchDistro"`. *Expected:* no tab; the detail starts
+    `refused: the request is for the WSL distro 'NoSuchDistro'`. Then with
+    your real distro and `"cwd": "/tmp/a\" -u root -e bash \""`.
+    *Expected:* no tab; the detail says the working directory contains a
+    double quote.
+
+71. **With the app not running, crr opens tabs itself, at once.** Quit the
+    app and wait 15 seconds (the doctor command says `not running`). Run `crr
+    untrack <pid>` for a throwaway session. *Expected:* one tab, with no
+    8-second wait, and the `tab spawn` line names crr's own launcher, not the
+    tray app. `crr retrack --last 1` afterwards.
+
+72. **A request the app never takes is withdrawn: one tab, not two.** With
+    the app running, quit it and **within 5 seconds** run `crr untrack <pid>`
+    for a throwaway session (crr still believes the app is alive). *Expected:*
+    the command waits about 8 seconds (`tray_claim_timeout_seconds`), then
+    crr opens the tab itself: exactly one tab. The `tab spawn` line names
+    crr's own launcher and ends `; the tray app was asked first and did not
+    open it: the tray app did not take the request within 8s`. Now start the
+    app again and wait 10 seconds. *Expected:* **no second tab**: the
+    withdrawn request can no longer be taken. `crr retrack --last 1`
+    afterwards.
+
+73. **The handoff loop never wakes WSL.** ⚠ Ends every WSL process, tmux and
+    Claude sessions included; see Before you start. With Process Monitor
+    running and the app open, first confirm the normal state: a `wsl.exe -d …
+    tray poll --json …` call about every 2 seconds, each preceded by a plain
+    `-l --running -q` list. Then run `crr holder pause 10 --shutdown`.
+    *Expected:* the `tray poll` calls stop; for 2 minutes there is no
+    `wsl.exe` call with `-d`, no `wt.exe` start, and `wsl -l --running` stays
+    empty. Run `crr holder resume`, then Start CRR. *Expected:* the `tray
+    poll` calls return by themselves and the doctor command says `running`
+    again. Then sleep the machine and wake it. *Expected:* no `wsl.exe -d`
+    call before the first status poll after the resume, and the `tray poll`
+    calls return a few seconds later.
+
+74. **Nothing flashes, and a tab is never hidden.** Watch the desktop for a
+    minute with the app idle. *Expected:* no console window flashes, though
+    the app runs `wsl.exe` every 2 seconds. Then close every Windows Terminal
+    window, quit the app, start it as `CRR.exe --hidden`, and repeat check 64.
+    *Expected:* a Windows Terminal window appears, visible, with the tab.
+
+75. **What the polling costs.** With the app idle for 5 minutes, look at Task
+    Manager's CPU column for `CRR.exe`, `wsl.exe` and (in WSL, `top`)
+    `python`. Each poll starts `wsl.exe` and a `crr` process. Note the
+    figures in the issue. If it is more than you want, raise `tray poll
+    interval seconds` in the Settings tab: the app follows the value crr
+    serves, and crr scales how long it calls the app alive with it.
+
+76. **An older crr.** Only if you have a crr from before `crr tray` at hand:
+    point the app at it. *Expected:* the tray, the tabs and Start and Stop
+    work as before; Process Monitor shows a `tray poll` call only about every
+    30 seconds; crr opens its tabs itself.
+
+Not forceable by hand, so not a check: the app opening tabs while WSL interop
+is gone from crr's service (the case this handoff exists for). When it
+happens, `crr doctor` shows `tab spawn — opened by the tray app` where it
+used to show a failed launcher.

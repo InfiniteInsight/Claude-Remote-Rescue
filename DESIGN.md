@@ -485,7 +485,12 @@ Auto-detected, config-overridable:
 - Linux desktop: `gnome-terminal --`, `konsole -e`, `kitty`, `wezterm
   cli spawn` (each a ~5-line adapter; detection by `$TERM_PROGRAM`/which).
 - Headless: none (attach instructions + tmux only).
-- Windows: `wt.exe new-tab -p <profile>` (existing).
+- Windows: `wt.exe new-tab -p <profile>` (existing). On WSL, while the
+  Windows tray app is polling (`crr tray poll`), the tab is handed to it
+  first: crr queues the request in its state dir, the app opens it from the
+  interactive Windows session and answers with `crr tray done`. A request
+  nobody takes in time is withdrawn before crr's own launchers run, so one
+  tab never opens twice (`crr/core/tray_handoff.py`).
 
 Spawn preflight: refuse to consume journal entries when the spawn binary
 is absent (**[lesson]** delete-before-spawn without preflight destroys

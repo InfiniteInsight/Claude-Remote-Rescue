@@ -351,6 +351,30 @@ No tag or release has been cut yet. This section describes everything on
   as `claude_version` (a string or null), which makes it sessions contract
   v22. Unlike the phone-link badge, it does not depend on
   `remote_control_watch`.
+- **On WSL, crr hands the terminal tabs it opens to the Windows tray app
+  while the app is running** (#161). A tab crr opens from its systemd service
+  can fail or never appear, because starting a Windows program from there is
+  unreliable; the tray app runs in the interactive Windows session, where it
+  is not. crr writes the request to a queue in its state dir, the app takes it
+  with the new `crr tray poll --json` (about every 2 seconds, which is also
+  how crr knows the app is alive), opens the tab with `wt.exe`, and answers
+  with `crr tray done --id ID --ok | --error TEXT | --unconfirmed TEXT`. With
+  no app running, nothing changes: crr uses its own launchers (`wt`, `aumid`,
+  `console`) as before. One tab never opens twice: a request the app has not
+  taken within `tray_claim_timeout_seconds` (8) is withdrawn before crr opens
+  the tab itself, and a withdrawn request can no longer be taken; once the app
+  has taken one, crr waits up to `tray_result_timeout_seconds` (30) for the
+  answer and, without one, reports that it could not confirm the tab instead
+  of opening another. The app runs only `tmux attach`, `crr`, and the shells
+  crr launches (fish, bash, zsh), only for the distro it polled, with Windows
+  Terminal's `;` separator escaped in every argument, and refuses anything
+  else with a reason crr records. `crr doctor` gains a `tray app` line, and
+  its `tab spawn` line says when the tray app opened the last tab or why it
+  did not. New settings: `tray_poll_interval_seconds` (2),
+  `tray_heartbeat_fresh_polls` (5; 0 turns the handoff off),
+  `tray_claim_timeout_seconds`, `tray_result_timeout_seconds`,
+  `tray_wait_step_seconds`. The app's side has been unit-tested but not yet
+  run on Windows; `tray/OPERATOR-VERIFY.md` section L is the checklist.
 
 ### Changed
 
