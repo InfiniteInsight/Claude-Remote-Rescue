@@ -16,13 +16,27 @@ round-trip is author-verified on Windows (task #8).
 
 One read-only probe does run here: ``crr_tasks_installed`` asks
 ``schtasks.exe /Query`` whether crr's tasks exist, for ``crr service`` (#161).
+
+The task bakes no PATH, unlike the systemd unit and the launchd agent, and
+``wsl.exe -e`` starts it from a fresh PATH in which ``claude`` can be the
+Windows npm shim (#191). The PATH revivals should run with is kept beside
+the journal instead, in ``revive_task_path.json``: ``record_revive_path``
+at install, ``installed_revive_path`` on every revival,
+``forget_revive_path`` at uninstall. The shape lives in
+``crr.core.revive_path``. The task's command line is the same as before,
+so a task installed by an older crr keeps working as it did.
 """
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import time
+from pathlib import Path
+
+from crr.core import revive_path
+from crr.core.journal import write_json_atomic
 
 REVIVE_TASK = "CRR Revive"
 WEB_TASK = "CRR Web"
@@ -100,3 +114,45 @@ def delete_task_commands() -> list[list[str]]:
         ["schtasks.exe", "/Delete", "/TN", REVIVE_TASK, "/F"],
         ["schtasks.exe", "/Delete", "/TN", WEB_TASK, "/F"],
     ]
+
+
+def record_revive_path(sd: Path, path_env: str | None, now: str) -> bool:
+    """Store the usable dirs of ``path_env`` as the PATH this install's
+    revivals run with (#191). False, writing nothing, when no entry is
+    usable: an empty PATH must not replace a good one.
+
+    Raises OSError when the file cannot be written; the install reports it.
+    One writer (an install the owner runs by hand), so the shared atomic
+    write with its fixed temp name is enough.
+    """
+    dirs = revive_path.dirs_from_path_env(path_env)
+    if not dirs:
+        return False
+    write_json_atomic(Path(sd) / revive_path.TASK_FILENAME,
+                      revive_path.task_store_document(dirs, now))
+    return True
+
+
+def installed_revive_path(sd: Path) -> str | None:
+    """The PATH ``crr schtasks --install`` recorded for revivals, or None:
+    never installed that way, installed before #191, or a file this build
+    cannot use.
+
+    The Scheduled Task twin of ``systemd.installed_revive_path``. It sits on
+    every revival's path and never raises: every Exception is caught, as in
+    ``interactive_path.read``, and the revival then runs on its caller's
+    PATH.
+    """
+    try:
+        raw = json.loads((Path(sd) / revive_path.TASK_FILENAME).read_text(encoding="utf-8"))
+        return revive_path.path_from_task_store(raw)
+    except Exception:
+        return None
+
+
+def forget_revive_path(sd: Path) -> None:
+    """Remove the recorded PATH (uninstall). Quiet when there is none."""
+    try:
+        (Path(sd) / revive_path.TASK_FILENAME).unlink()
+    except FileNotFoundError:
+        pass

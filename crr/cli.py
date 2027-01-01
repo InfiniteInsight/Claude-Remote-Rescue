@@ -446,6 +446,29 @@ def _autokick_coverage(
     return reachability.coverage_check(len(best), unknown)
 
 
+def _installed_revive_path() -> tuple[str | None, str]:
+    """The PATH the installed watchdog bakes for revivals, and where it was
+    read from (for `crr doctor`). `(None, "")` when no watchdog bakes one.
+
+    A systemd unit comes before a Scheduled Task record: both can exist on a
+    WSL host that turned systemd on later, and the unit is then the watchdog
+    that runs.
+    """
+    system = platform.system()
+    if system == "Linux":
+        path = systemd.installed_revive_path(Path.home())
+        if path is not None:
+            return path, systemd.SERVICE_NAME
+        path = scheduled_task.installed_revive_path(state_dir.state_dir())
+        if path is not None:
+            return path, f"the Scheduled Task install, {revive_path.TASK_FILENAME}"
+    elif system == "Darwin":
+        path = launchd.installed_revive_path(Path.home())
+        if path is not None:
+            return path, launchd.REVIVE_PLIST
+    return None, ""
+
+
 def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
     """The tmux adapter, set to start sessions under the installed
     watchdog's PATH (#189). Every RealTmux in crr.cli is built here.
@@ -458,6 +481,13 @@ def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
     `crr systemd --install` (or `crr launchd --install`) resolved. With no
     unit installed, or on another platform, the caller's PATH is used as
     before.
+
+    On WSL without systemd the watchdog is a Scheduled Task running
+    `wsl.exe -e crr revive` (#191). It has no unit to read a PATH from, and
+    the task itself starts from a fresh wsl.exe PATH that finds that same
+    Windows shim. `crr schtasks --install` records the PATH it resolved in
+    the state dir, and it is used here when no systemd unit has one. A task
+    installed before #191 recorded nothing and revives as it always did.
 
     The unit's PATH holds only crr's dir, the dirs of tmux/ps/claude and the
     system dirs, so the owner's other tools (gh in /snap/bin, ~/.bun/bin,
@@ -481,13 +511,7 @@ def _revival_spawn_path() -> str | None:
     unit systemd has loaded: the file is what a revival acts on. `crr doctor`
     judges this same string (`_revival_claude_check`, #169).
     """
-    system = platform.system()
-    if system == "Linux":
-        spawn_path = systemd.installed_revive_path(Path.home())
-    elif system == "Darwin":
-        spawn_path = launchd.installed_revive_path(Path.home())
-    else:
-        spawn_path = None
+    spawn_path, _source = _installed_revive_path()
     if spawn_path is not None:
         spawn_path = revive_path.compose_revive_path(
             spawn_path, interactive_path.read(state_dir.state_dir()))
@@ -2731,6 +2755,33 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     _check(reachability.COVERAGE_LABEL, *_autokick_coverage(
         cards, _KnownBoot(current_boot_id) if current_boot_id is not None else None,
         process_probe.PsProcessProbe(config.get("interop_timeout_seconds")), config))
+
+    # The PATH revived sessions run with (#189, #191): which watchdog baked
+    # it, and the claude it finds. The dirs captured from the owner's shell
+    # (#205) come after it, so they only decide `claude` when the baked PATH
+    # holds none.
+    revival_path, revival_path_source = _installed_revive_path()
+    if revival_path is not None:
+        revival_full = revive_path.compose_revive_path(
+            revival_path, interactive_path.read(sd))
+        revival_extra = (len(revival_full.split(revive_path.PATH_SEP))
+                         - len(revival_path.split(revive_path.PATH_SEP)))
+        revival_claude = systemd.first_on_path("claude", revival_full)
+        _check("revival PATH", revival_claude is not None,
+               f"{revival_path} (from {revival_path_source})"
+               + (f", then {revival_extra} dir(s) from the last shell that ran claude"
+                  if revival_extra else "")
+               + ("; claude: " + revival_claude if revival_claude else
+                  "; no claude on it — revived sessions will exit at once"))
+    elif is_wsl_host and scheduled_task.crr_tasks_installed(
+            config.get("interop_timeout_seconds")):
+        # Installed before #191. It revives as it always did; say what that
+        # is, since the failure it risks is silent (#189).
+        _check("revival PATH", False,
+               "the Scheduled Task watchdog was installed without one, so it "
+               "revives with wsl.exe's own PATH, where `claude` can be the "
+               "Windows npm shim that exits at once; run crr schtasks --install "
+               "to record one")
 
     # systemd units (installed? enabled?).
     ud = systemd.unit_dir(Path.home())
@@ -6648,6 +6699,8 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
         scheduled_task.create_revive_task_command(crr_bin, interval, distro),
         scheduled_task.create_web_task_command(crr_bin, port, distro),
     ]
+    sd = state_dir.state_dir()
+    path_record = sd / revive_path.TASK_FILENAME
 
     if args.uninstall:
         if shutil.which("schtasks.exe") is None:
@@ -6655,8 +6708,21 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
                   "nothing was removed", file=sys.stderr)
             print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
             return 2
-        if not _run_commands(scheduled_task.delete_task_commands(), "schtasks"):
-            print("crr schtasks: task removal FAILED (see above)", file=sys.stderr)
+        removed = _run_commands(scheduled_task.delete_task_commands(), "schtasks")
+        # The recorded revival PATH (#191) goes whether or not the deletes
+        # worked, as `crr systemd --uninstall` removes its unit files either
+        # way: left behind it would keep steering revivals for an install
+        # the owner asked to be rid of. Tasks that survived a failed delete
+        # then revive as a pre-#191 install does.
+        forgot = True
+        try:
+            scheduled_task.forget_revive_path(sd)
+        except OSError as exc:
+            forgot = False
+            print(f"crr schtasks: could not remove {path_record}: {exc}", file=sys.stderr)
+        if not removed or not forgot:
+            if not removed:
+                print("crr schtasks: task removal FAILED (see above)", file=sys.stderr)
             # The note prints on the FAILURE path too. A half-removed
             # install is exactly when a user needs to know which pieces
             # this command was ever responsible for -- and the keep-awake
@@ -6667,6 +6733,21 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
         print("removed watchdog + dashboard Scheduled Tasks")
         print(_SCHTASKS_NO_AWAKE)
         return 0
+
+    # (#191) The task starts from wsl.exe's own PATH, so the PATH revived
+    # sessions should run with is resolved here, in the owner's shell, as
+    # `crr systemd --install` resolves the unit's. Only the usable dirs are
+    # recorded, so those are what is shown.
+    resolved_path, missing = systemd.resolve_service_path(crr_bin)
+    baked = revive_path.PATH_SEP.join(revive_path.dirs_from_path_env(resolved_path))
+    path_lines = [
+        f"  PATH:   {baked}",
+        f"  claude: {systemd.first_on_path('claude', baked) or 'none on it'}",
+    ]
+    if missing:
+        path_lines.append(
+            f"  WARNING — not found on PATH: {', '.join(missing)}; "
+            "revived sessions will fail on exec until these resolve")
 
     if args.install:
         if shutil.which("schtasks.exe") is None:
@@ -6682,7 +6763,26 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
             # retry, rather than learning it was never offered here.
             print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
             return 1
+        try:
+            recorded = scheduled_task.record_revive_path(sd, baked, _now())
+            problem = "" if recorded else "no usable directory to record"
+        except OSError as exc:
+            recorded, problem = False, str(exc)
+        if not recorded:
+            # Stated as the half that failed: the tasks exist and revive as
+            # a pre-#191 install does, which is not what was asked for.
+            print("crr schtasks: created watchdog + dashboard Scheduled Tasks, but "
+                  "could not record the PATH for revived sessions in "
+                  f"{path_record}: {problem}", file=sys.stderr)
+            print("crr schtasks: until it is recorded the watchdog revives with "
+                  "wsl.exe's own PATH; fix the cause and run crr schtasks --install "
+                  "again", file=sys.stderr)
+            print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
+            return 1
         print("created watchdog + dashboard Scheduled Tasks")
+        print(f"revived sessions will run with this PATH (recorded in {path_record}):")
+        for line in path_lines:
+            print(line)
         print(_SCHTASKS_NO_AWAKE)
         return 0
 
@@ -6693,6 +6793,13 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
     print("# Remove with:")
     for cmd in scheduled_task.delete_task_commands():
         print("#   " + " ".join(_quote(part) for part in cmd))
+    print("# --install also records the PATH revived sessions run with (the task")
+    print(f"# itself starts from wsl.exe's own PATH), in {path_record}:")
+    for line in path_lines:
+        print("# " + line)
+    print("#   recorded now: "
+          + (scheduled_task.installed_revive_path(sd)
+             or "nothing (revivals run with the PATH of whatever starts them)"))
     print(_SCHTASKS_NO_AWAKE)
     return 0
 

@@ -403,6 +403,18 @@ the unit's PATH, unchanged and first, then each recorded dir it lacks
 match, so nothing appended can shadow the `claude` the unit resolved. Never
 put a captured dir ahead of the unit's.
 
+**[lesson: a watchdog with no unit file]** (#191) On WSL without systemd the
+watchdog is a Scheduled Task running `wsl.exe -e crr revive`, from a fresh
+`wsl.exe` PATH that finds the same Windows `claude`. There is no unit to
+bake a PATH into, and the task's command line can't hold one: schtasks caps
+`/TR` at 261 characters, and a PATH dir with a space would have to survive
+schtasks' quoting and then `wsl.exe`'s. So `crr schtasks --install`
+resolves the PATH as the systemd install does and records it in the state
+dir (`revive_task_path.json`); every revival reads it when no systemd unit
+has one. The task's command is unchanged, so a task from an older crr still
+runs, with the caller's PATH as before. Not run on real Windows: see
+`tray/OPERATOR-VERIFY.md`, section H.
+
 ### Tab spawn adapter
 
 Auto-detected, config-overridable:

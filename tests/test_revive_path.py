@@ -190,3 +190,58 @@ def test_dirs_from_store_refuses_what_this_build_did_not_write(raw):
     # Refused whole, never half-read: a revival then runs on the unit's
     # PATH alone, exactly as before #205.
     assert rp.dirs_from_store(raw) is None
+
+
+# --- the Scheduled Task watchdog's PATH: revive_task_path.json (#191) -------
+# On WSL without systemd the watchdog is a Windows Scheduled Task running
+# `wsl.exe -e crr revive`. It has no unit file to carry a PATH, so
+# `crr schtasks --install` records one in the state dir.
+
+def test_task_store_version_is_declared_in_contracts():
+    assert contracts.REVIVE_TASK_PATH_STORE_VERSION == 1
+    assert rp.TASK_FILENAME == "revive_task_path.json"
+
+
+def test_task_store_document_has_the_v1_shape():
+    doc = rp.task_store_document(["/home/u/.local/bin", "/usr/bin"], "2027-01-01T10:00:00+00:00")
+    assert doc == {
+        "v": contracts.REVIVE_TASK_PATH_STORE_VERSION,
+        "path": ["/home/u/.local/bin", "/usr/bin"],
+        "installed_at": "2027-01-01T10:00:00+00:00",
+    }
+
+
+def test_path_from_task_store_joins_a_v1_document():
+    doc = rp.task_store_document(["/home/u/.local/bin", "/usr/bin"], "2027-01-01T10:00:00+00:00")
+    assert rp.path_from_task_store(doc) == "/home/u/.local/bin:/usr/bin"
+
+
+def test_path_from_task_store_keeps_a_dir_with_a_space():
+    # The reason the PATH is not on the task's command line: a Windows dir
+    # such as "/mnt/c/Program Files/x" would need quoting through schtasks.
+    doc = rp.task_store_document(["/mnt/c/Program Files/Git/cmd", "/usr/bin"], "t")
+    assert rp.path_from_task_store(doc) == "/mnt/c/Program Files/Git/cmd:/usr/bin"
+
+
+@pytest.mark.parametrize("raw", [
+    None,
+    [],
+    "/usr/bin",
+    {"v": 99, "path": ["/usr/bin"], "installed_at": "t"},       # from the future
+    {"v": "1", "path": ["/usr/bin"], "installed_at": "t"},
+    {"v": True, "path": ["/usr/bin"], "installed_at": "t"},
+    {"v": 1, "installed_at": "t"},                                # no path
+    {"v": 1, "path": [], "installed_at": "t"},                    # an empty PATH finds nothing
+    {"v": 1, "path": "/usr/bin:/bin", "installed_at": "t"},       # a string, not a list
+    {"v": 1, "path": ["/usr/bin", 7], "installed_at": "t"},
+    {"v": 1, "path": ["/usr/bin", "bin"], "installed_at": "t"},   # relative
+    {"v": 1, "path": ["/usr/bin", ""], "installed_at": "t"},
+    {"v": 1, "path": ["/usr/bin:."], "installed_at": "t"},        # smuggles "." in
+    {"v": 1, "path": ["/usr/b\x00in"], "installed_at": "t"},      # would break exec
+    {"v": 1, "path": ["/usr/bin"]},                               # no installed_at
+    {"v": 1, "path": ["/usr/bin"], "installed_at": 1733306400},
+])
+def test_path_from_task_store_refuses_what_this_build_did_not_write(raw):
+    # Refused whole: the revival then runs on its caller's PATH, exactly as
+    # a task installed before #191 does.
+    assert rp.path_from_task_store(raw) is None

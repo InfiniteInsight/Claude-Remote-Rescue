@@ -10962,3 +10962,283 @@ def test_cmd_new_reports_a_refusal_on_stderr_with_exit_2(tmp_path, monkeypatch, 
     fake.available_ = False
     assert cli.main(["new", str(tmp_path)]) == 2
     assert "tmux is required" in capsys.readouterr().err
+
+
+# --- the Scheduled Task watchdog's revivals get a baked PATH too (#191) ------
+# On WSL without systemd the watchdog is `wsl.exe -e crr revive`, started
+# from a fresh wsl.exe PATH where `claude` can be the Windows npm shim.
+# `crr schtasks --install` records the resolved PATH in the state dir
+# (revive_task_path.json) and `_real_tmux` reads it when no unit carries one.
+
+from crr.adapters import scheduled_task as _scheduled_task
+from crr.core import revive_path as _revive_path
+
+# Bound at import: conftest answers "nothing recorded" and writes nothing
+# for every test that does not ask for the real store.
+_REAL_TASK_PATH_STORE = (
+    _scheduled_task.record_revive_path,
+    _scheduled_task.installed_revive_path,
+    _scheduled_task.forget_revive_path,
+)
+
+
+def _task_path_store(monkeypatch, sd):
+    """The real revive_task_path.json store, in the state dir ``sd``."""
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    for real in _REAL_TASK_PATH_STORE:
+        monkeypatch.setattr(cli.scheduled_task, real.__name__, real)
+    return sd / _revive_path.TASK_FILENAME
+
+
+def test_real_tmux_spawns_with_the_scheduled_task_path(tmp_path, monkeypatch):
+    _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    _scheduled_task.record_revive_path(tmp_path, "/home/u/.local/bin:/usr/bin", "t")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": "/home/u/.local/bin:/usr/bin"}]
+
+
+def test_real_tmux_prefers_the_systemd_unit_to_the_scheduled_task_record(tmp_path, monkeypatch):
+    # systemd turned on later and `crr systemd --install` run: the unit is
+    # the watchdog now, whatever an old task install left behind.
+    _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.systemd, "installed_revive_path", lambda home: "/svc/bin:/usr/bin")
+    _scheduled_task.record_revive_path(tmp_path, "/task/bin:/usr/bin", "t")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": "/svc/bin:/usr/bin"}]
+
+
+def test_real_tmux_appends_the_captured_path_after_the_scheduled_tasks(tmp_path, monkeypatch):
+    # #205 holds for this watchdog as for the others: the owner's other
+    # tools come after the baked dirs, never before.
+    _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    _scheduled_task.record_revive_path(tmp_path, "/home/u/.local/bin:/usr/bin", "t")
+    interactive_path.record(tmp_path, "/mnt/c/npm:/usr/bin:/snap/bin", "2027-01-01T10:00:00+00:00")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": "/home/u/.local/bin:/usr/bin:/mnt/c/npm:/snap/bin"}]
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Windows"])
+def test_real_tmux_reads_the_scheduled_task_record_on_linux_only(tmp_path, monkeypatch, system):
+    _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: system)
+    _scheduled_task.record_revive_path(tmp_path, "/task/bin", "t")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": None}]
+
+
+def _schtasks_host(monkeypatch, tmp_path, *, run_ok=True):
+    """A WSL-like host for `crr schtasks`: schtasks.exe "found", its runs
+    recorded, and tmux/ps/claude resolving under ``tmp_path``."""
+    linux_bin = tmp_path / "home" / ".local" / "bin"
+    windows_npm = tmp_path / "mnt" / "c" / "Users" / "u" / "AppData" / "Roaming" / "npm"
+    for name in ("tmux", "ps", "claude"):
+        _stub_exe(linux_bin / name, "exit 0")
+    _stub_exe(windows_npm / "claude", "exit 1")
+    _stub_exe(tmp_path / "win" / "schtasks.exe", "exit 0")
+    monkeypatch.setenv("PATH", os.pathsep.join(
+        [str(linux_bin), str(windows_npm), str(tmp_path / "win")]))
+    ran = []
+    monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: ran.extend(cmds) or run_ok)
+    return linux_bin, ran
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_install_records_the_path_revivals_will_run_with(tmp_path, monkeypatch, capsys):
+    record = _task_path_store(monkeypatch, tmp_path / "state")
+    linux_bin, ran = _schtasks_host(monkeypatch, tmp_path)
+
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/opt/crr/bin/crr"]) == 0
+    cap = capsys.readouterr()
+
+    assert [c[c.index("/TN") + 1] for c in ran] == ["CRR Revive", "CRR Web"]
+    stored = json.loads(record.read_text(encoding="utf-8"))
+    assert stored["v"] == contracts.REVIVE_TASK_PATH_STORE_VERSION
+    assert stored["path"][:2] == ["/opt/crr/bin", str(linux_bin)]
+    baked = _scheduled_task.installed_revive_path(tmp_path / "state")
+    assert shutil.which("claude", path=baked) == str(linux_bin / "claude")
+    # Said on the stream of the line it qualifies (#80), with the claude it finds.
+    assert cap.err == ""
+    assert cap.out.index("created watchdog") < cap.out.index(baked)
+    assert str(linux_bin / "claude") in cap.out
+    assert str(record) in cap.out
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_a_revival_from_a_fresh_wsl_path_runs_the_claude_the_install_resolved(tmp_path, monkeypatch, capsys):
+    # The whole #191 path: install in the owner's shell, then build the tmux
+    # adapter as the task does, from a PATH that finds the Windows shim.
+    _task_path_store(monkeypatch, tmp_path / "state")
+    linux_bin, _ran = _schtasks_host(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/opt/crr/bin/crr"]) == 0
+    capsys.readouterr()
+
+    windows_npm = tmp_path / "mnt" / "c" / "Users" / "u" / "AppData" / "Roaming" / "npm"
+    monkeypatch.setenv("PATH", f"/usr/bin:/bin:{windows_npm}")     # what wsl.exe -e hands the task
+    assert shutil.which("claude") == str(windows_npm / "claude")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert shutil.which("claude", path=built[0]["spawn_path"]) == str(linux_bin / "claude")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_install_that_fails_records_no_path(tmp_path, monkeypatch, capsys):
+    record = _task_path_store(monkeypatch, tmp_path / "state")
+    _schtasks_host(monkeypatch, tmp_path, run_ok=False)
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/opt/crr/bin/crr"]) == 1
+    assert not record.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_install_says_so_when_the_path_cannot_be_recorded(tmp_path, monkeypatch, capsys):
+    record = _task_path_store(monkeypatch, tmp_path / "state")
+    _schtasks_host(monkeypatch, tmp_path)
+
+    def full_disk(sd, path_env, now):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cli.scheduled_task, "record_revive_path", full_disk)
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/opt/crr/bin/crr"]) == 1
+    cap = capsys.readouterr()
+    # The tasks exist and work as a pre-#191 install does; say which half failed.
+    assert "created watchdog + dashboard Scheduled Tasks" in cap.err
+    assert "could not record" in cap.err and "No space left on device" in cap.err
+    assert str(record) in cap.err
+    assert "keep-awake" in cap.err
+    assert "Traceback" not in cap.err
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_install_warns_when_the_baked_path_finds_no_claude(tmp_path, monkeypatch, capsys):
+    _task_path_store(monkeypatch, tmp_path / "state")
+    linux_bin, _ran = _schtasks_host(monkeypatch, tmp_path)
+    (linux_bin / "claude").unlink()
+    (tmp_path / "mnt" / "c" / "Users" / "u" / "AppData" / "Roaming" / "npm" / "claude").unlink()
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/opt/crr/bin/crr"]) == 0
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "claude" in out
+    assert "revived sessions will fail" in out
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_print_shows_the_path_and_writes_nothing(tmp_path, monkeypatch, capsys):
+    record = _task_path_store(monkeypatch, tmp_path / "state")
+    linux_bin, ran = _schtasks_host(monkeypatch, tmp_path)
+    assert cli.main(["schtasks", "--crr-bin", "/opt/crr/bin/crr"]) == 0
+    cap = capsys.readouterr()
+    assert ran == [] and not record.exists()
+    assert cap.err == ""
+    would_bake = f"/opt/crr/bin:{linux_bin}"
+    assert would_bake in cap.out
+    assert str(linux_bin / "claude") in cap.out
+    assert "recorded now: nothing" in cap.out
+    # Every added line is a comment: the listing stays pasteable.
+    added = cap.out[cap.out.index("# Remove with:"):]
+    assert all(line.startswith("#") for line in added.splitlines())
+    assert cap.out.rstrip().endswith("`crr power` will report the hold either way.")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_print_shows_the_path_recorded_by_the_current_install(tmp_path, monkeypatch, capsys):
+    _task_path_store(monkeypatch, tmp_path / "state")
+    _schtasks_host(monkeypatch, tmp_path)
+    _scheduled_task.record_revive_path(tmp_path / "state", "/old/bin:/usr/bin", "t")
+    assert cli.main(["schtasks", "--crr-bin", "/opt/crr/bin/crr"]) == 0
+    assert "recorded now: /old/bin:/usr/bin" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("run_ok, rc", [(True, 0), (False, 1)])
+def test_schtasks_uninstall_forgets_the_recorded_path(tmp_path, monkeypatch, capsys, run_ok, rc):
+    # Like `crr systemd --uninstall` removing its unit files whether or not
+    # disabling worked: a leftover record would keep steering revivals that
+    # no task of this install starts any more.
+    record = _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/fake/schtasks.exe")
+    monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: run_ok)
+    _scheduled_task.record_revive_path(tmp_path, "/usr/bin", "t")
+    assert cli.main(["schtasks", "--uninstall"]) == rc
+    assert not record.exists()
+
+
+def test_schtasks_uninstall_refused_without_schtasks_exe_keeps_the_record(tmp_path, monkeypatch, capsys):
+    record = _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    _scheduled_task.record_revive_path(tmp_path, "/usr/bin", "t")
+    assert cli.main(["schtasks", "--uninstall"]) == 2
+    assert record.exists()
+
+
+def _doctor_revival_line(capsys):
+    lines = [line for line in capsys.readouterr().out.splitlines() if "revival PATH" in line]
+    return lines[0] if lines else None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_doctor_shows_the_scheduled_tasks_revival_path(tmp_path, monkeypatch, capsys):
+    _task_path_store(monkeypatch, tmp_path / "state")
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    claude = _stub_exe(tmp_path / "bin" / "claude", "exit 0")
+    _scheduled_task.record_revive_path(tmp_path / "state", f"{tmp_path / 'bin'}:/usr/bin", "t")
+    assert cli.main(["doctor"]) == 0
+    line = _doctor_revival_line(capsys)
+    assert line.startswith("  [ok  ] revival PATH")
+    assert f"{tmp_path / 'bin'}:/usr/bin" in line
+    assert "Scheduled Task" in line
+    assert claude in line
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_doctor_warns_when_the_revival_path_finds_no_claude(tmp_path, monkeypatch, capsys):
+    _task_path_store(monkeypatch, tmp_path / "state")
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    _scheduled_task.record_revive_path(tmp_path / "state", str(tmp_path / "empty"), "t")
+    assert cli.main(["doctor"]) == 0
+    line = _doctor_revival_line(capsys)
+    assert line.startswith("  [WARN] revival PATH")
+    assert "no claude" in line
+
+
+def test_doctor_shows_the_units_revival_path(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.systemd, "installed_revive_path", lambda home: "/svc/bin:/usr/bin")
+    assert cli.main(["doctor"]) == 0
+    line = _doctor_revival_line(capsys)
+    assert "/svc/bin:/usr/bin" in line and "crr-revive.service" in line
+
+
+def test_doctor_warns_about_a_scheduled_task_installed_without_a_path(tmp_path, monkeypatch, capsys):
+    # Installed before #191: it works as it always did, and doctor says what
+    # that means and how to get the fix.
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: True)
+    monkeypatch.setattr(cli.scheduled_task, "crr_tasks_installed", lambda timeout: True)
+    assert cli.main(["doctor"]) == 0
+    line = _doctor_revival_line(capsys)
+    assert line.startswith("  [WARN] revival PATH")
+    assert "crr schtasks --install" in line
+
+
+@pytest.mark.parametrize("wsl", [True, False])
+def test_doctor_says_nothing_about_a_revival_path_without_a_watchdog(tmp_path, monkeypatch, capsys, wsl):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: wsl)
+    if not wsl:
+        monkeypatch.setattr(cli.scheduled_task, "crr_tasks_installed",
+                            lambda timeout: pytest.fail("must not probe schtasks.exe off WSL"))
+    assert cli.main(["doctor"]) == 0
+    assert _doctor_revival_line(capsys) is None

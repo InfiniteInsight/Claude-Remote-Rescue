@@ -505,3 +505,31 @@ config unset -- KEY`, and never touches crr's files or `config.toml`.
     state. This matters when Windows sends the app a suspend but no resume,
     which can't be forced by hand; the check is that the ordinary path still
     works.
+## H. Scheduled Task watchdog (WSL without systemd)
+
+Not a tray check: these cover `crr schtasks`, which only a Windows host can
+run. They need a distro **without** `systemd=true` in `/etc/wsl.conf` (or one
+where `crr systemd --install` was never run), a `claude` that is on PATH in
+your shell, and ideally the Windows npm `claude` installed as well
+(`%APPDATA%\npm\claude`), which is the case #191 is about.
+
+37. **Install records the revival PATH (#191).** In your normal WSL shell run
+    `crr schtasks --install`. *Expected:* both tasks are created, and the
+    output names `revive_task_path.json` in the state dir, a PATH, and a
+    `claude:` line pointing at the Linux `claude` (not one under `/mnt/c`).
+    `crr doctor` shows `[ok  ] revival PATH` with the same PATH and `claude`.
+
+38. **A task-started revival runs the Linux claude (#191).** Start a
+    throwaway `claude`, then close its terminal. Wait for the `CRR Revive`
+    task (up to a minute), or run it by hand from PowerShell with
+    `wsl.exe -e <the crr path the task shows> revive`. *Expected:* `tmux ls`
+    shows a `crr-...` session that is still there a minute later, and inside
+    it `command -v claude` prints the path from check 37. Before #191 the
+    session exited at once with "No conversation found with session ID".
+
+39. **An older task keeps working (#191).** Delete
+    `revive_task_path.json` from the state dir and leave the tasks in place.
+    *Expected:* the task still runs `crr revive` without error, and
+    `crr doctor` shows `[WARN] revival PATH` telling you to run
+    `crr schtasks --install`. Run it again to put the record back.
+

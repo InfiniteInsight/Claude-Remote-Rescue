@@ -816,6 +816,16 @@ No tag or release has been cut yet. This section describes everything on
   running processes (see #160 above) instead of storing claude's pid in the
   journal, so nothing in the journal changes and older entries behave the
   same. A claude that is gone, or one crr cannot identify, still revives.
+- The Scheduled Task watchdog (WSL without systemd) revives sessions with a
+  chosen PATH (#191). The task runs `wsl.exe -e crr revive` from a fresh
+  `wsl.exe` PATH, where `claude` can be the Windows npm shim that exits at
+  once, the failure #189 fixed for the systemd and launchd watchdogs.
+  `crr schtasks --install` now resolves the PATH in your shell and records it
+  in `revive_task_path.json` in the state dir, and every revival uses it.
+  `crr schtasks` and `crr doctor` (a new `revival PATH` line, for all three
+  watchdogs) show the PATH and the `claude` it finds. Run
+  `crr schtasks --install` again to get this; until then an existing task
+  works as before and `crr doctor` warns. Not yet checked on real Windows.
 
 ### Security
 

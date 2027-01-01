@@ -20,9 +20,20 @@ first and unchanged, captured dirs only after it. A PATH lookup takes the
 first match, so no appended dir can shadow a binary the unit's dirs hold,
 the resolved ``claude`` included.
 
-Pure: the store is read and written by ``crr.adapters.interactive_path``.
-Revive PATHs are POSIX (only the Linux and macOS units have one), so the
-separator is ``:`` on every platform this runs on, tests included.
+#191 covers the third watchdog. On WSL without systemd it is a Windows
+Scheduled Task running ``wsl.exe -e crr revive``: no unit file, and a
+fresh ``wsl.exe`` PATH in which ``claude`` can be that same Windows shim.
+``crr schtasks --install`` resolves the PATH as ``crr systemd --install``
+does and records it in ``revive_task_path.json``; revivals read it back
+when no unit carries one. It is a file and not part of the task's command
+line because schtasks caps ``/TR`` at 261 characters and a PATH is longer,
+and because a dir with a space in it would have to survive schtasks'
+quoting and then ``wsl.exe``'s.
+
+Pure: the stores are read and written by ``crr.adapters.interactive_path``
+and ``crr.adapters.scheduled_task``. Revive PATHs are POSIX (they are used
+inside Linux and macOS only), so the separator is ``:`` on every platform
+this runs on, tests included.
 """
 
 from __future__ import annotations
@@ -32,6 +43,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from crr.core import contracts
 
 FILENAME = "interactive_path.json"
+TASK_FILENAME = "revive_task_path.json"
 
 PATH_SEP = ":"
 
@@ -174,3 +186,33 @@ def claude_check(
     return False, (
         f"revivals run {revival}, but this shell runs {shell} — if this "
         f"shell's is the one you want, {fix}")
+
+
+def task_store_document(dirs: Sequence[str], installed_at: str) -> dict[str, Any]:
+    """The ``revive_task_path.json`` document for one install (#191)."""
+    return {
+        "v": contracts.REVIVE_TASK_PATH_STORE_VERSION,
+        "path": list(dirs),
+        "installed_at": installed_at,
+    }
+
+
+def path_from_task_store(raw: Any) -> str | None:
+    """The PATH a stored task document holds, or None when it is not one
+    this build wrote.
+
+    Refused whole on the same grounds as ``dirs_from_store``, and for an
+    empty list too: this PATH is used alone, ahead of any captured dirs, and
+    an empty one would find no ``claude`` at all. None means "nothing baked",
+    and the revival runs on its caller's PATH as before #191.
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    if not contracts.store_version_ok(raw, contracts.REVIVE_TASK_PATH_STORE_VERSION):
+        return None
+    path = raw.get("path")
+    if not isinstance(path, list) or not path or not all(usable_dir(d) for d in path):
+        return None
+    if not isinstance(raw.get("installed_at"), str):
+        return None
+    return PATH_SEP.join(clean_dirs(path))

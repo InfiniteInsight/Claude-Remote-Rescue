@@ -95,6 +95,13 @@ def test_interactive_path_store_ledger_has_no_holes():
                        contracts.INTERACTIVE_PATH_STORE_VERSION)
 
 
+def test_revive_task_path_store_ledger_has_no_holes():
+    # revive_task_path.json (#191) is read back by every revival on a host
+    # whose watchdog is a Scheduled Task.
+    _assert_contiguous(_SRC / "contracts.py", "REVIVE_TASK_PATH_STORE_VERSION",
+                       contracts.REVIVE_TASK_PATH_STORE_VERSION)
+
+
 def test_config_contract_ledger_has_no_holes():
     _assert_contiguous(_SRC / "contracts.py", "CONFIG_CONTRACT_VERSION",
                        contracts.CONFIG_CONTRACT_VERSION)

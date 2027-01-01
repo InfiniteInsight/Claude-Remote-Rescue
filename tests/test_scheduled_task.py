@@ -1,5 +1,6 @@
 """Windows Scheduled Task builder tests (Phase 4). Pure; runs anywhere."""
 
+import json
 import os
 import subprocess
 import sys
@@ -7,6 +8,7 @@ import sys
 import pytest
 
 from crr.adapters import scheduled_task as st
+from crr.core import contracts, revive_path
 
 
 def test_interval_minutes_rounds_up_min_one():
@@ -124,3 +126,83 @@ def test_crr_tasks_installed_without_schtasks(monkeypatch):
     monkeypatch.setattr(st.subprocess, "run",
                         lambda *a, **k: pytest.fail("must not run schtasks.exe"))
     assert st.crr_tasks_installed(3.0) is False
+
+
+# --- the PATH revivals run with: revive_task_path.json (#191) ----------------
+# The task runs `wsl.exe -e crr revive` from a fresh wsl.exe PATH, where
+# `claude` can be the Windows npm shim. There is no unit file to bake a PATH
+# into, and the task's own command line is the wrong place: schtasks caps
+# /TR at 261 characters and a PATH dir can hold a space. So the install
+# records the PATH in the state dir, and every revival reads it back.
+
+NOW = "2027-01-01T10:00:00+00:00"
+
+
+def _stored(sd):
+    return json.loads((sd / revive_path.TASK_FILENAME).read_text(encoding="utf-8"))
+
+
+def test_the_revive_task_command_carries_no_path():
+    # Unchanged by #191, so a task installed before it is the same task.
+    cmd = st.create_revive_task_command("/home/u/.local/bin/crr", interval_seconds=60, distro="Ubuntu")
+    tr = cmd[cmd.index("/TR") + 1]
+    assert "PATH" not in tr
+    assert len(tr) < 261
+
+
+@pytest.mark.real_service_probes
+def test_record_revive_path_writes_the_v1_document(tmp_path):
+    sd = tmp_path / "state" / "crr"       # not created yet
+    assert st.record_revive_path(sd, "/home/u/.local/bin:/usr/bin:/mnt/c/Program Files/x", NOW)
+    assert _stored(sd) == {
+        "v": contracts.REVIVE_TASK_PATH_STORE_VERSION,
+        "path": ["/home/u/.local/bin", "/usr/bin", "/mnt/c/Program Files/x"],
+        "installed_at": NOW,
+    }
+    assert st.installed_revive_path(sd) == "/home/u/.local/bin:/usr/bin:/mnt/c/Program Files/x"
+    assert [p.name for p in sd.iterdir()] == [revive_path.TASK_FILENAME]   # no temp file left
+
+
+@pytest.mark.real_service_probes
+def test_record_revive_path_drops_entries_a_pane_must_not_get(tmp_path):
+    assert st.record_revive_path(tmp_path, "/usr/bin:.::bin:/usr/bin", NOW)
+    assert st.installed_revive_path(tmp_path) == "/usr/bin"
+
+
+@pytest.mark.real_service_probes
+@pytest.mark.parametrize("path_env", [None, "", ".:bin"])
+def test_record_revive_path_keeps_the_old_record_when_nothing_is_usable(tmp_path, path_env):
+    assert st.record_revive_path(tmp_path, "/usr/bin", NOW)
+    assert st.record_revive_path(tmp_path, path_env, NOW) is False
+    assert st.installed_revive_path(tmp_path) == "/usr/bin"
+
+
+@pytest.mark.real_service_probes
+def test_installed_revive_path_is_none_without_a_record(tmp_path):
+    # A task installed before #191: nothing recorded, today's behaviour.
+    assert st.installed_revive_path(tmp_path) is None
+    assert st.installed_revive_path(tmp_path / "missing") is None
+
+
+@pytest.mark.real_service_probes
+@pytest.mark.parametrize("content", [
+    b"",
+    b"{not json",
+    b"\xff\xfe\x00",                                                    # not UTF-8
+    b'{"v": 99, "path": ["/usr/bin"], "installed_at": "t"}',            # from the future
+    b'{"v": 1, "path": ["bin"], "installed_at": "t"}',
+    b"[" * 100000,                                                      # RecursionError
+])
+def test_installed_revive_path_never_raises_on_an_odd_file(tmp_path, content):
+    (tmp_path / revive_path.TASK_FILENAME).write_bytes(content)
+    assert st.installed_revive_path(tmp_path) is None
+
+
+@pytest.mark.real_service_probes
+def test_forget_revive_path_removes_the_record_and_is_quiet_without_one(tmp_path):
+    st.record_revive_path(tmp_path, "/usr/bin", NOW)
+    st.forget_revive_path(tmp_path)
+    assert st.installed_revive_path(tmp_path) is None
+    assert list(tmp_path.iterdir()) == []
+    st.forget_revive_path(tmp_path)               # already gone
+    st.forget_revive_path(tmp_path / "missing")   # no state dir at all

@@ -217,6 +217,15 @@ HOLDER_HOLD_MODES = ("pause", "stop", "until-reboot")
 # is installed then, so a shape this build does not know is refused whole
 # and the revival runs on the unit's PATH alone. Brand new: no prior shape.
 INTERACTIVE_PATH_STORE_VERSION = 1
+# v1: revive_task_path.json (#191) — the PATH revived sessions run with on
+# a host whose watchdog is a Windows Scheduled Task (WSL without systemd),
+# `{"v", "path": [absolute dirs], "installed_at": iso}`. Written by
+# `crr schtasks --install`: the task has no unit file to carry a PATH and
+# its command line cannot (schtasks caps /TR at 261 characters). Read back
+# by every revival there, so a shape this build does not know is refused
+# whole and the revival runs on its caller's PATH, as a task installed
+# before #191 does. Brand new: no prior shape.
+REVIVE_TASK_PATH_STORE_VERSION = 1
 
 
 def store_version_ok(raw: Any, current: int) -> bool:

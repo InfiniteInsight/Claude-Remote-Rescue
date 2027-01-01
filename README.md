@@ -164,6 +164,9 @@ Flags: `-y` (unattended), `--dry-run` (show, don't change),
    `crr schtasks` (Windows/WSL) installs the watchdog and dashboard
    **only** — no keep-awake task. Run `crr awake` yourself there, or
    install the systemd units inside WSL.
+   Run `crr schtasks --install` from the shell you use `claude` in: it
+   records that shell's `claude` and tools as the PATH revived sessions
+   run with, and `crr doctor` shows it as `revival PATH`.
 
    On WSL with systemd, also consider `crr wsl-repair --install`. It installs
    a small root timer that re-registers WSL interop and remounts a dead `C:`
