@@ -574,6 +574,42 @@ ended; crr can now use it.
 - **Wording change:** `crr revive` now says "closed after /exit or an end
   at the prompt".
 
+## D25. The picker's controls for the extras (follows D13, D21)
+
+The New session picker now has: an optional first prompt, "N of M
+running", New folder, Clone a repository, and pinned folders.
+
+- **When a clone finishes after you browsed elsewhere:** options were to
+  jump into the cloned folder or stay put. Picked: stay, and offer "Open
+  folder". It opens by itself only if you have not moved. Start must not
+  land in a folder you did not choose.
+- **New folder and Clone are two buttons that open a form,** not
+  always-visible rows, to leave room for the folder list on a phone.
+- **Folder names are trimmed** before sending, because phone keyboards
+  add spaces and the server refuses them. The prompt is sent exactly as
+  typed.
+- **At the session limit** Start is off with the reason, and a "Check
+  again" button re-reads the count.
+- **Unpinning:** from inside the folder with the Pin button. A pin whose
+  folder is missing or could not be checked also gets its own remove
+  button, since you cannot go into it.
+- **Without the login** the prompt box is replaced by the reason and an
+  Open Settings button; Clone shows a one-line reason.
+- **The page's checks are conveniences.** The server enforces every
+  rule again; SECURITY.md says so.
+- **Verified:** in a real browser at desktop and phone widths with real
+  tmux, a stand-in `claude` and a stand-in `git` (no network). A prompt
+  with quotes, `$(id)`, `;`, two lines and non-ASCII text reached the
+  stand-in as one unchanged argument. A folder named `#(touch PWNED)`
+  was created literally and ran nothing. Git's error text containing
+  markup was shown as text.
+- **Not verified:** a real Claude Code, a real git host, a real phone.
+  Five less common states were covered by unit tests only (an unknown
+  running count, no git installed, a pin that could not be checked, a
+  sign-out while the picker is open, a prompt refused for login).
+- **Also fixed:** the Terminal tab's input hint, cut off at phone width,
+  now reads "Type here (no Enter)".
+
 ---
 
 ## Issues that look done (for the owner to close)
