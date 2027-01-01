@@ -46,7 +46,7 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
-from crr.core import contracts
+from crr.core import agents, contracts
 from crr.core.classifier import is_stale_shell
 from crr.core.discovery import ADOPTED_BOOT_ID, adopted_pid
 from crr.core.journal import JournalStore, new_entry
@@ -377,7 +377,9 @@ def launch_argv(sid: str, cwd: str, *, remote_control: bool,
     first message. After the explicit Remote Control name, so the name's
     optional-value parsing cannot swallow it.
     """
-    argv = ["claude", "--session-id", sid]
+    # New session starts Claude Code; its fresh-start argv is the agent
+    # description's, the same one every other launch asks (#146).
+    argv = agents.get(agents.CLAUDE).fresh_argv(sid)
     if remote_control:
         argv += remote_control_flag_argv(cwd)
     if prompt is not None:

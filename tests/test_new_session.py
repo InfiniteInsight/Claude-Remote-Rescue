@@ -528,7 +528,8 @@ def test_start_journals_the_session_under_its_live_pane_pid(tmp_path):
     assert entry["host"] == "tmux" and entry["tmux_session"] == _NAME
     assert entry["boot_id"] == "current-boot"
     assert entry["claude"] == {"session_id": _SID, "sid_source": "injected",
-                               "started": _NOW, "skip_permissions": False}
+                               "started": _NOW, "skip_permissions": False,
+                               "agent": "claude"}
     # Marked as started by crr: what the new-session limit counts.
     assert entry["origin"] == "new-session"
     contracts.validate_journal_entry(entry)

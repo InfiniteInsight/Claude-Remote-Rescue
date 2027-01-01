@@ -22,7 +22,8 @@
     "2701": "crashed, running elsewhere, but a live sibling (2801) holds the same sid: cannot be taken over.",
     "2801": "live sibling of 2701.",
     "3001": "live in a tab whose entry names a tmux session that happens to be live: stays live (only a host-tmux entry is promoted to parked).",
-    "2901": "live; state file carries an empty-string bridge id: unknown, never 'unreachable'. Transcript exactly AT the 'tight' threshold."
+    "2901": "live; state file carries an empty-string bridge id: unknown, never 'unreachable'. Transcript exactly AT the 'tight' threshold.",
+    "3101": "journal v6: a Qwen Code session (agent 'qwen'), live in a tab. Claude-only facts must read unknown or off for it, never a value borrowed from Claude Code."
   },
   "journal": [
     {
@@ -463,6 +464,30 @@
       "revived_at": null,
       "host_deaths": 0,
       "origin": null
+    },
+    {
+      "v": 6,
+      "pid": 3101,
+      "boot_id": "fixture-boot-b@2000",
+      "cwd": "/fixture/project-21",
+      "host": "tab",
+      "shell": "zsh",
+      "claude": {
+        "session_id": "f1c7ed00-0000-4000-8000-000000000021",
+        "sid_source": "injected",
+        "started": "2027-01-14T09:00:00+00:00",
+        "skip_permissions": false,
+        "agent": "qwen"
+      },
+      "last_cmd": "",
+      "tmux_session": null,
+      "revive_strikes": 0,
+      "updated": "2027-01-14T09:00:00+00:00",
+      "revived_tx_mtime": null,
+      "revived_boot": null,
+      "revived_at": null,
+      "host_deaths": 0,
+      "origin": null
     }
   ],
   "probes": {
@@ -480,7 +505,8 @@
       2601,
       2801,
       2901,
-      3001
+      3001,
+      3101
     ],
     "tty_pids": [
       1101,
@@ -495,7 +521,8 @@
       2601,
       2801,
       2901,
-      3001
+      3001,
+      3101
     ],
     "claude_pids": {
       "1101": [

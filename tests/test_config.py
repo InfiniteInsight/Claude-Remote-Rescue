@@ -138,7 +138,9 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # `autokick coverage` line warns; was reachability.BLIND_WARN_FRACTION).
     # v41 (2027-01-01): session_end_keep_days / session_end_log_max_bytes
     # (#170 — the opt-in SessionEnd hook's record retention and log cap).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 41
+    # v42: qwen_tracking (#146 — the shims' `qwen` wrapper, off by default).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 42
+    assert cfg.DEFAULTS["qwen_tracking"] is False
     assert cfg.DEFAULTS["session_end_keep_days"] == 30
     assert cfg.DEFAULTS["session_end_log_max_bytes"] == 65536
     assert cfg.APPLY_RULES["session_end_keep_days"] == "live"

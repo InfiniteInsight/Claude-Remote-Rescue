@@ -188,4 +188,5 @@ def test_new_entry_carries_claude_when_given():
         boot_id="b", now="2026-07-23T00:00:00Z", claude=claude,
     )
     contracts.validate_journal_entry(entry)
-    assert entry["claude"] == claude
+    # (#146) A conversation handed over without an agent is Claude Code's.
+    assert entry["claude"] == {**claude, "agent": "claude"}

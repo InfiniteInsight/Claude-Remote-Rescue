@@ -66,6 +66,10 @@ REGENERATE = "python tests/test_golden_sessions.py --regenerate"
 GOLDEN_PINS: dict[int, tuple[str, str]] = {
     1: ("805e76fdc7f6a197d853cd0bcb0f40731b2d3f90daa39196834b43d959781d3b",
         "first baseline (#41): sessions contract v22, config defaults v40"),
+    2: ("e4cd0b71c621027f29c62c4ab04819d05e264992a158f60699f72a9424411d3d",
+        "sessions contract v23 and journal v6 (#146): every card gains `agent`, "
+        "and the fixture gains one v6 entry, a live Qwen Code session (pid 3101, "
+        "the `main` scenario gains its card); no existing card's value moved"),
 }
 
 

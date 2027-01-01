@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from crr.core import contracts, pane
+from crr.core import agents, contracts, pane
 from crr.core.journal import JournalStore
 from crr.core.ports import ChatMark, ChatSource, PaneIO
 
@@ -104,6 +104,14 @@ def page(
         state, detail, cursor = UNKNOWN, target.detail, keep_cursor()
     elif target.session_id is None:
         state, detail = NO_TRANSCRIPT, f"session {pid} has no Claude conversation yet"
+        reset = given is not None
+    elif not agents.get(target.agent).transcript_reader:
+        # (#146) The reader below parses Claude Code's transcripts. Asking it
+        # about another agent's id would answer "no transcript yet", which
+        # reads as a conversation that has not started.
+        state = NO_TRANSCRIPT
+        detail = (f"session {pid} is a {target.agent} session: the Chat view reads Claude "
+                  "Code transcripts only — use the Terminal view")
         reset = given is not None
     else:
         read = source.read(

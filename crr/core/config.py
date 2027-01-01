@@ -176,7 +176,10 @@ from crr.core import contracts
 # opt-in SessionEnd hook: how long crr keeps its record of a deliberate end,
 # and how large `crr hook session-end`'s own log may grow; see
 # crr.core.session_end)
-CONFIG_DEFAULTS_VERSION = 41
+# v42: added qwen_tracking (#146 — whether the shims' `qwen` wrapper journals
+# Qwen Code sessions so they are revived like claude's; off by default, since
+# on it changes what typing `qwen` runs: see crr.core.agents)
+CONFIG_DEFAULTS_VERSION = 42
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -327,6 +330,14 @@ DEFAULTS: dict[str, Any] = {
     # from Claude Code's mobile Remote Control. False disables it
     # everywhere at once (reviver.py + all three shims ask this key).
     "remote_control": True,
+    # (#146) Whether the shims' `qwen` wrapper journals Qwen Code sessions,
+    # so a qwen whose terminal dies is revived in tmux like a claude. Off by
+    # default, and deliberately: on, typing `qwen` in a shimmed shell runs
+    # `qwen --session-id <uuid>` (an id crr chose, which is how crr knows
+    # which conversation to resume), and nothing about that has been
+    # measured against a running Qwen Code. Off, the wrapper runs `qwen`
+    # exactly as typed. Sessions already journaled stay tracked either way.
+    "qwen_tracking": False,
     # context-pressure badge (Slice A, F2; audit P5): fraction of a model's
     # context window at which a session is "tight" vs. expected to compact
     # on revive. Every window in MODEL_CONTEXT_WINDOWS is confirmed against
@@ -710,6 +721,8 @@ APPLY_RULES: dict[str, str] = {
     # config.toml baseline of the same keys is read once by `crr web`, but
     # `crr config set` never writes it.
     "remote_control_autokick": "live",
+    # Asked by the shim's `qwen` wrapper on every launch, through a fresh crr.
+    "qwen_tracking": "live",
     "tunnel_provider": "live",
     "cloudflare_tunnel_name": "live",
     "cloudflare_hostname": "live",

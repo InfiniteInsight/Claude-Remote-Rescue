@@ -28,7 +28,7 @@ import unicodedata
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, NamedTuple
 
-from crr.core import contracts
+from crr.core import agents, contracts
 from crr.core.journal import JournalStore
 from crr.core.ports import PaneIO
 
@@ -114,6 +114,11 @@ class Target(NamedTuple):
     session_id: str | None
     tmux_session: str | None
     tracked: bool | None = True
+    #: Which coding agent holds the conversation (``contracts.AGENT_KINDS``);
+    #: "claude" where the entry does not say or could not be read. A pane is
+    #: read and typed into the same way for any of them; only the transcript
+    #: reader is Claude Code's.
+    agent: str = "claude"
 
 
 def resolve(store: JournalStore, tmux: PaneIO, pid: int) -> Target:
@@ -131,27 +136,29 @@ def resolve(store: JournalStore, tmux: PaneIO, pid: int) -> Target:
         return Target(UNKNOWN, f"the journal entry for session {pid} could not be read",
                       None, None, tracked=None)
     sid = (entry.get("claude") or {}).get("session_id")
+    kind = agents.kind_of(entry)
     name = entry.get("tmux_session")
     if not name:
         return Target(
             NOT_IN_TMUX,
             f"session {pid} runs in a terminal tab, not in a tmux session crr holds, "
             "so the dashboard cannot show or drive its terminal",
-            sid, None,
+            sid, None, agent=kind,
         )
     if not own_session_name(name):
         return Target(
             NOT_IN_TMUX,
             f"session {pid} records a tmux session crr did not name; "
             "the dashboard will not read or type into it",
-            sid, None,
+            sid, None, agent=kind,
         )
     live = tmux.list_sessions()
     if live is None:
-        return Target(UNKNOWN, "cannot determine tmux state — is tmux responding?", sid, name)
+        return Target(UNKNOWN, "cannot determine tmux state — is tmux responding?", sid, name,
+                      agent=kind)
     if name not in live:
-        return Target(GONE, f"tmux session {name} has ended", sid, name)
-    return Target(OK, "", sid, name)
+        return Target(GONE, f"tmux session {name} has ended", sid, name, agent=kind)
+    return Target(OK, "", sid, name, agent=kind)
 
 
 def _clip(text: str, max_chars: int) -> tuple[str, bool]:
