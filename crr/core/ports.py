@@ -262,6 +262,51 @@ class TmuxSpawner(Protocol):
         ...
 
 
+class PaneSnapshot(NamedTuple):
+    """What a PaneIO read of one tmux pane returned: its text as plain
+    characters (no colours, no cursor addressing) and its size in cells.
+    ``cols``/``rows`` are None when tmux did not report them; the text is
+    still the pane's."""
+
+    text: str
+    cols: int | None
+    rows: int | None
+
+
+class PaneIO(Protocol):
+    """Read a tmux session's pane and type into it (the dashboard's Terminal
+    and Chat views). A separate port from ``TmuxSpawner`` on purpose: code
+    that only revives sessions gets no way to type into one.
+
+    Every method addresses a session by its EXACT name (never a prefix), and
+    none raises. The caller passes only a name crr journaled itself and has
+    just confirmed live through ``list_sessions``; nothing a client sent is
+    ever a tmux target.
+    """
+
+    def list_sessions(self) -> set[str] | None:
+        """As ``TmuxSpawner.list_sessions``: None is "could not tell"."""
+        ...
+
+    def read_pane(self, name: str, scrollback_lines: int) -> PaneSnapshot | None:
+        """The pane's visible screen plus up to ``scrollback_lines`` of
+        history above it, or None when it could not be read."""
+        ...
+
+    def type_text(self, name: str, text: str, *, bracketed: bool) -> bool:
+        """Put ``text`` into the pane LITERALLY: no word of it is read as a
+        key name, an option or a command. ``bracketed`` pastes it as one
+        bracketed paste (when the program in the pane asked for that), so a
+        newline inside it is text rather than a submit. True only when tmux
+        accepted it."""
+        ...
+
+    def press_key(self, name: str, key: str) -> bool:
+        """Press one key, named as tmux names it (``crr.core.pane.KEYS``
+        holds the only names crr sends). True only when tmux accepted it."""
+        ...
+
+
 class TabSpawnTimeout(Exception):
     """The spawn command did not finish in time — NOT proof no tab opened.
 

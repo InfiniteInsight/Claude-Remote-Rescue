@@ -1,4 +1,4 @@
-"""tmux adapter (implements crr.core.ports.TmuxSpawner).
+"""tmux adapter (implements crr.core.ports.TmuxSpawner and PaneIO).
 
 Thin subprocess wrapper. The command *shapes* are pure builders so they
 can be unit-tested without a running tmux; the one method that needs a
@@ -9,14 +9,23 @@ gated on tmux being installed.
 the target directly instead of wrapping it in the login shell, which would
 re-source the shim and double-register the session ([lesson: word-form
 exec]).
+
+The PaneIO half (``read_pane`` / ``type_text`` / ``press_key``) is what the
+dashboard's Terminal and Chat views use. It addresses a session by its exact
+name and never puts typed text in an argv; see the builders below.
 """
 
 from __future__ import annotations
 
 import os
+import re
+import secrets
 import shutil
 import subprocess
 from typing import Sequence
+
+from crr.core import pane
+from crr.core.ports import PaneSnapshot
 
 
 def _list_sessions_cmd() -> list[str]:
@@ -68,6 +77,76 @@ def _capture_pane_cmd(name: str) -> list[str]:
 
 def _send_keys_cmd(name: str, text: str) -> list[str]:
     return ["tmux", "send-keys", "-t", name, text, "Enter"]
+
+
+# --- reading a pane and typing into it (crr.core.ports.PaneIO) -------------
+#
+# These address a session through ``_exact_target``, never by bare name: tmux
+# resolves a bare ``-t NAME`` by prefix and then by fnmatch, so ``crr-8a1b``
+# would reach ``crr-8a1b2c3d-...`` and a legacy ``crr-<sid8>`` name would
+# reach the full-id session that shares its first eight characters. Fine for
+# a tab a person opens by hand; not for keystrokes.
+
+# Letters, digits, "_" and "-", not starting with "-". Everything tmux gives
+# a meaning inside a target (":" and "." separate session, window and pane;
+# "=", "$", "@", "%", "{", "~", "+" and "!" select by id or position; "*",
+# "?" and "[" are patterns) is outside it, and so is ";", which tmux reads
+# as the end of one command and the start of the next.
+_TARGET_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
+
+# The tmux key names crr may send. The allowlist itself is core's; this is
+# its image, checked again here so no other caller can reach send-keys with
+# a word tmux would take as a flag or a different key.
+_SENDABLE_KEYS = frozenset(pane.KEYS.values())
+
+_BUFFER_PREFIX = "crr-in-"
+
+
+def _exact_target(name: str) -> str:
+    """``=NAME:`` — the session called exactly ``name``, its active pane.
+
+    Raises ValueError for anything but a plain session name, so a name can
+    never carry a window, a pane, a pattern or a second command.
+    """
+    if not isinstance(name, str) or not _TARGET_NAME_RE.fullmatch(name):
+        raise ValueError(f"not a plain tmux session name: {name!r}")
+    return f"={name}:"
+
+
+def _read_pane_cmd(name: str, scrollback_lines: int) -> list[str]:
+    # One tmux invocation: the size on the first line, then the text. -J
+    # joins wrapped lines (see _capture_pane_cmd). No -e: plain characters,
+    # no escape sequences. -S -N starts N lines up in the history.
+    target = _exact_target(name)
+    cmd = ["tmux", "display-message", "-p", "-t", target, "#{pane_width} #{pane_height}",
+           ";", "capture-pane", "-p", "-J", "-t", target]
+    if scrollback_lines > 0:
+        cmd += ["-S", f"-{int(scrollback_lines)}"]
+    return cmd
+
+
+def _load_buffer_cmd(buffer: str) -> list[str]:
+    # "-" reads the buffer's content from stdin. The typed text is never an
+    # argv word: tmux cannot read it as a key name or an option, it does not
+    # show in `ps`, and it is not limited by the size of one argument.
+    return ["tmux", "load-buffer", "-b", buffer, "-"]
+
+
+def _paste_buffer_cmd(name: str, buffer: str, *, bracketed: bool) -> list[str]:
+    # -d deletes the buffer once pasted. -p sends it as a bracketed paste if
+    # the program in the pane asked for bracketed paste, with each newline
+    # sent as CR the way a terminal pastes. -r (single-line text) sends the
+    # bytes exactly as they are.
+    return ["tmux", "paste-buffer", "-d", "-p" if bracketed else "-r",
+            "-b", buffer, "-t", _exact_target(name)]
+
+
+def _delete_buffer_cmd(buffer: str) -> list[str]:
+    return ["tmux", "delete-buffer", "-b", buffer]
+
+
+def _press_key_cmd(name: str, key: str) -> list[str]:
+    return ["tmux", "send-keys", "-t", _exact_target(name), key]
 
 
 def _parse_sessions(stdout: str) -> set[str]:
@@ -269,3 +348,72 @@ class RealTmux:
             )
         except (subprocess.TimeoutExpired, OSError):
             pass
+
+    # --- PaneIO: the dashboard's Terminal and Chat views -------------------
+
+    def _ran_ok(self, cmd: list[str], *, input: bytes | None = None) -> bool:
+        """Run one tmux command; True only on exit 0. Never raises."""
+        try:
+            result = subprocess.run(cmd, capture_output=True, timeout=self._timeout,
+                                    input=input)
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+        return result.returncode == 0
+
+    def read_pane(self, name: str, scrollback_lines: int) -> PaneSnapshot | None:
+        """``name``'s pane as plain text, with its size, or None.
+
+        None covers a session that is not there, a timeout and a tmux that
+        cannot run alike: the caller has already asked ``list_sessions``
+        whether the session is live, so a failure here is "could not read",
+        never a statement that it is gone.
+        """
+        try:
+            cmd = _read_pane_cmd(name, scrollback_lines)
+        except ValueError:
+            return None
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    errors="replace", timeout=self._timeout)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if result.returncode != 0:
+            return None
+        size, _, text = result.stdout.partition("\n")
+        cols = rows = None
+        parts = size.split()
+        if len(parts) == 2 and all(p.isdigit() for p in parts):
+            cols, rows = int(parts[0]), int(parts[1])
+        return PaneSnapshot(text=text, cols=cols, rows=rows)
+
+    def type_text(self, name: str, text: str, *, bracketed: bool) -> bool:
+        """Paste ``text`` into ``name``'s pane literally, through a one-use
+        tmux buffer filled from stdin. True only when tmux accepted both
+        steps; a failed paste deletes the buffer, so the text is not left
+        in tmux's buffer list.
+        """
+        if not isinstance(text, str) or not text:
+            return False
+        try:
+            data = text.encode("utf-8")
+            buffer = _BUFFER_PREFIX + secrets.token_hex(16)
+            paste = _paste_buffer_cmd(name, buffer, bracketed=bracketed)
+        except ValueError:      # a bad name, or text UTF-8 cannot carry
+            return False
+        if not self._ran_ok(_load_buffer_cmd(buffer), input=data):
+            return False
+        if self._ran_ok(paste):
+            return True
+        self._ran_ok(_delete_buffer_cmd(buffer))
+        return False
+
+    def press_key(self, name: str, key: str) -> bool:
+        """Press ``key`` (a tmux key name from ``pane.KEYS``) in ``name``'s
+        pane. Any other word is refused here, before tmux runs."""
+        if not isinstance(key, str) or key not in _SENDABLE_KEYS:
+            return False
+        try:
+            cmd = _press_key_cmd(name, key)
+        except ValueError:
+            return False
+        return self._ran_ok(cmd)
