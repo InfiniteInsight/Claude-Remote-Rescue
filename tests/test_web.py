@@ -1154,10 +1154,13 @@ def test_page_offers_take_over_on_an_adopted_running_session():
     assert "if (run) { run(b); }" in page
 
 
-def test_page_version_is_84():
-    """v84: Disable login asks for the passphrase in an in-page dialog, not
+def test_page_version_is_85():
+    """v85: the "Reauth in progress" badge reopens the reauth modal at its
+    sign-in step, so a reload or a Cancel in the middle of a reauth is no
+    longer a dead end (#95).
+    (v84: Disable login asks for the passphrase in an in-page dialog, not
     window.prompt, which Electron does not implement: inside the tray app
-    the action silently did nothing (#186).
+    the action silently did nothing (#186).)
     (v83: the folder picker's trust warning explains that a git repository
     needs its own trust, even inside a folder that is already trusted.)
     (v82: a "+ New session" header button and its folder picker, which
@@ -1270,7 +1273,7 @@ def test_page_version_is_84():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 84
+    assert web.PAGE_VERSION == 85
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
@@ -3323,3 +3326,77 @@ def test_page_enter_in_the_passphrase_field_submits_the_dialog():
         r'"loginDisablePass"\)\.addEventListener\("keydown", function \(e\) \{\s*'
         r'if \(e\.key === "Enter"\) \{ e\.preventDefault\(\); submitDisableLogin\(\); \}',
         script)
+
+
+# --------------------------------------------------------------------------
+# The "Reauth in progress" badge reopens the sign-in step (#95)
+# --------------------------------------------------------------------------
+
+def _auth_badge_script(page):
+    start = page.index("function renderAuthBadge(data)")
+    return page[start:page.index("function formatDuration(", start)]
+
+
+def _reauth_in_progress_branch(page):
+    script = _auth_badge_script(page)
+    return script[script.index("  if (url) {"):script.index("  if (state === 'expiring')")]
+
+
+def test_reauth_in_progress_badge_reopens_the_sign_in_step():
+    # (#95) A reload in the middle of a reauth, or a tap on Cancel, closed
+    # the modal for good: the badge said a reauth was in progress and gave
+    # no way back to the link and the code box.
+    page = web.render_page()
+    branch = _reauth_in_progress_branch(page)
+    assert "badge.onclick = function () { reopenReauth(url); };" in branch
+    reopen = page[page.index("function reopenReauth(url)"):]
+    reopen = reopen[:reopen.index("\n}\n")]
+    assert "showReauthStep(url);" in reopen
+    assert "getElementById('reauthModal').style.display = 'flex'" in reopen
+    assert "getElementById('reauthCodeInput').focus()" in reopen
+    # Submit is left disabled once a code has been sent; coming back on
+    # purpose has to allow sending another.
+    assert "getElementById('reauthSubmitBtn').disabled = false" in reopen
+
+
+def test_reauth_in_progress_badge_shows_that_it_can_be_pressed():
+    # A phone has no hover: the badge carries a real button, which also
+    # makes it reachable by keyboard. Its click bubbles to the badge.
+    page = web.render_page()
+    branch = _reauth_in_progress_branch(page)
+    assert "badge.appendChild(authBadgeButton('Continue'));" in branch
+    assert "badge.title = " in branch
+    css = page[page.index(".auth-reauth {"):]
+    assert "cursor: pointer" in css[:css.index("}")]
+
+
+def test_reauth_sign_in_step_is_written_as_text_in_one_place():
+    # The URL is scraped from a terminal pane: text and an href attribute,
+    # never markup. The poll and the badge fill the modal the same way.
+    page = web.render_page()
+    step = page[page.index("function showReauthStep(url)"):]
+    step = step[:step.index("\n}\n")]
+    assert "a.textContent = url;" in step
+    assert "a.setAttribute('href', url);" in step
+    assert "getElementById('reauthCodeSection').style.display = 'block'" in step
+    assert "innerHTML" not in step
+    branch = _reauth_in_progress_branch(page)
+    assert "showReauthStep(url);" in branch
+    assert "innerHTML" not in branch
+
+
+def test_auth_badge_click_handler_does_not_outlive_the_reauth_state():
+    # One <span> is reused for every auth state. A handler left on it would
+    # reopen a finished sign-in from the "Login expired" badge.
+    script = _auth_badge_script(web.render_page())
+    reset = script[:script.index("  if (state === 'valid') {")]
+    assert "badge.onclick = null;" in reset
+    assert "badge.removeAttribute('title');" in reset
+
+
+def test_reauth_button_still_starts_a_reauth():
+    page = web.render_page()
+    fn = page[page.index("function reauthButton()"):]
+    fn = fn[:fn.index("\n}\n")]
+    assert "authBadgeButton('Reauth')" in fn
+    assert "btn.onclick = startReauth;" in fn

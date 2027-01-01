@@ -174,7 +174,8 @@
   .auth-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 4px; font-size: 0.85em; }
   .auth-expiring { background: #92400e; color: #fbbf24; }
   .auth-expired { background: #991b1b; color: #fca5a5; }
-  .auth-reauth { background: #78350f; color: #fbbf24; }
+  /* Pressing it anywhere reopens the sign-in step (#95). */
+  .auth-reauth { background: #78350f; color: #fbbf24; cursor: pointer; }
   /* "Could not tell" — deliberately NOT red. It is not a confirmed
      expiry, and dressing it as one would be the mirror of the bug this
      state exists to fix (drawing it as nothing at all). Muted, present,
@@ -1541,6 +1542,12 @@ function renderAuthBadge(data) {
   var url = data.auth_reauth_url;
   var source = data.auth_source;
 
+  // One <span> serves every state below, so what the reauth-in-progress
+  // state puts on it (#95) is taken off before anything is drawn: left in
+  // place, a press on "Login expired" would reopen a finished sign-in.
+  badge.onclick = null;
+  badge.removeAttribute('title');
+
   // `unknown` used to be handled HERE, alongside `valid` — same blank
   // badge, same early return. That is the bug: on any host that keeps no
   // credentials file (macOS login Keychain, a relocated
@@ -1553,7 +1560,6 @@ function renderAuthBadge(data) {
   if (state === 'valid') {
     badge.textContent = '';
     badge.className = '';
-    badge.removeAttribute('title');
     // Auto-close reauth modal if auth just became valid
     var modal = document.getElementById('reauthModal');
     if (modal && modal.style.display === 'flex') {
@@ -1565,15 +1571,20 @@ function renderAuthBadge(data) {
 
   if (url) {
     badge.className = 'auth-badge auth-reauth';
-    badge.textContent = 'Reauth in progress…';
+    // (#95) The way back to the sign-in step. A reload in the middle of a
+    // reauth, a tap on Cancel, or a reauth started from another device all
+    // leave the modal closed while claude is still waiting for its code.
+    // The button is there to be seen and to be reachable by keyboard; it
+    // has no handler of its own, its click bubbles to the badge.
+    badge.textContent = '';
+    badge.appendChild(document.createTextNode('Reauth in progress… '));
+    badge.appendChild(authBadgeButton('Continue'));
+    badge.title = 'A sign-in is waiting for its code. Press to show the link and the code box again.';
+    badge.onclick = function () { reopenReauth(url); };
     // Populate modal with URL from poll (non-blocking flow)
     var modal = document.getElementById('reauthModal');
     if (modal && modal.style.display === 'flex') {
-      document.getElementById('reauthStatus').textContent = 'Open this link to sign in:';
-      var a = document.getElementById('reauthUrl');
-      a.textContent = url;
-      a.setAttribute('href', url);
-      document.getElementById('reauthCodeSection').style.display = 'block';
+      showReauthStep(url);
     }
     return;
   }
@@ -1615,12 +1626,40 @@ function renderAuthBadge(data) {
   }
 }
 
-function reauthButton() {
+function authBadgeButton(label) {
   var btn = document.createElement('button');
-  btn.textContent = 'Reauth';
-  btn.onclick = startReauth;
+  btn.type = 'button';
+  btn.textContent = label;
   btn.style.cssText = 'margin-left:6px; padding:2px 8px; border-radius:3px; border:1px solid currentColor; background:transparent; color:inherit; cursor:pointer;';
   return btn;
+}
+
+function reauthButton() {
+  var btn = authBadgeButton('Reauth');
+  btn.onclick = startReauth;
+  return btn;
+}
+
+// The sign-in step of the reauth modal: the link to open and the box for
+// the code it hands back. The URL was read off a terminal pane, so it is
+// written as text and as an href, never as markup.
+function showReauthStep(url) {
+  document.getElementById('reauthStatus').textContent = 'Open this link to sign in:';
+  var a = document.getElementById('reauthUrl');
+  a.textContent = url;
+  a.setAttribute('href', url);
+  document.getElementById('reauthCodeSection').style.display = 'block';
+}
+
+// (#95) Bring the sign-in step back for a reauth that is already running.
+// Nothing is posted: this only shows what the server is still waiting on.
+function reopenReauth(url) {
+  showReauthStep(url);
+  // A code that was already sent leaves Submit disabled. Whoever comes back
+  // here on purpose may need to send another (a mistyped code).
+  document.getElementById('reauthSubmitBtn').disabled = false;
+  document.getElementById('reauthModal').style.display = 'flex';
+  document.getElementById('reauthCodeInput').focus();
 }
 
 function formatDuration(seconds) {

@@ -306,6 +306,13 @@ No tag or release has been cut yet. This section describes everything on
   that it could not tell which port the dashboard is running on. The
   dashboard's own tunnel controls (Start, the status in Settings, the
   "Add a device" QR) use the port that dashboard process is serving on.
+- **A reauth you left can be picked up again (#95).** While a sign-in
+  started from the dashboard is waiting for its code, the header badge reads
+  "Reauth in progress…". It did nothing when pressed, so reloading the page,
+  pressing Cancel, or opening the dashboard on another device left no way
+  back to the link and the code box. The badge now carries a **Continue**
+  button, and pressing it (or the badge) reopens that step. It starts
+  nothing new: it only shows what the host is still waiting for (page v85).
 - **Disable login works in the tray app (#186).** The dashboard asked for
   the passphrase with `window.prompt()`, which Electron does not implement:
   it returns nothing and shows no dialog, so in the tray app's Sessions tab
