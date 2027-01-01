@@ -263,6 +263,29 @@ Work described here is on branch `claude/crr-expired-login-mobile-r23of2`.
 - **Not verified, and cannot be here:** anything in real Electron or on
   Windows. `tray/OPERATOR-VERIFY.md` has checks 37-57 for the new tabs.
 
+## D15. Two new `crr doctor` lines (#169, #179)
+
+- **`revival claude` (#169): judge the loaded unit or the unit file?**
+  Picked the file, because a revival reads `Environment=PATH` back from
+  the file on every spawn, so the file is what acts. Covers systemd and
+  launchd. A symlink to the same binary is not a mismatch.
+- **No `claude` on the revival PATH:** a warning, since the revived
+  session is known to exit at once. **No `claude` in your own shell:**
+  unknown, and the reinstall command is withheld, because reinstalling
+  from that shell would bake in a PATH with no claude.
+- **`autokick coverage` (#179): what is "most"?** Picked more than half of
+  the live sessions reading Remote Control `unknown`. It is a named
+  constant (`reachability.BLIND_WARN_FRACTION`), not yet a setting. One
+  live session reading unknown also warns.
+- **With `remote_control_watch` off** the line reads `[ok]` with words and
+  reads nothing. You may prefer it to read unknown.
+- **The `ps` truncation in #179 was only partly as described.** Here, `ps`
+  under a pipe is cut at 80 columns only when `COLUMNS=80` is set. Fixed
+  with `-ww` either way. The same cut could lose a `--resume <sid>` past
+  column 80, which the issue did not mention.
+- **Not verified:** a real systemd host, macOS `ps`, or a real Claude
+  Code's state files.
+
 ---
 
 ## Issues that look done (for the owner to close)
@@ -279,6 +302,7 @@ Will close when pull request #209 merges (`Closes #N` in its body):
 - **#101** archive-revived sessions (the leftover described in D8).
 - **#182**, **#181**, **#85**, **#80** CLI fixes.
 - **#186**, **#95**, **#94**, **#93** dashboard fixes.
+- **#169**, **#179** doctor checks.
 
 Left open on purpose, for the owner to decide:
 
