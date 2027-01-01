@@ -286,6 +286,59 @@ Work described here is on branch `claude/crr-expired-login-mobile-r23of2`.
 - **Not verified:** a real systemd host, macOS `ps`, or a real Claude
   Code's state files.
 
+## D16. Is claude really running? (#160, #103)
+
+- **Question (#103):** Store claude's process id in the journal, as the
+  issue proposes?
+- **Options:** (a) the shim passes it; (b) Python back-fills it; (c) ask
+  live instead of storing anything.
+- **Picked:** (c). All three shims run claude in the foreground, where the
+  shell does not expose its pid. More to the point, a dead pid cannot tell
+  a clean exit from a crash, so "confirmed dead" could never skip a
+  revival anyway. Only "alive" is useful, and #160 answers that live. The
+  journal format is unchanged. I would close #103 as resolved by #160.
+- **#160:** the watchdog now also reads Claude Code's own per-process
+  state files, so a plain `claude`, a `--continue`, or an in-session
+  `/resume` is seen and not started twice. A state file counts only when
+  its process is confirmed to be the one that wrote it (process start
+  time on Linux; command name elsewhere). Anything unconfirmed still
+  revives, as before.
+- **Question:** May Take over kill a process found only through a state
+  file?
+- **Picked:** no. Take over still finds its target by command line only,
+  because it is a kill path that could not be checked against a real
+  Claude Code. The card no longer offers Take over for such a session,
+  and the refusal says to exit it in its own terminal. You may want this
+  extended once it has been tried on a real host.
+- **Not verified:** against a real Claude Code, or on macOS (where the
+  start-time check is not available and the command check is used).
+
+## D17. Watchdog PATH and version stamps (#191, #46)
+
+- **Where the Scheduled Task's PATH lives (#191):** options were the
+  task's command line or a file in the state dir. Picked the file
+  (`revive_task_path.json`). The task command line has a short length
+  limit and a PATH entry with a space would have to survive two layers of
+  quoting. The task itself is unchanged, so an older install keeps
+  working and `crr doctor` tells you to reinstall.
+- **Plist stamp (#46):** an XML comment, not a key, so launchd never sees
+  it. **Task stamp:** written to the task's Description in a separate
+  step after the create commands, so the Windows-verified create commands
+  stay untouched. If stamping fails the install still succeeds and says
+  so.
+- **`crr doctor` gains `revival PATH` and `install stamp` lines.** A stamp
+  from another crr version reads unknown, not a warning. Expect
+  `[unkn] install stamp` after any config-defaults bump until you
+  reinstall; say if you would rather it stay quiet.
+- **Test isolation:** the shared test setup now stubs the task PATH store,
+  because several existing `crr schtasks` tests would otherwise have
+  written to a developer's real state dir.
+- **Not verified, and cannot be here:** on Windows or macOS. The manual
+  checks are `tray/OPERATOR-VERIFY.md` section K (checks 58-62) and a new
+  step in `docs/TESTING-macos.md`.
+- **Left undone:** the dashboard run by a Scheduled Task still finds
+  `claude` for its login check on wsl.exe's own PATH.
+
 ---
 
 ## Issues that look done (for the owner to close)
@@ -303,6 +356,9 @@ Will close when pull request #209 merges (`Closes #N` in its body):
 - **#182**, **#181**, **#85**, **#80** CLI fixes.
 - **#186**, **#95**, **#94**, **#93** dashboard fixes.
 - **#169**, **#179** doctor checks.
+- **#160** running conversations not named on the command line, and
+  **#103** (resolved by #160; see D16).
+- **#191**, **#46** watchdog PATH and version stamps.
 
 Left open on purpose, for the owner to decide:
 
