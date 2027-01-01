@@ -5330,6 +5330,9 @@ def make_web_handler(
     dirs_provider: Callable[[str, bool], dict] | None = None,
     new_session_provider: Callable[[str], tuple[bool, str, bool]] | None = None,
     pane_provider: Callable[[int], dict] | None = None,
+    pane_input_provider: (
+        Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
+    ) = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode_fn: Callable[[], bool] | None = None,
@@ -5410,6 +5413,7 @@ def make_web_handler(
                 dirs_provider=dirs_provider,
                 new_session_provider=new_session_provider,
                 pane_provider=pane_provider,
+                pane_input_provider=pane_input_provider,
                 auth_enabled=auth_enabled and auth_check is not None,
                 auth_check=auth_check,
                 # web.handle_request's gate checks auth_enabled first (elif
@@ -6412,8 +6416,36 @@ def _cmd_web(args: argparse.Namespace) -> int:
             **_session_input_flags(),
         )
 
+    # One input at a time, so a "text then Enter" from one request is never
+    # interleaved with another request's keys. In-process only, and held
+    # across the pause between the text and the key; it guards no file, so
+    # it is not mutation_lock and never stalls the revive timer.
+    _pane_input_lock = threading.Lock()
+
+    def _session_input_log(line: str) -> None:
+        # The service log (stderr -> journald / the launchd log). pane.send
+        # builds the line: time, pid, sid8, the text's LENGTH or the key's
+        # name. Never the text.
+        print(f"crr web: {line}", file=sys.stderr, flush=True)
+
+    def pane_input_provider(pid: int, text: str | None, key: str | None,
+                            sid: str | None) -> tuple[bool, str]:
+        # web.handle_request has already required an authenticated request
+        # on a dashboard whose login is enabled. pane.send checks the login
+        # store again (`login_enabled` below is re-read now), then the
+        # config switch, the text, the key and the target, before it types.
+        with _pane_input_lock:
+            res = pane.send(
+                store, tmux_spawner, pid, text=text, key=key, expect_sid=sid,
+                key_delay_seconds=config.get("session_input_key_delay_seconds"),
+                sleep=time.sleep, log=_session_input_log, now=_now(),
+                **_session_input_flags(),
+            )
+        return res.ok, res.message
+
     # `session_view = false` removes the whole surface: with no provider the
-    # reads are a 404 and the input a 503.
+    # reads are a 404 and the input a 503. Typing is not offered into a
+    # session the dashboard may not show.
     session_view_on = config.get("session_view")
 
     def recall_provider(query: str, sid: str | None) -> dict:
@@ -6473,6 +6505,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         dirs_provider=dirs_provider if new_session_on else None,
         new_session_provider=new_session_provider if new_session_on else None,
         pane_provider=pane_provider if session_view_on else None,
+        pane_input_provider=pane_input_provider if session_view_on else None,
         # Fail-closed on a corrupt store (spec 2026-08-26 revision): the
         # gate must activate even though `login_enabled()` itself stays
         # False on corrupt (see dashboard_auth.DashboardAuthStore._read).

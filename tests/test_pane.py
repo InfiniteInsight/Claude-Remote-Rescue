@@ -306,3 +306,275 @@ def test_read_of_a_shell_with_no_conversation_has_a_null_session_id(tmp_path):
     out = _read(_store(tmp_path, claude=False), FakeTmux())
     contracts.validate_pane_payload(out)
     assert out["session_id"] is None and out["state"] == "ok"
+
+
+# --- check_text ---------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "hello", "Enter", "C-c", "two\nlines", "tab\there", "ünï 日本語 🙂", "e\u0301",
+    "zero\u200dwidth joiner", "$(id); rm -rf ~ `x` 'q' \"d\" -flag", "x" * 100,
+    "\n", " ",
+])
+def test_check_text_accepts_ordinary_text_newlines_and_tabs(text):
+    assert pane.check_text(text, 100) is None
+
+
+@pytest.mark.parametrize("text", [
+    "esc\x1b[201~", "\x1b", "bell\x07", "nul\x00", "cr\r", "crlf\r\n", "backspace\x08",
+    "ctrl-c\x03", "ctrl-d\x04", "ctrl-z\x1a", "del\x7f", "vt\x0b", "ff\x0c",
+    "c1 csi \x9b", "c1 \x80", "c1 \x9f", "lone \ud800 surrogate", "\udfff",
+])
+def test_check_text_refuses_control_characters(text):
+    # ESC would let text close a bracketed paste early; the C0 controls are
+    # keys (Ctrl-C, Ctrl-D...), and keys come from the allowlist, not text.
+    problem = pane.check_text(text, 100)
+    assert problem is not None and "control character" in problem
+    assert text not in problem               # the refusal never echoes the text
+
+
+def test_check_text_refuses_text_over_the_cap_and_names_the_limit():
+    assert pane.check_text("x" * 100, 100) is None
+    problem = pane.check_text("x" * 101, 100)
+    assert "101" in problem and "100" in problem and "session_input_max_chars" in problem
+
+
+def test_check_text_counts_characters_not_bytes():
+    assert pane.check_text("🙂" * 100, 100) is None
+
+
+def test_check_text_without_a_cap_checks_everything_but_the_length():
+    assert pane.check_text("x" * 10**6, None) is None
+    assert pane.check_text("\x1b", None) is not None
+
+
+@pytest.mark.parametrize("text", ["", None, 5, ["x"], b"bytes", {"t": 1}, True])
+def test_check_text_refuses_anything_but_a_non_empty_string(text):
+    assert pane.check_text(text, 100) is not None
+
+
+# --- send: the gates -----------------------------------------------------------
+
+class Log(list):
+    def __call__(self, line):
+        self.append(line)
+
+
+def _send(store, tmux, pid=_PID, log=None, sleeps=None, **kw):
+    kw.setdefault("input_enabled", True)
+    kw.setdefault("login_enabled", True)
+    kw.setdefault("input_max_chars", 10000)
+    kw.setdefault("key_delay_seconds", 0.3)
+    kw.setdefault("now", _NOW)
+    return pane.send(store, tmux, pid, log=log if log is not None else Log(),
+                     sleep=(sleeps if sleeps is not None else []).append, **kw)
+
+
+def _refused(res, tmux, log):
+    assert res.ok is False and res.message
+    assert tmux.touched_a_pane() == [], "a refused input reached tmux"
+    assert log == [], "a refused input was logged as accepted"
+    return res.message
+
+
+def test_send_text_types_it_literally_into_the_journaled_session(tmp_path):
+    tmux, log = FakeTmux(), Log()
+    res = _send(_store(tmp_path), tmux, text="press Enter then C-c", log=log)
+    assert res.ok is True
+    assert tmux.touched_a_pane() == [("type_text", _NAME, "press Enter then C-c", False)]
+
+
+def test_send_multi_line_text_is_pasted_bracketed(tmp_path):
+    tmux = FakeTmux()
+    assert _send(_store(tmp_path), tmux, text="one\ntwo").ok
+    assert tmux.touched_a_pane() == [("type_text", _NAME, "one\ntwo", True)]
+
+
+@pytest.mark.parametrize("name, tmux_name", list(pane.KEYS.items()))
+def test_send_key_presses_the_tmux_key_the_allowlist_maps_to(tmp_path, name, tmux_name):
+    tmux = FakeTmux()
+    assert _send(_store(tmp_path), tmux, key=name).ok
+    assert tmux.touched_a_pane() == [("press_key", _NAME, tmux_name)]
+
+
+def test_send_text_and_key_types_then_pauses_then_presses(tmp_path):
+    tmux, sleeps = FakeTmux(), []
+    res = _send(_store(tmp_path), tmux, text="hello", key="Enter", sleeps=sleeps)
+    assert res.ok
+    assert tmux.touched_a_pane() == [("type_text", _NAME, "hello", False),
+                                     ("press_key", _NAME, "Enter")]
+    assert sleeps == [0.3]                  # the configured pause, between the two
+
+
+def test_send_key_alone_or_a_zero_delay_does_not_pause(tmp_path):
+    sleeps = []
+    assert _send(_store(tmp_path), FakeTmux(), key="Enter", sleeps=sleeps).ok
+    assert _send(_store(tmp_path), FakeTmux(), text="x", key="Enter", sleeps=sleeps,
+                 key_delay_seconds=0.0).ok
+    assert sleeps == []
+
+
+def test_send_refused_when_the_login_is_not_enabled(tmp_path):
+    tmux, log = FakeTmux(), Log()
+    for kw in (dict(text="hi"), dict(key="Enter"), dict(text="hi", key="Enter")):
+        message = _refused(_send(_store(tmp_path), tmux, log=log, login_enabled=False, **kw),
+                           tmux, log)
+        assert "login" in message.lower() and "Settings" in message
+    assert tmux.calls == []                 # not even asked whether it is live
+
+
+def test_send_refused_when_session_input_is_off(tmp_path):
+    tmux, log = FakeTmux(), Log()
+    message = _refused(_send(_store(tmp_path), tmux, log=log, input_enabled=False, text="hi"),
+                       tmux, log)
+    assert "session_input" in message
+    assert tmux.calls == []
+
+
+def test_send_refused_for_a_pid_with_no_journal_entry(tmp_path):
+    tmux, log = FakeTmux(), Log()
+    message = _refused(_send(JournalStore(tmp_path), tmux, pid=999, log=log, text="hi"),
+                       tmux, log)
+    assert "999" in message
+
+
+def test_send_refused_for_an_entry_with_no_tmux_session(tmp_path):
+    tmux, log = FakeTmux(), Log()
+    _refused(_send(_store(tmp_path, tmux_session=None), tmux, log=log, text="hi"), tmux, log)
+    _refused(_send(_store(tmp_path, tmux_session=None), tmux, log=log, key="Enter"), tmux, log)
+
+
+@pytest.mark.parametrize("foreign", ["main", "crr-reauth", "crr-restored"])
+def test_send_refused_for_a_recorded_name_that_is_not_crrs_own(tmp_path, foreign):
+    tmux, log = FakeTmux(live={foreign, _NAME}), Log()
+    _refused(_send(_store(tmp_path, tmux_session=foreign), tmux, log=log, text="hi"), tmux, log)
+
+
+def test_send_refused_when_tmux_does_not_confirm_the_session_live(tmp_path):
+    tmux, log = FakeTmux(live={"crr-00000000"}), Log()
+    message = _refused(_send(_store(tmp_path), tmux, log=log, text="hi"), tmux, log)
+    assert "ended" in message
+
+
+def test_send_refused_when_tmux_state_is_unknown(tmp_path):
+    tmux, log = FakeTmux(live=None), Log()
+    message = _refused(_send(_store(tmp_path), tmux, log=log, text="hi", key="Enter"),
+                       tmux, log)
+    assert "tmux" in message
+
+
+def test_send_refused_when_the_journal_entry_is_unreadable(tmp_path):
+    store = JournalStore(tmp_path)
+    store.tabs_dir.mkdir(parents=True)
+    store.path_for(_PID).write_text("{not json")
+    tmux, log = FakeTmux(), Log()
+    _refused(_send(store, tmux, log=log, text="hi"), tmux, log)
+
+
+@pytest.mark.parametrize("key", [
+    "C-c", "BSpace", "BTab", "enter", "ENTER", "Enter ", "Ctrl-D", "C-d", "Ctrl-Z", "F1",
+    "PageUp", "-l", "-X", "kill-server", "Enter Enter", "Enter;kill-server", "", 5,
+    ["Enter"], {"Enter": 1}, True,
+])
+def test_send_refuses_a_key_outside_the_allowlist(tmp_path, key):
+    # Even tmux's own names for allowlisted keys (C-c, BSpace) are refused:
+    # a client's word is looked up, never passed through.
+    tmux, log = FakeTmux(), Log()
+    _refused(_send(_store(tmp_path), tmux, log=log, text="ok text", key=key), tmux, log)
+
+
+def test_send_refuses_over_long_text_and_control_characters(tmp_path):
+    tmux, log = FakeTmux(), Log()
+    store = _store(tmp_path)
+    _refused(_send(store, tmux, log=log, text="x" * 11, input_max_chars=10), tmux, log)
+    _refused(_send(store, tmux, log=log, text="a\x1bb"), tmux, log)
+    _refused(_send(store, tmux, log=log, text="a\x03"), tmux, log)
+    # A good key does not rescue bad text: nothing at all is sent.
+    _refused(_send(store, tmux, log=log, text="a\x03", key="Enter"), tmux, log)
+    assert tmux.calls == []
+
+
+def test_send_refuses_a_request_with_nothing_to_send(tmp_path):
+    tmux, log = FakeTmux(), Log()
+    _refused(_send(_store(tmp_path), tmux, log=log), tmux, log)
+
+
+def test_send_checks_the_session_id_the_client_expects(tmp_path):
+    # A pid's journal slot can come to hold a different conversation (a
+    # revival re-keys entries onto live pids). The client says which
+    # conversation it thinks it is typing into; a mismatch sends nothing.
+    store = _store(tmp_path)
+    tmux, log = FakeTmux(), Log()
+    other = "11111111-2222-4333-8444-555555555555"
+    message = _refused(_send(store, tmux, log=log, text="y", key="Enter", expect_sid=other),
+                       tmux, log)
+    assert "different conversation" in message
+    _refused(_send(store, tmux, log=log, text="y", expect_sid="crr-reauth"), tmux, log)
+    assert _send(store, tmux, text="y", expect_sid=_SID).ok
+    assert _send(store, tmux, text="y", expect_sid=_SID.upper()).ok
+
+
+def test_send_never_uses_the_expected_session_id_as_a_target(tmp_path):
+    # The journal records the legacy short name; the client states the full
+    # id. tmux is addressed by the journaled name, whatever the client said.
+    store = _store(tmp_path, tmux_session="crr-8a1b2c3d")
+    tmux = FakeTmux(live={"crr-8a1b2c3d", _NAME})
+    assert _send(store, tmux, text="hi", expect_sid=_SID).ok
+    assert tmux.touched_a_pane() == [("type_text", "crr-8a1b2c3d", "hi", False)]
+
+
+# --- send: failures after the gates --------------------------------------------
+
+def test_send_reports_a_text_tmux_did_not_accept_and_presses_no_key(tmp_path):
+    tmux = FakeTmux(type_ok=False)
+    res = _send(_store(tmp_path), tmux, text="hi", key="Enter")
+    assert res.ok is False and "text" in res.message
+    assert [c[0] for c in tmux.touched_a_pane()] == ["type_text"]
+
+
+def test_send_reports_a_key_tmux_did_not_accept_after_the_text_went_in(tmp_path):
+    tmux = FakeTmux(key_ok=False)
+    res = _send(_store(tmp_path), tmux, text="hi", key="Enter")
+    assert res.ok is False
+    assert "typed" in res.message and "Enter" in res.message
+
+
+# --- send: the log --------------------------------------------------------------
+
+def test_send_logs_one_line_per_accepted_input_and_never_the_text(tmp_path):
+    store, log = _store(tmp_path), Log()
+    secret = "my-api-key-hunter2"
+    _send(store, FakeTmux(), text=secret, log=log)
+    _send(store, FakeTmux(), key="Ctrl-C", log=log)
+    _send(store, FakeTmux(), text="a\nb", key="Enter", log=log)
+    assert log == [
+        f"session-input {_NOW} pid={_PID} sid=8a1b2c3d text len={len(secret)}",
+        f"session-input {_NOW} pid={_PID} sid=8a1b2c3d key=Ctrl-C",
+        f"session-input {_NOW} pid={_PID} sid=8a1b2c3d text len=3 key=Enter",
+    ]
+    assert not any(secret in line for line in log)
+
+
+def test_send_logs_before_it_types_and_adds_a_line_when_tmux_fails(tmp_path):
+    order = []
+
+    class OrderedTmux(FakeTmux):
+        def type_text(self, name, text, *, bracketed):
+            order.append("type")
+            return False
+
+    log = Log()
+    real_append = log.append
+    log.append = lambda line: (order.append("log"), real_append(line))
+    res = pane.send(_store(tmp_path), OrderedTmux(), _PID, text="hunter2",
+                    input_enabled=True, login_enabled=True, input_max_chars=100,
+                    key_delay_seconds=0.0, sleep=lambda s: None, log=log, now=_NOW)
+    assert res.ok is False
+    assert order == ["log", "type", "log"]
+    assert log[1] == f"session-input {_NOW} pid={_PID} sid=8a1b2c3d FAILED at text"
+    assert "hunter2" not in "".join(log)
+
+
+def test_send_logs_a_shell_with_no_conversation_without_a_sid(tmp_path):
+    log = Log()
+    assert _send(_store(tmp_path, claude=False), FakeTmux(), key="Enter", log=log).ok
+    assert log == [f"session-input {_NOW} pid={_PID} sid=- key=Enter"]

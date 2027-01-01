@@ -31,6 +31,7 @@ from crr.core import config as cfg
 from crr.core import contracts
 from crr.core import dashboard_auth
 from crr.core import new_session
+from crr.core import pane
 from crr.core import pwa
 
 # Bump this whenever crr/core/page.html changes: the served page compares it
@@ -344,6 +345,9 @@ def handle_request(
     dirs_provider: Callable[[str, bool], dict[str, Any]] | None = None,
     new_session_provider: Callable[[str], tuple[bool, str, bool]] | None = None,
     pane_provider: Callable[[int], dict[str, Any]] | None = None,
+    pane_input_provider: (
+        Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
+    ) = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode: bool = False,
@@ -382,6 +386,10 @@ def handle_request(
     # setup one — see cli.py's auth_enabled_fn/setup_mode_fn). Placed after
     # the host allowlist (that gate always wins) but before all routing, so
     # no branch below ever runs unauthenticated.
+    # True only once THIS request's session cookie has been checked against
+    # the enabled login, a few lines down. Typing into a session
+    # (/api/pane-input) requires it; no other state of the dashboard sets it.
+    authenticated = False
     if auth_enabled and auth_check is not None:
         # ENABLED (or CORRUPT, which is ENABLED with an auth_check that can
         # never succeed): every request except the exemptions above must
@@ -397,6 +405,7 @@ def handle_request(
                     page = dashboard_auth.login_page()
                     return _resp(200, "text/html; charset=utf-8", page.encode("utf-8"))
                 return _json(401, {"error": "unauthorized"})
+            authenticated = True
     elif setup_mode:
         # UNDECIDED: a fresh install (or one where the prompt was never
         # resolved) serves a blocking setup page instead of the dashboard —
@@ -770,6 +779,66 @@ def handle_request(
                 return _plain(503, "new sessions unavailable")
             ok, message, degraded = new_session_provider(cwd)
             return _json(200 if ok else 409, _action_result(ok, message, degraded))
+
+        if path == "/api/pane-input":
+            # Type into a tmux-held session's pane (crr.core.pane): the one
+            # route that puts keystrokes into a running claude. Same CSRF
+            # posture as /api/action (host allowlist already ran; JSON
+            # content-type gate; no CORS headers are ever emitted), plus a
+            # gate no other route has:
+            #
+            # THE DASHBOARD LOGIN MUST BE ENABLED, and this request must
+            # have passed its cookie check (`authenticated`, set by the auth
+            # gate above and nowhere else). A dashboard opened without a
+            # login — the setup prompt dismissed, or the login disabled —
+            # can read a pane but never type into one. The provider checks
+            # the login store again itself; this is the check that cannot be
+            # skipped by wiring a different provider.
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            if pane_input_provider is None:
+                return _plain(503, "session input unavailable")
+            if not authenticated:
+                _state, why = pane.input_policy(input_enabled=True, login_enabled=False)
+                return _json(403, _action_result(False, why, False))
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            # The body is EXACTLY {"pid": N} plus "text" and/or "key", and
+            # optionally "sid". pid picks a journal entry and is the only
+            # thing that selects a session: the tmux target is the name crr
+            # journaled for it, so no field here can be one. "key" is a NAME
+            # looked up in pane.KEYS (the provider sends the mapped tmux
+            # key, never this string). "sid" is a check, never a target: the
+            # conversation the page believes it is typing into.
+            if not isinstance(data, dict) or not set(data) <= {"pid", "text", "key", "sid"}:
+                return _plain(400, 'expected {"pid": N, "text": "..."} and/or "key", '
+                                   'optionally "sid"')
+            pid = data.get("pid")
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                return _plain(400, "pid must be a positive integer")
+            if "text" not in data and "key" not in data:
+                return _plain(400, 'expected "text", "key", or both')
+            text = key = sid = None
+            if "text" in data:
+                text = data["text"]
+                # Length is the provider's check (it holds the configured
+                # cap); everything else about the text is refused here.
+                problem = pane.check_text(text, None)
+                if problem is not None:
+                    return _plain(400, problem)
+            if "key" in data:
+                key = data["key"]
+                if not isinstance(key, str) or key not in pane.KEYS:
+                    return _plain(400, "unknown key; the keys are " + ", ".join(pane.KEYS))
+            if "sid" in data:
+                sid = data["sid"]
+                if not contracts.valid_session_id(sid):
+                    return _plain(400, "invalid sid")
+            ok, message = pane_input_provider(pid, text, key, sid)
+            return _json(200 if ok else 409, _action_result(ok, message, False))
 
         if path == "/api/reauth":
             # Same CSRF posture as /api/action — host allowlist already ran;

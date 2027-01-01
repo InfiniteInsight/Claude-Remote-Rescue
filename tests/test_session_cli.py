@@ -156,6 +156,7 @@ class Web:
             method, path, h, json.dumps(body).encode() if body is not None else b"",
             sessions_provider=c["provider"],
             pane_provider=c.get("pane_provider"),
+            pane_input_provider=c.get("pane_input_provider"),
             dashboard_auth_provider=c.get("dashboard_auth_provider"),
             login_provider=c.get("login_provider"),
             auth_enabled=auth_enabled and c.get("auth_check") is not None,
@@ -319,3 +320,242 @@ def test_the_page_gets_the_view_poll_interval_from_config(make_web):
     w = make_web(overrides={"session_view_poll_seconds": 9})
     assert w.captured["session_view_poll_seconds"] == 9
     assert w.captured["session_view"] is True
+
+
+# --------------------------------------------------------------------------
+# POST /api/pane-input through the real closures: every gate, with the
+# dashboard login in each of its real states.
+# --------------------------------------------------------------------------
+
+def _post_input(w, body, **kw):
+    return w.request("POST", "/api/pane-input", body=body, **kw)
+
+
+def _refused(w, resp, status):
+    assert resp.status == status, (resp.status, resp.body)
+    assert w.fake.nothing_typed(), "a refused input reached tmux"
+    return resp
+
+
+def _message(resp):
+    out = json.loads(resp.body)
+    contracts.validate_action_result(out)
+    assert out["ok"] is False
+    return out["message"]
+
+
+def test_input_types_into_the_session_once_the_login_is_enabled(make_web, capsys):
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    resp = _post_input(w, {"pid": _PID, "text": "run the tests", "key": "Enter", "sid": _SID})
+    assert resp.status == 200, resp.body
+    out = json.loads(resp.body)
+    contracts.validate_action_result(out)
+    assert out["ok"] is True and out["degraded"] is False
+    assert w.fake.typed == [(_NAME, "run the tests", False)]
+    assert w.fake.pressed == [(_NAME, "Enter")]
+    # The pause between text and key is the configured prior.
+    assert w.sleeps == [cfg.DEFAULTS["session_input_key_delay_seconds"]]
+    # One line in the service log; the text itself is not in it.
+    err = capsys.readouterr().err
+    (line,) = [ln for ln in err.splitlines() if "session-input" in ln]
+    assert line.startswith("crr web: session-input ")
+    assert f"pid={_PID} sid=8a1b2c3d text len=13 key=Enter" in line
+    assert "run the tests" not in err
+
+
+def test_input_sends_a_multi_line_message_as_one_bracketed_paste(make_web):
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    assert _post_input(w, {"pid": _PID, "text": "a\nb"}).status == 200
+    assert w.fake.typed == [(_NAME, "a\nb", True)]
+
+
+def test_input_refused_on_a_fresh_install_before_any_choice(make_web):
+    # UNDECIDED: the setup gate is up; nothing but the setup page answers.
+    w = make_web()
+    w.journal()
+    _refused(w, _post_input(w, {"pid": _PID, "text": "hi"}), 401)
+
+
+def test_input_refused_after_the_setup_prompt_was_dismissed(make_web, capsys):
+    # OPTED OUT: the dashboard is open, and that is exactly why it may not type.
+    w = make_web()
+    w.auth.dismiss_bootstrap()
+    w.journal()
+    resp = _refused(w, _post_input(w, {"pid": _PID, "text": "hi", "key": "Enter"}), 403)
+    assert "login" in _message(resp).lower()
+    _refused(w, _post_input(w, {"pid": _PID, "key": "Enter"}), 403)
+    assert "session-input" not in capsys.readouterr().err
+    # The pane read still works there, and says why typing does not.
+    assert w.get_json("/api/pane", f"pid={_PID}")["input"] == "login-required"
+
+
+def test_input_refused_after_the_login_was_disabled(make_web):
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    assert _post_input(w, {"pid": _PID, "key": "Enter"}).status == 200
+    w.auth.disable(_PASS)
+    w.fake.pressed.clear()
+    # The old cookie is still in the browser; it no longer means anything.
+    _refused(w, _post_input(w, {"pid": _PID, "key": "Enter"}), 403)
+
+
+def test_input_refused_without_the_session_cookie(make_web):
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    _refused(w, _post_input(w, {"pid": _PID, "text": "hi"}, cookie=False), 401)
+    _refused(w, _post_input(w, {"pid": _PID, "text": "hi"}, cookie=False,
+                            headers={"Cookie": "crr_session=forged.token"}), 401)
+
+
+def test_input_refused_once_the_passphrase_changes_under_an_old_cookie(make_web):
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    w.auth.change(_PASS, "a different passphrase", "a different passphrase")
+    _refused(w, _post_input(w, {"pid": _PID, "text": "hi"}), 401)
+
+
+def test_input_refused_while_the_auth_store_is_corrupt(make_web):
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    (w.sd / dashboard_auth.FILENAME).write_text("{not json")
+    _refused(w, _post_input(w, {"pid": _PID, "text": "hi"}), 401)
+
+
+def test_input_provider_itself_refuses_when_the_login_is_not_enabled(make_web, capsys):
+    # The provider's own gate, called directly: even with the handler's
+    # check out of the picture, the login store decides.
+    w = make_web()
+    w.journal()
+    provider = w.captured["pane_input_provider"]
+    for prepare in (lambda: None,                                   # undecided
+                    w.auth.dismiss_bootstrap,                       # opted out
+                    lambda: (w.sd / dashboard_auth.FILENAME).write_text("{")):   # corrupt
+        prepare()
+        ok, message = provider(_PID, "hi", "Enter", None)
+        assert ok is False and "login" in message.lower()
+        assert w.fake.nothing_typed()
+    assert "session-input" not in capsys.readouterr().err
+
+
+def test_input_provider_refuses_a_login_flag_with_no_passphrase_behind_it(make_web):
+    w = make_web()
+    w.journal()
+    (w.sd / dashboard_auth.FILENAME).write_text(json.dumps(
+        {"v": contracts.DASHBOARD_AUTH_STORE_VERSION, "login_enabled": True}))
+    ok, message = w.captured["pane_input_provider"](_PID, "hi", None, None)
+    assert ok is False and w.fake.nothing_typed()
+    # ...and over HTTP that store lets nobody in at all.
+    _refused(w, _post_input(w, {"pid": _PID, "text": "hi"}), 401)
+
+
+def test_input_refused_when_session_input_is_off(make_web):
+    w = make_web(overrides={"session_input": False})
+    w.enable_login()
+    w.journal()
+    resp = _refused(w, _post_input(w, {"pid": _PID, "text": "hi"}), 409)
+    assert "session_input" in _message(resp)
+    ok, message = w.captured["pane_input_provider"](_PID, None, "Enter", None)
+    assert ok is False and "session_input" in message and w.fake.nothing_typed()
+
+
+def test_input_is_503_when_session_view_is_off(make_web):
+    w = make_web(overrides={"session_view": False})
+    w.enable_login()
+    w.journal()
+    assert w.captured["pane_input_provider"] is None
+    _refused(w, _post_input(w, {"pid": _PID, "text": "hi"}), 503)
+
+
+def test_input_refused_for_a_pid_with_no_journal_entry(make_web):
+    w = make_web()
+    w.enable_login()
+    resp = _refused(w, _post_input(w, {"pid": 999, "text": "hi"}), 409)
+    assert "999" in _message(resp)
+
+
+def test_input_refused_for_an_entry_with_no_tmux_session(make_web):
+    w = make_web(fake=FakePaneTmux(live={"main", _NAME}))
+    w.enable_login()
+    w.journal(tmux_session=None)
+    _refused(w, _post_input(w, {"pid": _PID, "text": "hi"}), 409)
+
+
+def test_input_refused_for_a_tmux_session_that_is_not_live(make_web):
+    w = make_web(fake=FakePaneTmux(live={"crr-8a1b2c3d"}))       # a prefix is not it
+    w.enable_login()
+    w.journal()
+    assert "ended" in _message(_refused(w, _post_input(w, {"pid": _PID, "text": "hi"}), 409))
+
+
+def test_input_refused_when_tmux_state_is_unknown(make_web):
+    w = make_web(fake=FakePaneTmux(live=None))
+    w.enable_login()
+    w.journal()
+    _refused(w, _post_input(w, {"pid": _PID, "text": "hi", "key": "Enter"}), 409)
+
+
+def test_input_refused_for_the_reauth_pane_even_if_the_journal_named_it(make_web):
+    w = make_web(fake=FakePaneTmux(live={"crr-reauth", _NAME}))
+    w.enable_login()
+    w.journal(tmux_session="crr-reauth")
+    _refused(w, _post_input(w, {"pid": _PID, "text": "hi"}), 409)
+
+
+def test_input_refuses_a_key_outside_the_allowlist(make_web):
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    for key in ("C-c", "Ctrl-D", "kill-server", "-X", "enter"):
+        _refused(w, _post_input(w, {"pid": _PID, "key": key}), 400)
+        ok, _message_text = w.captured["pane_input_provider"](_PID, None, key, None)
+        assert ok is False and w.fake.nothing_typed()
+
+
+def test_input_refuses_over_long_text_and_control_characters(make_web):
+    w = make_web(overrides={"session_input_max_chars": 5})
+    w.enable_login()
+    w.journal()
+    resp = _refused(w, _post_input(w, {"pid": _PID, "text": "123456"}), 409)
+    assert "session_input_max_chars" in _message(resp)
+    _refused(w, _post_input(w, {"pid": _PID, "text": "a\x1bb"}), 400)
+    ok, _m = w.captured["pane_input_provider"](_PID, "a\x03", None, None)
+    assert ok is False and w.fake.nothing_typed()
+    assert _post_input(w, {"pid": _PID, "text": "12345"}).status == 200
+
+
+def test_input_ignores_nothing_a_client_could_use_to_name_a_target(make_web):
+    w = make_web(fake=FakePaneTmux(live={"main", "crr-reauth", _NAME}))
+    w.enable_login()
+    w.journal()
+    for extra in ({"target": "main"}, {"tmux_session": "crr-reauth"}, {"name": "main"}):
+        _refused(w, _post_input(w, {"pid": _PID, "text": "hi", **extra}), 400)
+    assert _post_input(w, {"pid": _PID, "text": "hi", "sid": _SID}).status == 200
+    assert {name for name, _t, _b in w.fake.typed} == {_NAME}
+
+
+def test_input_refused_when_the_page_expected_another_conversation(make_web):
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    other = "11111111-2222-4333-8444-555555555555"
+    resp = _refused(w, _post_input(w, {"pid": _PID, "text": "y", "key": "Enter",
+                                       "sid": other}), 409)
+    assert "different conversation" in _message(resp)
+
+
+def test_input_reports_a_send_tmux_rejected(make_web, capsys):
+    w = make_web(fake=FakePaneTmux(type_ok=False))
+    w.enable_login()
+    w.journal()
+    resp = _post_input(w, {"pid": _PID, "text": "hi", "key": "Enter"})
+    assert resp.status == 409 and "did not accept" in _message(resp)
+    assert w.fake.pressed == []                       # no Enter after a failed text
+    assert "FAILED at text" in capsys.readouterr().err

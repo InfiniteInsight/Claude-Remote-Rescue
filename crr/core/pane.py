@@ -24,8 +24,9 @@ Pure core: the journal, tmux, the clock and the log are passed in.
 from __future__ import annotations
 
 import re
+import unicodedata
 from types import MappingProxyType
-from typing import Any, Mapping, NamedTuple
+from typing import Any, Callable, Mapping, NamedTuple
 
 from crr.core import contracts
 from crr.core.journal import JournalStore
@@ -217,3 +218,130 @@ def read(
     }
     contracts.validate_pane_payload(payload)
     return payload
+
+
+def check_text(text: Any, max_chars: int | None) -> str | None:
+    """Why ``text`` may not be typed into a pane, or None when it may.
+
+    Accepted: a non-empty string of at most ``max_chars`` characters (no
+    length check when ``max_chars`` is None) whose only control characters
+    are newline and tab. Refused: every other C0 or C1 control character,
+    DEL, and lone surrogates. ESC could end a bracketed paste early; the
+    rest are keys (Ctrl-C is U+0003), and keys come from ``KEYS``, not from
+    text. A carriage return is refused too: a newline in text is U+000A.
+
+    The answer never quotes the text.
+    """
+    if not isinstance(text, str) or not text:
+        return "text must be a non-empty string"
+    if max_chars is not None and len(text) > max_chars:
+        return (f"text is {len(text)} characters; the limit is {max_chars} "
+                "(session_input_max_chars)")
+    for ch in text:
+        if ch in "\n\t":
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cs"):
+            return (f"text contains a control character (U+{ord(ch):04X}); "
+                    "only newline and tab are accepted")
+    return None
+
+
+class InputResult(NamedTuple):
+    ok: bool
+    message: str
+
+
+def _refuse(message: str) -> InputResult:
+    return InputResult(False, message)
+
+
+def send(
+    store: JournalStore,
+    tmux: PaneIO,
+    pid: int,
+    *,
+    text: str | None = None,
+    key: Any = None,
+    expect_sid: Any = None,
+    input_enabled: bool,
+    login_enabled: bool,
+    input_max_chars: int,
+    key_delay_seconds: float,
+    sleep: Callable[[float], None],
+    log: Callable[[str], None],
+    now: str,
+) -> InputResult:
+    """Type ``text`` and/or press ``key`` in journal entry ``pid``'s pane.
+
+    ``text`` and ``key`` are each optional (None is "not given"); with both,
+    the text goes first, then ``key_delay_seconds`` pass, then the key — the
+    chat composer's "send" is text then Enter. ``expect_sid``, when given, is
+    the conversation the client believes it is typing into.
+
+    Every check comes BEFORE anything is typed, in this order, and a refusal
+    touches neither tmux's panes nor the log:
+
+    1. the typing policy (``input_policy``): the config switch, and the
+       dashboard login being enabled;
+    2. the request: acceptable text (``check_text``), a key from ``KEYS``;
+    3. the target (``resolve``): journaled, crr's own tmux name, confirmed
+       live — an unknown tmux state is a refusal (F16);
+    4. ``expect_sid``, if given, names the conversation the entry holds.
+
+    One line per accepted input goes to ``log`` before anything is typed:
+    the time, pid, sid8, and the text's LENGTH and/or the key's name. Never
+    the text. A send tmux then rejects adds a second line saying so.
+    """
+    state, why = input_policy(input_enabled=input_enabled, login_enabled=login_enabled)
+    if state != INPUT_ALLOWED:
+        return _refuse(why)
+    if text is None and key is None:
+        return _refuse("nothing to send: give text, a key, or both")
+    if text is not None:
+        problem = check_text(text, input_max_chars)
+        if problem is not None:
+            return _refuse(f"not sent: {problem}")
+    tmux_key = None
+    if key is not None:
+        tmux_key = KEYS.get(key) if isinstance(key, str) else None
+        if tmux_key is None:
+            return _refuse("not sent: unknown key; the keys are " + ", ".join(KEYS))
+    if expect_sid is not None and not contracts.valid_session_id(expect_sid):
+        return _refuse("not sent: sid must be a session id")
+
+    target = resolve(store, tmux, pid)
+    if target.state != OK:
+        return _refuse(f"not sent: {target.detail}")
+    if expect_sid is not None and (target.session_id or "").lower() != expect_sid.lower():
+        return _refuse(
+            f"not sent: session {pid} now holds a different conversation than the one "
+            "this view was opened on; reload the dashboard"
+        )
+    name = target.tmux_session
+
+    sid8 = target.session_id[:8] if target.session_id else "-"
+    stamp = f"session-input {now} pid={pid} sid={sid8}"
+    what = []
+    if text is not None:
+        what.append(f"text len={len(text)}")
+    if key is not None:
+        what.append(f"key={key}")
+    log(f"{stamp} {' '.join(what)}")
+
+    if text is not None and not tmux.type_text(name, text, bracketed="\n" in text):
+        log(f"{stamp} FAILED at text")
+        return _refuse("tmux did not accept the text; it may not have reached the session")
+    if tmux_key is not None:
+        if text is not None and key_delay_seconds > 0:
+            sleep(key_delay_seconds)
+        if not tmux.press_key(name, tmux_key):
+            log(f"{stamp} FAILED at key")
+            if text is not None:
+                return _refuse(f"the text was typed, but tmux did not accept {key}; "
+                               "it is in the session's input, not sent")
+            return _refuse(f"tmux did not accept {key}")
+    if text is not None and key is not None:
+        return InputResult(True, f"typed {len(text)} characters and pressed {key}")
+    if text is not None:
+        return InputResult(True, f"typed {len(text)} characters")
+    return InputResult(True, f"pressed {key}")
