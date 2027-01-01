@@ -1,6 +1,6 @@
 {
   "contract": 2,
-  "defaults_version": 40,
+  "defaults_version": 41,
   "keys": {
     "archive_retention_days": {
       "value": 14,
@@ -857,6 +857,30 @@
         "min": 1,
         "max": 2147483647,
         "zero_ok": false
+      }
+    },
+    "session_end_keep_days": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 36500,
+        "zero_ok": false
+      }
+    },
+    "session_end_log_max_bytes": {
+      "value": 65536,
+      "default": 65536,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1024,
+        "max": 9007199254740991,
+        "zero_ok": true
       }
     },
     "session_input": {

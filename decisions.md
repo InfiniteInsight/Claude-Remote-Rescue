@@ -610,6 +610,60 @@ running", New folder, Clone a repository, and pinned folders.
 - **Also fixed:** the Terminal tab's input hint, cut off at phone width,
   now reads "Type here (no Enter)".
 
+## D26. Qwen session tracking is a separate draft pull request (#146)
+
+- **Question:** the qwen work is built and passes its tests, but nothing
+  in it has run against a real `qwen`. Put it in the main pull request
+  (#209), or keep it apart?
+- **Options:** (a) merge into #209; (b) a second draft pull request
+  stacked on #209; (c) leave it unpushed.
+- **Picked:** (b). It is draft PR #211, branch `claude/crr-qwen-sessions`,
+  based on #209's branch so its diff is the qwen work alone.
+- **Why:** it changes the journal format (v6), the sessions payload
+  (v23), all three shell shims and the watchdog's revival path, for an
+  agent I could not run. You can review, defer or drop it without it
+  holding up #209. Its debts are filed as #210, and #146 stays open.
+- **How the facts were established:** from Qwen Code's published npm
+  package (`@qwen-code/qwen-code` 0.25.3 and 0.36.0) and the docs bundled
+  in it, read and not run, plus your `qwen-code-remote` project. Qwen's
+  documentation site is not reachable from this environment.
+- **What is not known:** qwen's real exit codes (the values used come
+  from reading its source); when its transcript file first appears; and
+  whether an injected `--session-id` survives your `qwen` wrapper, which
+  delegates to `qwen-rc attach`. If the wrapper's process is not matched,
+  Close and Kick refuse for that session. #210 lists the four commands
+  that settle these.
+- **Choices inside it, each reversible:**
+  - Off by default (`qwen_tracking = false`), because turning it on
+    changes what typing `qwen` runs.
+  - Only a fresh interactive launch is tracked. `--continue`, the session
+    picker, a title search and a fork stay untracked, not guessed.
+  - Only exit code 0 retires a session. 130 offers nothing. Any other
+    exit offers a resume.
+  - A transcript that cannot be found reads "unknown", never
+    "unresumable".
+  - Take over, Un-tmux, skip-permissions, per-session autokick and
+    `recall --pid` refuse for a qwen session.
+  - `~/.qwen/sessions/` is never read, because it holds per-process
+    tokens.
+- **Two changes that touch Claude sessions:** an expired Claude login now
+  holds back Claude sessions only, and keep-awake counts a live qwen
+  session.
+- **A product question for you:** `qwen-code-remote` already tracks
+  crashed qwen tabs. Whether crr should also do it, or leave qwen to that
+  project, is yours to decide; closing #211 unmerged is a fine answer.
+- **Not built:** a label on the dashboard card saying which agent it is
+  (the payload carries `agent`), and a `crr doctor` line.
+
+## D27. AGENTS.md no longer quotes contract version numbers
+
+The contract list in `AGENTS.md` said "journal v1 · sessions v9 ·
+archive v1"; the code is at journal v5, sessions v22, archive v3. Two
+workers flagged it. Options were to correct the numbers or to stop
+quoting them. Picked: name the contracts and point at the constants,
+because quoted numbers go stale on the next bump. No rule changed. This
+is the project's agent-rules file, so please check that edit yourself.
+
 ---
 
 ## Issues that look done (for the owner to close)
