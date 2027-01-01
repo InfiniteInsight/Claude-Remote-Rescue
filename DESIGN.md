@@ -404,6 +404,29 @@ Rules this part holds to:
   `disabled`) and its reason so the page can explain a disabled composer
   without a failed request.
 
+- **The page is a reader of those three calls and nothing more**
+  (`page.html`, the `Session view` section). A card's Chat button opens one
+  dialog with two tabs. It reads only the tab that is showing, one request
+  at a time, `session_view_poll_seconds` after the last answer, and stops
+  when the dialog closes or the browser tab is hidden; the sessions poll
+  neither waits on it nor carries it. Chat keeps the forward `cursor` and
+  the backward `earlier` apart (each is null on the other kind of page),
+  replaces what it shows on `reset`, asks again at once on `more` only if
+  the cursor moved, and follows new messages only for a reader who is at
+  the end. The composer sends text and `Enter` in one request. The key row
+  is built from the pane payload's `keys`; the page holds no key list.
+  Controls are offered only while the last answer says the pane is `ok`
+  and `input` is `allowed`; otherwise the server's own reason is shown in
+  their place. On `gone` the page looks for the conversation's session id
+  under another pid in the sessions it already holds (a revive starts a
+  new process) and follows it; a pid that answered `gone` is never tried
+  again, and with nowhere to go the view says the session ended and stops
+  reading. An ended session's conversation can still be paged back. All
+  of it is drawn with `textContent`: transcript text, pane text, tool
+  names and the server's reasons never become markup, a link or a style.
+  A ``` fence becomes a `<pre>` by splitting lines, not by parsing
+  markdown.
+
 Known limits. tmux does not report whether the program in a pane asked for
 bracketed paste; when it did not, tmux pastes a multi-line message with
 bare carriage returns and each line is submitted on its own. A pane the

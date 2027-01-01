@@ -467,6 +467,37 @@ No tag or release has been cut yet. This section describes everything on
   - `GET /api/dirs` is contract v3: `clone` is `available`,
     `login-required`, `no-git` or `off`.
   - Config defaults v38 also adds these three keys.
+- **Chat and Terminal on the dashboard page.** Every card has a **Chat**
+  button (not on a card that is warning about two agents on one
+  conversation). It opens the session full-screen on a phone and as a
+  panel on a desktop, with two tabs:
+  - **Chat**: the conversation as your messages, Claude's replies and
+    one-line tool markers, newest at the bottom. It refreshes every
+    `session_view_poll_seconds` (2), follows new messages only while you
+    are at the bottom (otherwise a **New messages** button appears),
+    **Load earlier** pages back to the start, and a message box sends the
+    text followed by Enter (Ctrl+Enter from a keyboard). Code between
+    ``` fences keeps its columns.
+  - **Terminal**: the text on the session's tmux pane, scrolling both
+    ways, with a line that types exactly what you write (no Enter) and a
+    row of keys taken from what the server allows. A session with no
+    conversation yet opens on this tab.
+  - The message box and the keys appear only when typing is possible.
+    Otherwise their place is taken by the reason: the dashboard login is
+    not enabled (with a button to Settings), `session_input = false`, the
+    session is not held in tmux, tmux could not be asked, or the session
+    has ended. Every refusal of a send is shown with the server's message.
+  - If a session's pane goes away the view looks for the same conversation
+    under a new pid (a Reopen starts a new process) and follows it; if
+    there is none it says the session ended and stops refreshing. The
+    conversation of an ended or crashed session can still be read back.
+  - The view refreshes only while it is open and the browser tab is
+    showing. `session_view = false` removes the button.
+  - Transcript and terminal text is shown as plain text only.
+  - Driven in Chromium at 1100px and 390px against real tmux 3.4 with a
+    stand-in program in place of `claude` and a made-up transcript. Not
+    tried against a real Claude Code session or on a real phone: how the
+    on-screen keyboard and the message box share the screen is untested.
 
 ### Changed
 

@@ -127,12 +127,24 @@ page's controls for these are still to come, and each is described in
   device. `GET /api/dirs` returns it as `pinned`; a pinned folder that has
   been deleted stays listed, marked missing, until you unpin it.
 
-**Terminal and Chat** (dashboard service endpoints; the page's views are
-built on them). For a session crr holds in tmux, the dashboard service can
-return the text on its terminal (`GET /api/pane`), return its conversation
-as messages with tool calls reduced to one-line markers (`GET /api/chat`),
-and type into it (`POST /api/pane-input`: a message, and keys such as
-Enter, Escape, the arrows and Ctrl-C). Two things to know:
+**Terminal and Chat.** Every card has a **Chat** button. It opens that
+session full-screen on a phone (a panel on a desktop) with two tabs:
+
+- **Chat** is the conversation, read from the session's transcript: your
+  prompts, Claude's replies, and a one-line marker for each tool call. It
+  refreshes by itself, **Load earlier** pages back to the start, and a box
+  at the bottom sends a message (the text, then Enter).
+- **Terminal** is what is on the session's tmux pane right now, as plain
+  text you can scroll both ways, with a line to type into it and a row of
+  keys (Enter, Escape, Tab, the arrows, Backspace, Ctrl-C). This is the
+  tab that answers a folder-trust or permission prompt. A session that has
+  no conversation yet opens here.
+
+The page reads through `GET /api/chat` and `GET /api/pane` every
+`session_view_poll_seconds` (2) while the view is open and the browser tab
+is showing, and types through `POST /api/pane-input`. When typing is not
+possible the box and the keys are replaced by the reason. Two things to
+know:
 
 - **Typing needs the dashboard login.** A dashboard you opened with
   "Continue without login" can read a session and cannot type into one.
@@ -142,9 +154,15 @@ Enter, Escape, the arrows and Ctrl-C). Two things to know:
 - **What it exposes, and the switches.** Anyone who can use the dashboard
   can read the terminal text and the conversation of your tmux-held
   sessions. `session_input = false` turns typing off; `session_view =
-  false` turns all three endpoints off. A session that is not held in tmux
-  (one running in a terminal tab) has a conversation to read and no pane
-  to show or type into. See [SECURITY.md](SECURITY.md).
+  false` turns all three endpoints off and removes the Chat button. A
+  session that is not held in tmux (one running in a terminal tab) has a
+  conversation to read and no pane to show or type into. See
+  [SECURITY.md](SECURITY.md).
+
+The terminal is plain text, not a terminal emulator: no colors, and a
+full-screen program is shown as the characters on its screen. The view has
+been driven in a browser against tmux with a stand-in program in place of
+`claude`; it has not been tried against a real Claude Code session yet.
 
 ![Discoverable sessions, each with Adopt and Take over](docs/screenshots/discovery.png)
 

@@ -374,6 +374,16 @@ session, including approving a permission prompt or asking Claude to run a
 command. Treat the passphrase as you would a shell login. crr does not
 inspect or filter what is typed.
 
+**What the page does with what it reads.** A transcript and a terminal
+can contain anything, including text written to look like markup. The
+dashboard page shows both as plain text: every message, tool marker, pane
+line and server reason is written with `textContent`, so none of it can
+become an element, a link, a script or a style in your browser. The page
+offers the message box and the keys only while the server's last answer
+allowed typing, and shows the server's reason otherwise; that is for
+clarity, not protection. The checks that protect a session are the
+server's, above, and they run on every request whatever the page shows.
+
 To turn it off: `session_input = false` removes typing and keeps the two
 reads; `session_view = false` removes all three endpoints (the reads then
 answer `404` and the input `503`). Both apply on a dashboard restart.
