@@ -339,6 +339,40 @@ Work described here is on branch `claude/crr-expired-login-mobile-r23of2`.
 - **Left undone:** the dashboard run by a Scheduled Task still finds
   `claude` for its login check on wsl.exe's own PATH.
 
+## D18. Chat and terminal backend: what was built (follows D12)
+
+The server side is in: `GET /api/pane`, `POST /api/pane-input`,
+`GET /api/chat`. The dashboard screens for them are built next.
+
+- **The login gate, as built:** typing needs two things, checked
+  separately. The request must have passed the login's cookie check, and
+  the server re-reads the login store at the moment of typing. A dashboard
+  with the login undecided, dismissed, disabled or corrupt can never type.
+  I read this code myself before pushing.
+- **Reading a pane or chat is not login-gated.** Picked to match the rest
+  of the dashboard, which already shows prompts and transcript search
+  without a login. The consequence: on a dashboard with no login, anyone
+  who can reach it can read terminal text and conversations. SECURITY.md
+  says so. `session_view = false` turns reading off, and typing with it.
+  **If you want reading to need the login too, say so; it is a small
+  change.**
+- **How text is typed:** it goes to tmux through a one-use paste buffer on
+  standard input, never on a command line, so words like `Enter` or `C-c`
+  in a message are typed as text. A multi-line message is sent as one
+  paste, so a newline inside it does not submit early.
+- **Guard against a recycled process id:** the page sends the session id
+  it believes it is typing into; the server refuses on a mismatch and
+  never uses that id as a target.
+- **Chat for sessions not in tmux:** the conversation is readable; only
+  the composer is disabled, with the reason shown.
+- **Verified:** against real tmux with a stand-in program recording the
+  bytes it received. Hostile text (`$(id)`, `;`, quotes, a leading dash,
+  the words `Enter` and `C-c`) arrived byte for byte, and other tmux
+  sessions with similar names received nothing.
+- **Not verified:** against a real Claude Code. Two things depend on it:
+  the short pause between the text and Enter, and how Claude Code's input
+  box takes a paste.
+
 ---
 
 ## Issues that look done (for the owner to close)
