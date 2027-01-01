@@ -373,6 +373,36 @@ The server side is in: `GET /api/pane`, `POST /api/pane-input`,
   the short pause between the text and Enter, and how Claude Code's input
   box takes a paste.
 
+## D19. Remaining dashboard items (#164, #94 follow-up, #176, #42, badge, filters)
+
+- **State filters: chips or the existing dropdown?** Picked the existing
+  Show dropdown, with a count on every option. A new chip row would have
+  been a second filter control beside the first. Say if you want chips.
+- **Claude Code version on a card:** shown only when the version comes
+  from a process confirmed to be that card's own. No version is shown
+  when unknown, so a crashed card never claims one.
+- **Keep-awake badge:** four readings: on, partial, off and unknown.
+  Unknown is never shown as off.
+- **Reauth timeout (#94 follow-up):** the sign-in dialog now says it
+  timed out and offers Start again, on every device that has it open.
+- **#176 (slow journal scans):** new setting `diagnose_window_minutes`,
+  default 60. The crash diagnosis reads only the last hour before the
+  previous boot ended, as the issue suggests. 0 reads the whole boot as
+  before. Known limit: a single restart inside that hour on a long boot
+  still reads "clean".
+- **#42 (a bare polling interval):** made a named constant in the code,
+  not a setting. A setting would have meant threading it through ten call
+  sites for no benefit to you.
+- **Unrequested fixes that came with this:** a journal search with no
+  matches is now reported as empty rather than degraded, and the
+  Show/Sort/Group row wraps at phone width (it overflowed slightly).
+- **Config versions 35 and 36 are unused.** I had set numbers aside for
+  parallel work that turned out to need none. Harmless.
+- **Verified:** in a real browser at desktop and phone widths against a
+  scratch dashboard, and #176 against a real `journalctl` on a private
+  journal. **Not verified:** a large real journal, or a host that has a
+  previous boot.
+
 ---
 
 ## Issues that look done (for the owner to close)
@@ -393,6 +423,8 @@ Will close when pull request #209 merges (`Closes #N` in its body):
 - **#160** running conversations not named on the command line, and
   **#103** (resolved by #160; see D16).
 - **#191**, **#46** watchdog PATH and version stamps.
+- **#164** Take over progress, **#176** slow journal scans, **#42**
+  polling constant.
 
 Left open on purpose, for the owner to decide:
 
