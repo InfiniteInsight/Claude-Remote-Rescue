@@ -32,6 +32,8 @@ export type ExecFile = (
     maxBuffer: number;
     /** Required: a GUI process spawning console wsl.exe must not flash a window. */
     windowsHide: boolean;
+    /** Required: `wslEnv()`, so wsl.exe writes its own messages as UTF-8. */
+    env: NodeJS.ProcessEnv;
   },
   cb: (err: Error | null, stdout: Buffer | string, stderr: Buffer | string) => void,
 ) => void;
@@ -39,6 +41,21 @@ export type ExecFile = (
 /** One stream from `ExecFile`, decoded. */
 function decodeStream(raw: Buffer | string): string {
   return Buffer.isBuffer(raw) ? decodeWslOutput(raw) : raw;
+}
+
+/**
+ * The environment for every wsl.exe call: the app's own, plus `WSL_UTF8=1`.
+ *
+ * wsl.exe writes its own messages (a warning, an unknown distro) as UTF-16LE,
+ * while the command it runs writes UTF-8. When both land on one stream, for
+ * example a wsl.exe warning ahead of crr's error, no single decoding reads all
+ * of it, and crr's part came out garbled. `WSL_UTF8=1` makes wsl.exe write
+ * UTF-8 as well, so a stream has one encoding. It is a Windows-side variable
+ * only: it is not passed into the distro. A wsl.exe too old to know it
+ * ignores it, and `decodeWslOutput` still reads that one's UTF-16LE.
+ */
+export function wslEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...base, WSL_UTF8: '1' };
 }
 
 /** Upper bound on any single wsl.exe call (measured ~1.4 s; allow headroom). */
@@ -71,6 +88,7 @@ export function realRunInDistro(
           timeout: WSL_TIMEOUT_MS,
           maxBuffer: 16 * 1024 * 1024,
           windowsHide: true,
+          env: wslEnv(),
         },
         (err, stdout, stderr) => {
           const out = decodeStream(stdout ?? '');
@@ -96,8 +114,10 @@ export function realRunInDistro(
 }
 
 /**
- * Decode raw `wsl.exe` output. wsl.exe's own listings are UTF-16LE, so a NUL
- * byte marks that encoding; anything else is read as UTF-8.
+ * Decode raw `wsl.exe` output. With `WSL_UTF8=1` (see `wslEnv`) everything is
+ * UTF-8. A wsl.exe that ignores the variable writes its own listings and
+ * errors as UTF-16LE, so a NUL byte marks that encoding; anything else is
+ * read as UTF-8.
  */
 export function decodeWslOutput(buf: Buffer): string {
   return buf.includes(0) ? buf.toString('utf16le') : buf.toString('utf8');
@@ -139,6 +159,7 @@ function runListing(
         timeout: WSL_TIMEOUT_MS,
         maxBuffer: 1024 * 1024,
         windowsHide: true,
+        env: wslEnv(),
       },
       (err, stdout) => {
         resolve({ err, text: decodeStream(stdout ?? '') });

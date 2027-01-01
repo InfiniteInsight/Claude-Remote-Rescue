@@ -13,6 +13,7 @@ import {
   parseDistroList,
   realRunInDistro,
   runningDistros,
+  wslEnv,
   type ExecFile,
 } from './wsl.js';
 
@@ -217,5 +218,47 @@ describe('runningDistros', () => {
   it('test_running_distros_undefined_without_wsl', async () => {
     const { exec } = fakeExec({ err: execError({ code: 'ENOENT' }) });
     await expect(runningDistros(exec)).resolves.toBeUndefined();
+  });
+});
+
+describe('WSL_UTF8 (#188: one encoding per stream)', () => {
+  // wsl.exe's own warnings are UTF-16LE and crr's output is UTF-8. When both
+  // land on one stream, neither decoding reads all of it. WSL_UTF8=1 makes
+  // wsl.exe write UTF-8 too, so the stream has one encoding.
+  it('test_wsl_env_asks_for_utf8_and_keeps_the_rest', () => {
+    const env = wslEnv({ SystemRoot: 'C:\\Windows', PATH: 'C:\\bin', WSL_UTF8: '0' });
+    expect(env).toEqual({ SystemRoot: 'C:\\Windows', PATH: 'C:\\bin', WSL_UTF8: '1' });
+  });
+
+  it('every wsl.exe call carries it: a command in the distro and each listing', async () => {
+    const run = fakeExec({ stdout: 'ok' });
+    await realRunInDistro('Ubuntu', run.exec)(['/x/crr', 'config', 'set', '--', 'k', 'v']);
+    const list = fakeExec({ stdout: 'Ubuntu\r\n' });
+    await listDistros(list.exec);
+    await defaultDistro(list.exec);
+    await runningDistros(list.exec);
+    for (const call of [...run.calls, ...list.calls]) {
+      expect((call.opts.env as Record<string, string>).WSL_UTF8, call.args.join(' ')).toBe('1');
+    }
+    expect(list.calls).toHaveLength(3);
+  });
+
+  it("a wsl.exe warning ahead of crr's stderr, both UTF-8, reads whole", async () => {
+    const warning = 'wsl: Failed to translate a Windows path\r\n';
+    const crr = "crr: error: argument cmd: invalid choice: 'config'\n";
+    const { exec } = fakeExec({
+      err: execError({ code: 2 }),
+      stderr: Buffer.from(warning + crr, 'utf8'),
+    });
+    await expect(realRunInDistro('Ubuntu', exec)(['crr'])).resolves.toEqual({
+      code: 2,
+      stdout: '',
+      stderr: warning + crr,
+    });
+  });
+
+  it('an older wsl.exe that ignores the variable is still read (all UTF-16LE)', async () => {
+    const { exec } = fakeExec({ stdout: Buffer.from('Ubuntu\r\n', 'utf16le') });
+    await expect(listDistros(exec)).resolves.toEqual(['Ubuntu']);
   });
 });

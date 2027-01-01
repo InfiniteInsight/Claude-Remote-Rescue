@@ -106,14 +106,21 @@ describe('reduce', () => {
       '9 running, attention',
       { ...base, service: ok(service()), sessions: ok(counts({ attention: 2 })) },
       'attention',
-      'CRR running · 3 sessions, 1 crashed · 2 need attention',
+      'CRR running · 3 sessions, 1 crashed · 1 running elsewhere or in conflict',
+    ],
+    [
+      // #188: one crashed session read "1 crashed · 1 need attention", counting it twice.
+      '9 running, one crash and nothing else',
+      { ...base, service: ok(service()), sessions: ok(counts({ crashed: 1, attention: 1 })) },
+      'attention',
+      'CRR running · 3 sessions, 1 crashed',
     ],
     [
       // Running elsewhere or in conflict, none crashed: the amber icon must not sit beside "0 crashed" alone.
       '9 running, attention without a crash',
       { ...base, service: ok(service()), sessions: ok(counts({ crashed: 0, attention: 1 })) },
       'attention',
-      'CRR running · 3 sessions, 0 crashed · 1 need attention',
+      'CRR running · 3 sessions, 0 crashed · 1 running elsewhere or in conflict',
     ],
     [
       '9 running, sessions call failed',
@@ -378,6 +385,26 @@ describe('Poller', () => {
     const s = await new Poller(f.deps).pollNow();
     expect(f.serviceCalls()).toBe(1);
     expect(f.sessionCalls()).toBe(0);
+    expect(s.wsl).toBe('held');
+    expect(s.statusLine).toBe('crr holder is holding WSL down — not checking crr');
+  });
+
+  // #188: the gate taken when the poll began is a crr path lookup (two wsl.exe calls) old by now.
+  it('makes no service call when a hold lands while the crr path is being looked up', async () => {
+    let held = false;
+    const crr = {
+      serviceStatus: () => {
+        throw new Error('must not ask crr under a hold');
+      },
+    } as unknown as CrrClient;
+    const f = fakes({
+      heldFn: () => held,
+      clientFn: async () => {
+        held = true; // `crr holder pause` while the path was being resolved
+        return crr;
+      },
+    });
+    const s = await new Poller(f.deps).pollNow();
     expect(s.wsl).toBe('held');
     expect(s.statusLine).toBe('crr holder is holding WSL down — not checking crr');
   });
