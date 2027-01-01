@@ -649,6 +649,8 @@ BOUNDS: dict[str, Bounds] = {
     "new_session_suggest_cap": _count(zero_ok=True),            # 0 = offer no recent folders
     "new_session_settle_seconds": _float_seconds(zero_ok=True), # 0 = skip the check
     "rescue_prompt_timeout_seconds": _seconds(),     # rescue_auto_open skips the prompt
+    # 0 = never give up on an abandoned reauth (#94).
+    "reauth_timeout_seconds": _seconds(zero_ok=True),
     # --- timeouts: 0 expires before the command can answer -------------------
     "interop_timeout_seconds": _seconds(),
     "tab_spawn_timeout_seconds": _seconds(),
