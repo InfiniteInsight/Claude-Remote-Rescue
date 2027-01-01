@@ -337,6 +337,56 @@ the Tailscale API**, so both are done by hand:
 Targets: headless Linux (now), macOS / Linux-desktop / Windows-WSL (later).
 Shells: zsh, bash, fish.
 
+## Qwen Code sessions (off by default)
+
+crr can journal and revive [Qwen Code](https://github.com/QwenLM/qwen-code)
+sessions the way it does Claude Code's. It is off until you turn it on:
+
+```
+crr config set qwen_tracking true
+```
+
+and regenerate the shim in your rc file if yours predates this (`crr shim
+<shell>`, replacing the block you added at install: the `qwen` wrapper is
+part of it), then open a new shell. It is off by default because on, typing
+`qwen` in a shimmed shell no longer runs exactly what you typed: see the
+first point below.
+
+**Not verified against a real Qwen Code.** Everything here was built from
+Qwen Code's published package and documentation (0.25.3 and 0.36.0) and
+tested against a stand-in `qwen` script. No part of it has run against the
+real program, including its exit codes. Treat it as experimental.
+
+What it does:
+
+- **A fresh `qwen`** is started as `qwen --session-id <uuid> <your arguments>`.
+  crr picks the id, which is how it knows which conversation to bring back.
+  `qwen --resume <id>` and `qwen --session-id <id>` are journaled as typed.
+- **Everything else runs untouched and untracked:** a non-interactive run
+  (`-p`, a prompt or subcommand as the first argument, stdin that is not a
+  terminal), `--continue`, the `--resume` picker, `--resume <title>` and
+  `--fork-session`. crr never guesses which qwen conversation a launch is
+  on. A session you switch to from inside qwen (`/resume`) keeps the id it
+  was started under in crr's journal.
+- **When its terminal or the machine dies**, the watchdog runs
+  `qwen --resume <id>` in tmux, under the same strike caps as a claude.
+  Quitting qwen normally (exit 0) ends the conversation for crr too.
+- **In `crr status` and the dashboard** the session is marked `[qwen]` (the
+  card field is `agent`). What crr reads from Claude Code's own files is not
+  available for it and is shown as unknown rather than made up: Remote
+  Control reachability and autokick, model, context pressure, last prompt
+  and reply, and the Chat view. The Terminal view and typing work, since
+  those go through tmux.
+- **Close, Kick, Reopen, Untrack and Dismiss** work. Close and Kick find the
+  process by its command name: `qwen`, or a `node` (or `bun`) running a
+  script called `qwen`. A qwen started through a wrapper under another name
+  is not recognised, and those two then refuse and say so. **Take over**,
+  **Un-tmux** and the skip-permissions switch are Claude-only and refuse.
+
+Not covered: Qwen Code's own remote or daemon modes, and any wrapper that
+replaces the `qwen` command with something that does not accept
+`--session-id` and `--resume <id>` as upstream does.
+
 ## Keeping the machine awake
 
 A remote Claude session dies when the machine it runs on sleeps. `crr awake`

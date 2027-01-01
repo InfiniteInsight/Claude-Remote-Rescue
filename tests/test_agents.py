@@ -537,6 +537,37 @@ def test_a_clean_qwen_exit_retires_its_other_crashed_copy_like_144(tmp_path):
     assert record["reason"] == "closed" and agents.kind_of(record["entry"]) == "qwen"
 
 
+def test_dismiss_untrack_and_retrack_treat_a_qwen_session_like_any_other(tmp_path):
+    name = f"crr-{_SID}"
+    store, archive = JournalStore(tmp_path), ArchiveStore(tmp_path)
+    store.write(_entry(42, agent="qwen", tmux_session=name, host="tmux"))
+
+    class Tabs:
+        opened = []
+
+        def open_tab(self, argv, cwd=None):
+            self.opened.append(list(argv))
+
+    # Untrack attaches the tmux session in a tab: nothing in it names an agent.
+    res = ops.detmux(store, archive, FakeTmux(live=[name]), FakeBoot(), FakeProbe(), 42, _NOW,
+                     tab_spawner=Tabs())
+    assert res.ok, res.message
+    assert Tabs.opened == [["tmux", "attach", "-t", name]]
+    (record,) = archive.scan().records
+    assert record["reason"] == "untracked" and agents.kind_of(record["entry"]) == "qwen"
+
+    # Retrack brings it back still a qwen session.
+    res = ops.retrack(store, archive, _SID, _NOW)
+    assert res.ok, res.message
+    (back,) = store.scan().entries
+    assert agents.kind_of(back) == "qwen"
+
+    res = ops.dismiss(store, archive, FakeBoot(), FakeProbe(), back["pid"], _NOW)
+    assert res.ok, res.message
+    assert store.scan().entries == []
+    assert agents.kind_of(archive.read(_SID)["entry"]) == "qwen"
+
+
 # --- the card ----------------------------------------------------------------
 
 def _facts_that_would_be_a_lie(_entry):
@@ -633,3 +664,14 @@ def test_the_chat_view_says_why_it_has_nothing_for_a_qwen_session(tmp_path):
     assert payload["state"] == "no-transcript" and payload["messages"] == []
     assert "qwen" in payload["detail"] and "Terminal" in payload["detail"]
     assert "Claude Code writes it" not in payload["detail"]
+
+
+# --- New session -------------------------------------------------------------
+
+def test_new_session_starts_claude_with_the_argv_it_always_did():
+    from crr.core import new_session
+    assert new_session.launch_argv(_SID, "/home/u/proj", remote_control=False) == [
+        "claude", "--session-id", _SID]
+    assert new_session.launch_argv(_SID, "/home/u/proj", remote_control=True,
+                                   prompt="fix it") == [
+        "claude", "--session-id", _SID, "--remote-control", "proj", "fix it"]

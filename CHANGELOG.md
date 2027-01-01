@@ -467,6 +467,39 @@ No tag or release has been cut yet. This section describes everything on
   - `GET /api/dirs` is contract v3: `clone` is `available`,
     `login-required`, `no-git` or `off`.
   - Config defaults v38 also adds these three keys.
+- **Qwen Code sessions can be journaled and revived (#146). Off by
+  default, and not verified against a real Qwen Code.** Built from Qwen
+  Code's published package and documentation and tested with a stand-in
+  `qwen`; its exit codes in particular are read from its code, not measured.
+  - Turn it on with `crr config set qwen_tracking true` (config defaults
+    v42) and regenerate the shim in your rc file (`crr shim <shell>`). Each shim gains a `qwen` wrapper beside
+    `claude`. With tracking off, an older crr or no crr, it runs `qwen`
+    exactly as typed.
+  - With tracking on, a fresh interactive `qwen` is started as
+    `qwen --session-id <uuid> …` and journaled; `qwen --resume <id>` and
+    `qwen --session-id <id>` are journaled as typed. Non-interactive runs,
+    `--continue`, the `--resume` picker, a title and `--fork-session` stay
+    untracked: crr does not guess a qwen conversation.
+  - The watchdog revives a crashed qwen session with `qwen --resume <id>`
+    in tmux, under the same strike and host-death caps. Exit 0 ends the
+    conversation, as for claude (#144). An expired Claude login now skips
+    only Claude sessions.
+  - A journal entry says which agent it is: journal v6 adds `agent`
+    (`claude` or `qwen`) to the `claude` object; an older entry reads as
+    claude. `GET /api/sessions` and `crr status --json` are contract v23:
+    each card has `agent`. `crr status` marks a qwen session `[qwen]`. The
+    dashboard page does not label it yet.
+  - What is read from Claude Code's own files is reported as unknown for a
+    qwen session, never borrowed: Remote Control and autokick, model,
+    context pressure, last prompt and reply, Claude Code version, and the
+    Chat view (which says why). Terminal view and typing work.
+  - Close, Kick, Reopen, Untrack and Dismiss work on a qwen session. Close
+    and Kick need to find its process (`qwen`, or `node`/`bun` running a
+    script called `qwen`) and refuse with the reason when they cannot.
+    Take over, Un-tmux, `crr recall --pid` and the skip-permissions switch
+    refuse for a qwen session.
+  - `claude-launch`, `claude-resume` and `conflict-check` take
+    `--agent claude|qwen`. Claude Code's own command lines are unchanged.
 
 ### Changed
 

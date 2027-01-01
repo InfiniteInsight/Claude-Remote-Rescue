@@ -305,10 +305,14 @@ def assemble_sessions(
         # drift from either.
         reach, waiting_for = (reachability_by_sid.get(sid, (_reachability.UNKNOWN, ""))
                               if agent.remote_control else (_reachability.UNKNOWN, ""))
-        # The conversations a live process of this entry's OWN agent runs.
-        elsewhere = (running_sids if agent.kind == agents.CLAUDE
-                     else (agent_running_sids or {}).get(agent.kind))
         state = _display_state(entry, boot_identity, probe, live_tmux_sessions)
+        # The conversations a live process of this entry's OWN agent runs.
+        # Asked for a crashed card only: for another agent the answer can
+        # cost the caller a process snapshot, and no other state uses it.
+        elsewhere = None
+        if state == CRASHED:
+            elsewhere = (running_sids if agent.kind == agents.CLAUDE
+                         else (agent_running_sids or {}).get(agent.kind))
         # (#32) "attached" is only meaningful for a restored (PARKED) card:
         # it separates a session the user has already reopened (a client is
         # attached) from one still merely parked. A None attached set is

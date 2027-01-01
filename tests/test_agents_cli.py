@@ -79,6 +79,28 @@ def test_with_tracking_off_a_qwen_launch_prints_nothing_and_journals_nothing(sd,
     assert store.read(4242)["claude"] is None
 
 
+def test_with_tracking_off_a_qwen_launch_writes_nothing_at_all(sd, capsys, monkeypatch):
+    monkeypatch.setenv("PATH", "/opt/qwen/bin:/usr/bin")
+    before = sorted(p.name for p in sd.iterdir())
+    cli.main(["claude-launch", "--pid", "4242", "--agent", "qwen"])
+    cli.main(["claude-resume", "--pid", "4242", "--cwd", "/p", "--agent", "qwen",
+              "--session-id", SID])
+    assert sorted(p.name for p in sd.iterdir()) == before
+
+
+def test_a_tracked_qwen_launch_records_the_shells_path_for_its_revival(
+        sd, capsys, monkeypatch):
+    # The watchdog's tmux must find `qwen` (and the `node` it runs on).
+    _tracking_on(sd)
+    _shell(sd)
+    monkeypatch.setenv("PATH", "/opt/qwen/bin:/usr/bin")
+    recorded = []
+    monkeypatch.setattr(cli.interactive_path, "record",
+                        lambda state, path, now: recorded.append(path))
+    cli.main(["claude-launch", "--pid", "4242", "--agent", "qwen"])
+    assert recorded == ["/opt/qwen/bin:/usr/bin"]
+
+
 def test_with_tracking_on_a_qwen_launch_is_journaled_as_qwen(sd, capsys):
     _tracking_on(sd)
     store = _shell(sd)
@@ -463,6 +485,56 @@ def test_take_over_refuses_a_qwen_session_before_looking_for_any_process(sd):
                                 max_wait=0.0, boot_id=BOOT)
     assert ok is False
     assert "qwen session" in message and "Take over" in message
+
+
+def test_recall_says_it_cannot_search_a_qwen_session(sd, monkeypatch, capsys):
+    JournalStore(sd).write(_entry(4242))
+    monkeypatch.setattr(cli.transcript_source, "search_transcript", _must_not_read)
+    assert cli.main(["recall", "anything", "--pid", "4242"]) == 2
+    err = capsys.readouterr().err
+    assert "qwen session" in err and "Claude Code transcripts only" in err
+
+
+# --- the dashboard's providers ---------------------------------------------------
+
+def _web(sd, monkeypatch):
+    from test_cli import _web_captured  # the real `crr web` closures, no socket
+
+    monkeypatch.setattr(cli.boot_identity, "detect", lambda: _Boot())
+    monkeypatch.setattr(cli, "_live_tmux_sessions", lambda config: set())
+    monkeypatch.setattr(cli, "_attached_tmux_sessions", lambda config: set())
+    monkeypatch.setattr(cli.session_state, "read_all", lambda: {})
+    monkeypatch.setattr(cli.transcript_source, "read_tail_facts", _must_not_read)
+    return _web_captured(monkeypatch, sd)
+
+
+def test_the_dashboard_poll_carries_the_agent(sd, monkeypatch):
+    store = JournalStore(sd)
+    store.write(_entry(41, agent="claude", sid=SID, boot="an-earlier-boot", claude=False))
+    store.write(_entry(42, sid=SID2, boot="an-earlier-boot"))
+    captured = _web(sd, monkeypatch)
+    payload = captured["provider"]()
+    contracts.validate_sessions_payload(payload)
+    (card,) = payload["sessions"]
+    assert card["agent"] == "qwen" and card["remote_control"] == "unknown"
+    assert card["autokick"] == "off" and card["can_take_over"] is False
+
+
+@pytest.mark.parametrize("op, word", [
+    ("takeover", "Take over"),
+    ("autokick-on", "auto-kick"),
+    ("autokick-off", "auto-kick"),
+    ("skip-permissions-on", "--dangerously-skip-permissions"),
+])
+def test_claude_only_card_actions_refuse_a_qwen_session_with_the_reason(
+        op, word, sd, monkeypatch):
+    JournalStore(sd).write(_entry(42, boot="an-earlier-boot"))
+    captured = _web(sd, monkeypatch)
+    ok, message, _degraded = captured["sid_action_provider"](op, SID)
+    assert ok is False
+    assert "qwen session" in message and word in message
+    assert settings.SettingsStore(sd).read_session_overrides() == {}
+    assert JournalStore(sd).read(42)["claude"]["skip_permissions"] is False
 
 
 # --- crr revive ----------------------------------------------------------------

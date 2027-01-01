@@ -3450,7 +3450,10 @@ def _cmd_agent_launch(args: argparse.Namespace) -> int:
     untouched, so crr never changes a launch it is not tracking.
     """
     if not _agent_tracking(args.agent):
-        return 0
+        return 0  # off: nothing read, nothing written
+    # The interactive shell's PATH is where this agent's binary was found;
+    # a revival in tmux needs it too (#205).
+    _record_interactive_path()
     sid = args.session_id or str(uuid.uuid4())
     if not contracts.valid_session_id(sid):
         return 0
@@ -3474,6 +3477,7 @@ def _cmd_agent_resume(args: argparse.Namespace) -> int:
     """
     if not _agent_tracking(args.agent):
         return 0
+    _record_interactive_path()
     sid = args.session_id
     if not sid or not contracts.valid_session_id(sid):
         return 0
@@ -3507,9 +3511,9 @@ def _record_interactive_path() -> None:
 
 
 def _cmd_claude_launch(args: argparse.Namespace) -> int:
-    _record_interactive_path()
     if getattr(args, "agent", agents.CLAUDE) != agents.CLAUDE:
         return _cmd_agent_launch(args)
+    _record_interactive_path()
     # A wrapper-supplied or freshly generated sid is `injected` — certain,
     # never `guessed`. Print it (for the shim to pass to claude) even if the
     # shell was never registered, so claude still launches identifiably.
@@ -3529,9 +3533,9 @@ def _cmd_claude_launch(args: argparse.Namespace) -> int:
 
 
 def _cmd_claude_resume(args: argparse.Namespace) -> int:
-    _record_interactive_path()
     if getattr(args, "agent", agents.CLAUDE) != agents.CLAUDE:
         return _cmd_agent_resume(args)
+    _record_interactive_path()
     # Resume / continue / picker launches carry no injected sid, so derive one
     # (audit P3): an explicit --resume <sid> is certain (verified if its
     # transcript exists), a --continue/picker launch is the newest transcript
@@ -5109,6 +5113,17 @@ def _after_takeover(entries: Sequence[Mapping[str, Any]], config: cfg.Config, bo
     return "the watchdog revives it on its next sweep, or Reopen it now"
 
 
+def _other_agent_of_sid(store: JournalStore, sid: str) -> str | None:
+    """The agent kind when ``sid`` is journaled as a session of an agent
+    other than Claude Code, else None (#146). A lock-free read: it only
+    decides whether a Claude-only operation is refused."""
+    for entry in store.scan().entries:
+        if ((entry.get("claude") or {}).get("session_id") == sid
+                and agents.kind_of(entry) != agents.CLAUDE):
+            return agents.kind_of(entry)
+    return None
+
+
 def _takeover(
     store: JournalStore,
     sd: Path,
@@ -5173,15 +5188,13 @@ def _takeover(
     # the conversation from Claude's transcripts. Neither applies to a
     # session of another agent, so it is refused before any process is
     # looked for.
-    for journaled_entry in store.scan().entries:
-        if ((journaled_entry.get("claude") or {}).get("session_id") == sid
-                and agents.kind_of(journaled_entry) != agents.CLAUDE):
-            kind = agents.kind_of(journaled_entry)
-            return False, (
-                f"{sid[:8]} is a {kind} session: Take over stops a "
-                f"'claude --resume' process and does not apply; exit the running "
-                f"{agents.get(kind).binary} in its own terminal, and crr revives "
-                "this one once nothing else runs it")
+    kind = _other_agent_of_sid(store, sid)
+    if kind is not None:
+        return False, (
+            f"{sid[:8]} is a {kind} session: Take over stops a "
+            f"'claude --resume' process and does not apply; exit the running "
+            f"{agents.get(kind).binary} in its own terminal, and crr revives "
+            "this one once nothing else runs it")
     proc = controller.find_resume_process(sid)
     if proc is None:
         if sid in controller.running_sessions().stated:
@@ -6874,6 +6887,13 @@ def _cmd_web(args: argparse.Namespace) -> int:
             # global state — only the dashboard's disabled-toggle rendering
             # is.
             value = op == "autokick-on"
+            other = _other_agent_of_sid(store, sid)
+            if other is not None:
+                # (#146) The card for this session always reads "off": auto-
+                # kick restarts a claude whose phone link dropped. Storing a
+                # choice would answer "enabled" for something that never runs.
+                return False, (f"this is a {other} session: auto-kick reconnects Claude "
+                               "Code's Remote Control and does not apply to it"), False
             try:
                 _write_session_autokick_locked(sd, sid, value)
             except settings.SettingsError as exc:
