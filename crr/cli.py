@@ -6371,6 +6371,12 @@ def _cmd_launchd(args: argparse.Namespace) -> int:
 # hold running is the "succeeds loudly, protects nothing" defect wearing
 # an installer's clothes. An honest stated gap beats a half-working
 # installer, so the gap is stated everywhere this command speaks.
+#
+# It is printed on the SAME STREAM as the line it qualifies (#80): stdout
+# after a listing or a success, stderr after a failure or a refusal. On
+# stdout it was lost to anyone reading stderr alone (a redirect, a CI log
+# that splits the streams), who saw a failed install and nothing saying
+# keep-awake was never part of it.
 _SCHTASKS_NO_AWAKE = (
     "# NOTE: no keep-awake task is installed by this path — `crr awake` "
     "(the loop\n"
@@ -6402,6 +6408,7 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
         if shutil.which("schtasks.exe") is None:
             print("crr schtasks: schtasks.exe not found — not a Windows/WSL host; "
                   "nothing was removed", file=sys.stderr)
+            print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
             return 2
         if not _run_commands(scheduled_task.delete_task_commands(), "schtasks"):
             print("crr schtasks: task removal FAILED (see above)", file=sys.stderr)
@@ -6410,7 +6417,7 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
             # this command was ever responsible for -- and the keep-awake
             # loop was never one of them, so they must not go hunting for
             # a task to remove that does not exist.
-            print(_SCHTASKS_NO_AWAKE)
+            print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
             return 1
         print("removed watchdog + dashboard Scheduled Tasks")
         print(_SCHTASKS_NO_AWAKE)
@@ -6420,6 +6427,7 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
         if shutil.which("schtasks.exe") is None:
             print("crr schtasks: schtasks.exe not found — not a Windows/WSL host; "
                   "nothing was created", file=sys.stderr)
+            print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
             return 2
         if not _run_commands(cmds, "schtasks"):
             print("crr schtasks: task creation FAILED (see above)", file=sys.stderr)
@@ -6427,7 +6435,7 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
             # most: a PARTIAL install is the state in which a user is most
             # likely to assume the missing piece is the keep-awake one and
             # retry, rather than learning it was never offered here.
-            print(_SCHTASKS_NO_AWAKE)
+            print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
             return 1
         print("created watchdog + dashboard Scheduled Tasks")
         print(_SCHTASKS_NO_AWAKE)

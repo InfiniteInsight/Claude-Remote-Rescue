@@ -266,6 +266,13 @@ No tag or release has been cut yet. This section describes everything on
   reads the host's journal at all (it failed on that 1 GB journal and passed
   in CI): it fakes `journalctl` at the adapter boundary and fails if the real
   command is run.
+- `crr schtasks` prints its "no keep-awake task is installed by this path"
+  note on the same stream as the line it qualifies (#80). When `--install` or
+  `--uninstall` failed, "task creation FAILED" went to stderr and the note to
+  stdout, so anyone reading stderr alone saw the failure without it. On a
+  failure the note now goes to stderr; after a success and in the default
+  listing it stays on stdout. The refusal when `schtasks.exe` is not found,
+  which printed no note at all, now prints it on stderr too.
 - `crr reachable-at-boot` no longer reads "unknown — could not read the boot
   timestamps" just because `powershell.exe` is not on PATH (#85). The WSL
   boot read named it bare, so a PATH without the Windows directories

@@ -1663,8 +1663,12 @@ def test_schtasks_states_the_keep_awake_gap_on_the_install_path(monkeypatch, cap
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/fake/schtasks.exe")
     monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: True)
     assert cli.main(["schtasks", "--install"]) == 0
-    out = capsys.readouterr().out
-    assert "keep-awake" in out and "crr awake" in out
+    cap = capsys.readouterr()
+    assert "keep-awake" in cap.out and "crr awake" in cap.out
+    # #80: the note travels with the line it qualifies. On success that is
+    # "created ..." on stdout, and nothing is said on stderr.
+    assert cap.out.index("created watchdog") < cap.out.index("keep-awake")
+    assert cap.err == ""
 
 
 def test_schtasks_states_the_keep_awake_gap_even_when_the_install_fails(
@@ -1676,8 +1680,15 @@ def test_schtasks_states_the_keep_awake_gap_even_when_the_install_fails(
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/fake/schtasks.exe")
     monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: False)
     assert cli.main(["schtasks", "--install"]) == 1
-    out = capsys.readouterr().out
-    assert "keep-awake" in out and "crr awake" in out
+    cap = capsys.readouterr()
+    # #80: the FAILED line is on stderr, so the note that qualifies it is
+    # too. On stdout it vanished for anyone reading stderr alone (a
+    # redirect, a CI log that splits the streams), who then saw a failed
+    # install with nothing saying keep-awake was never part of it.
+    assert "task creation FAILED" in cap.err
+    assert "keep-awake" in cap.err and "crr awake" in cap.err
+    assert cap.err.index("task creation FAILED") < cap.err.index("keep-awake")
+    assert "keep-awake" not in cap.out
 
 
 def test_schtasks_states_the_keep_awake_gap_on_the_uninstall_path(
@@ -1687,5 +1698,54 @@ def test_schtasks_states_the_keep_awake_gap_on_the_uninstall_path(
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/fake/schtasks.exe")
     monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: True)
     assert cli.main(["schtasks", "--uninstall"]) == 0
-    out = capsys.readouterr().out
-    assert "keep-awake" in out and "crr awake" in out
+    cap = capsys.readouterr()
+    assert "keep-awake" in cap.out and "crr awake" in cap.out
+    assert cap.out.index("removed watchdog") < cap.out.index("keep-awake")
+    assert cap.err == ""
+
+
+def test_schtasks_states_the_keep_awake_gap_even_when_the_uninstall_fails(
+        monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_load_config", lambda: {
+        "watchdog_interval_seconds": 60, "dashboard_port": 8377})
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/fake/schtasks.exe")
+    monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: False)
+    assert cli.main(["schtasks", "--uninstall"]) == 1
+    cap = capsys.readouterr()
+    assert "task removal FAILED" in cap.err
+    assert "keep-awake" in cap.err and "crr awake" in cap.err
+    assert cap.err.index("task removal FAILED") < cap.err.index("keep-awake")
+    assert "keep-awake" not in cap.out
+
+
+@pytest.mark.parametrize("flag, said", [
+    ("--install", "nothing was created"),
+    ("--uninstall", "nothing was removed"),
+])
+def test_schtasks_states_the_keep_awake_gap_when_there_is_no_schtasks_exe(
+        monkeypatch, capsys, flag, said):
+    # #80, second finding: this refusal said nothing about keep-awake at all,
+    # the one place the command spoke without stating the gap.
+    monkeypatch.setattr(cli, "_load_config", lambda: {
+        "watchdog_interval_seconds": 60, "dashboard_port": 8377})
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli, "_run_commands",
+        lambda cmds, label: pytest.fail("a refusal must not run schtasks"))
+    assert cli.main(["schtasks", flag]) == 2
+    cap = capsys.readouterr()
+    assert said in cap.err
+    assert "keep-awake" in cap.err and "crr awake" in cap.err
+    assert cap.err.index(said) < cap.err.index("keep-awake")
+    assert cap.out == ""
+
+
+def test_schtasks_print_keeps_the_keep_awake_note_on_stdout(monkeypatch, capsys):
+    # The default listing is all stdout (it is meant to be read or piped as
+    # one piece), and the note is one of its `#` comment lines.
+    monkeypatch.setattr(cli, "_load_config", lambda: {
+        "watchdog_interval_seconds": 60, "dashboard_port": 8377})
+    assert cli.main(["schtasks"]) == 0
+    cap = capsys.readouterr()
+    assert cap.out.rstrip().endswith("`crr power` will report the hold either way.")
+    assert cap.err == ""
