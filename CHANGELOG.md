@@ -995,4 +995,24 @@ No tag or release has been cut yet. This section describes everything on
   (`ArchiveStore.path_for` building `f"{session_id}.json"` from an
   unvalidated sid) and a transcript-glob-injection hole reachable via a
   user-typed `claude -r '<sid>'`.
+- **A folder name can no longer run a command through tmux.** crr starts
+  every tmux session with `tmux new-session -s <name> -c <folder> -- <argv>`,
+  as an argv list. Two of tmux's own parsing rules still gave a folder name
+  meaning (both measured on tmux 3.4):
+  - tmux expands *formats* in `-c` and `-s`, and `#(command)` in a format
+    runs the command in a shell. Starting or reviving a session in a folder
+    named `#(touch PWNED)` created `PWNED` and then started the session in
+    the wrong directory. Such a folder can arrive inside a cloned
+    repository. crr now doubles every `#` in both values (`##` is tmux's
+    literal `#`).
+  - tmux ends a command at any word that ends in `;`, even after `--`, and
+    runs the following words as a new tmux command. A folder named `odd;`
+    made the start fail with "unknown command", and a final `;` was dropped
+    from any other word. crr now writes that `;` as `\;`, tmux's escape
+    for a literal one, in every word it passes.
 
+  Both fixes are in the one place crr builds that command
+  (`crr/adapters/tmux.py`), so New session, the watchdog's revivals, Reopen
+  and the dashboard reauth pane are all covered. Tests run a real tmux
+  against hostile folder names and assert the session starts in that folder
+  and nothing else happens.

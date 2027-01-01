@@ -155,6 +155,40 @@ def test_new_session_cmd_is_word_form_after_dashdash():
     ]
 
 
+@pytest.mark.parametrize("word, sent", [
+    ("plain", "plain"),
+    ("a;b", "a;b"),                 # only a FINAL semicolon is special to tmux
+    ("done;", "done\\;"),
+    (";", "\\;"),
+    ("back\\;", "back\\\\;"),         # a literal backslash-semicolon survives too
+    ("", ""),
+])
+def test_new_session_cmd_escapes_a_trailing_semicolon_in_every_word(word, sent):
+    # tmux reads a word that ENDS in ';' as the end of one command and the
+    # start of the next, even after `--` (measured on tmux 3.4: the word
+    # "hello;" arrived as "hello", and the word after it ran as a tmux
+    # command). `\;` is tmux's own escape for a literal one.
+    cmd = tmux._new_session_cmd(word, word, ["claude", word])
+    assert cmd == ["tmux", "new-session", "-d", "-s", sent, "-c", sent, "--", "claude", sent]
+
+
+def test_new_session_cmd_takes_the_format_meaning_out_of_the_name_and_folder():
+    # tmux expands FORMATS in -s and -c, and `#(command)` in a format runs
+    # the command in a shell (measured on tmux 3.4: a folder named
+    # `#(touch PWNED)` given to -c created PWNED). `##` is a literal `#`.
+    # The words after `--` are not expanded, so they are left as they are.
+    hostile = "/p/#(touch PWNED) #{session_name} ##x #S"
+    cmd = tmux._new_session_cmd("crr-#(id)", hostile, ["claude", "#(date) #{pane_pid}"])
+    assert cmd == [
+        "tmux", "new-session", "-d",
+        "-s", "crr-##(id)",
+        "-c", "/p/##(touch PWNED) ##{session_name} ####x ##S",
+        "--", "claude", "#(date) #{pane_pid}",
+    ]
+    # Both rules at once: the folder `#;` is sent as `##\;`.
+    assert tmux._new_session_cmd("n", "/p/#;", ["claude"])[6] == "/p/##\\;"
+
+
 def test_parse_sessions_drops_blank_lines():
     assert tmux._parse_sessions("a\nb\n\n") == {"a", "b"}
     assert tmux._parse_sessions("") == set()
@@ -382,6 +416,41 @@ def test_new_session_forwards_the_pane_title(tmp_path, monkeypatch):
 
         assert opt("set-titles") == "on"
         assert opt("set-titles-string") == "#{pane_title}"
+    finally:
+        subprocess.run(["tmux", "kill-server"], capture_output=True)
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None or os.name == "nt",
+                    reason="needs tmux and a POSIX sh")
+@pytest.mark.parametrize("folder", [
+    "odd;",                                       # unescaped: "unknown command", no session
+    "#(touch PWNED)",                             # unescaped: tmux RAN the command
+    "#(touch PWNED) %d #{session_name} ##z #S;",
+    "plain",
+])
+def test_a_hostile_folder_name_is_only_ever_a_folder(tmp_path, monkeypatch, folder):
+    # A folder name is data somebody else may have chosen (a directory inside
+    # a cloned repository, a folder made from the dashboard). tmux must start
+    # the session IN it, and run nothing because of it.
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path / "tmux"))
+    (tmp_path / "tmux").mkdir()
+    monkeypatch.delenv("TMUX", raising=False)
+    base = tmp_path / "base"
+    target = base / folder
+    target.mkdir(parents=True)
+    monkeypatch.chdir(base)        # where a `#(touch PWNED)` job would have run
+    out = tmp_path / "cwd.txt"
+    t = tmux.RealTmux(timeout_seconds=10)
+    try:
+        t.new_detached_session("crr-odd", str(target),
+                               ["sh", "-c", 'pwd > "$1"; sleep 30', "sh", str(out)])
+        deadline = time.monotonic() + 5
+        while not (out.exists() and out.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert out.read_text().strip() == str(target)
+        time.sleep(0.3)            # a format job is asynchronous
+        assert sorted(p.name for p in base.iterdir()) == [folder]
+        assert list(target.iterdir()) == []
     finally:
         subprocess.run(["tmux", "kill-server"], capture_output=True)
 
