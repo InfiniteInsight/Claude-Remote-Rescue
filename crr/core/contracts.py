@@ -85,7 +85,12 @@ JOURNAL_SCHEMA_VERSION = 4
 # has no way to tell this card from one the watchdog is about to revive.
 # `can_take_over` (#158) says Take over would act on it: true only with
 # `running_elsewhere`, and false when a sibling card is a copy crr itself runs.
-SESSIONS_CONTRACT_VERSION = 19
+# v20 adds `auth_reauth_state` to the PAYLOAD (#94): where the dashboard
+# reauth stands. `reauth_timeout_seconds` closes an abandoned sign-in, and a
+# v19 payload only withdrew the URL, which a reauth modal left open could not
+# tell from "no URL yet": it kept its link and code box, and Submit answered
+# "No reauth in progress". See REAUTH_STATES.
+SESSIONS_CONTRACT_VERSION = 20
 # v2 adds the plain-English `summary` list (restored 2026-08-08, #38 — this
 #    entry was deleted rather than superseded when v3 landed)
 # v3 adds `params` — the generating caps/lookback/timeout
@@ -350,6 +355,19 @@ AUTH_STATES = ("valid", "expiring", "expired", "unknown")
 #                        with `auth_state == "unknown"`.
 AUTH_SOURCES = ("credentials_file", "cli_probe", "none")
 
+# Where the dashboard reauth (`claude auth login` in a tmux pane) stands
+# (v20, #94):
+#   "none"      - no sign-in is running, and the last one did not time out:
+#                 none was started, it finished, or `crr web` was restarted.
+#   "active"    - a sign-in is waiting for its code. The only state
+#                 `auth_reauth_url` may accompany.
+#   "timed_out" - the last sign-in saw no activity for
+#                 `reauth_timeout_seconds` and crr closed it. Stays until a
+#                 new one starts or a login succeeds, so every device with
+#                 that sign-in on screen gets to see it, not only the one
+#                 whose poll ran the timeout.
+REAUTH_STATES = ("none", "active", "timed_out")
+
 # --------------------------------------------------------------------------
 # Canonical key lists.
 # --------------------------------------------------------------------------
@@ -423,7 +441,7 @@ SESSION_CARD_KEYS = (
 SESSIONS_PAYLOAD_KEYS = (
     "contract", "sessions",
     "auth_state", "auth_expires_in_seconds", "auth_reauth_url",
-    "auth_source",
+    "auth_source", "auth_reauth_state",
 )
 
 DIAGNOSTICS_PAYLOAD_KEYS = (
@@ -695,11 +713,19 @@ def validate_sessions_payload(payload: Any) -> None:
             payload["auth_expires_in_seconds"], int,
             "/api/sessions 'auth_expires_in_seconds'",
         )
+    # v20: where the dashboard reauth stands.
+    _require_enum(payload["auth_reauth_state"], REAUTH_STATES,
+                  "/api/sessions 'auth_reauth_state'")
     if payload["auth_reauth_url"] is not None:
         _require_type(
             payload["auth_reauth_url"], str,
             "/api/sessions 'auth_reauth_url'",
         )
+        if payload["auth_reauth_state"] != "active":
+            raise ContractError(
+                "/api/sessions 'auth_reauth_url' without an active reauth: "
+                "the link's sign-in is not running"
+            )
 
 
 # --------------------------------------------------------------------------

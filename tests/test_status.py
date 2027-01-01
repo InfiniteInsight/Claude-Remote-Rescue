@@ -594,6 +594,7 @@ def test_auth_fields_default_to_unknown_and_validate():
     assert payload["auth_state"] == "unknown"
     assert payload["auth_expires_in_seconds"] is None
     assert payload["auth_reauth_url"] is None
+    assert payload["auth_reauth_state"] == "none"
     contracts.validate_sessions_payload(payload)
 
 
@@ -606,7 +607,9 @@ def test_auth_fields_are_wired_through_and_validate():
         auth_state="expiring",
         auth_expires_in_seconds=3600,
         auth_reauth_url="https://example.ts.net/reauth",
+        auth_reauth_state="active",
     )
+    assert payload["auth_reauth_state"] == "active"
     assert payload["auth_state"] == "expiring"
     assert payload["auth_expires_in_seconds"] == 3600
     assert payload["auth_reauth_url"] == "https://example.ts.net/reauth"

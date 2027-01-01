@@ -897,6 +897,16 @@ No tag or release has been cut yet. This section describes everything on
   `zombie_strikes` limit, both the success and the refusal now say the next
   sweep archives it as `gave-up` instead of reviving it, and to Reopen it to
   keep it.
+- The reauth dialog is told when its sign-in times out (#94). When
+  `reauth_timeout_seconds` closed an abandoned sign-in, a dialog still open on
+  it kept showing the link and the code box, and Submit answered "No reauth in
+  progress". The dialog now says the sign-in timed out and offers **Start
+  again**; a code sent to a closed sign-in is told the same. It does the same
+  when the sign-in is gone because the dashboard was restarted. A new sign-in
+  also starts with an empty code box and a working Submit button, which a code
+  sent earlier used to leave disabled. `/api/sessions` carries the new
+  `auth_reauth_state` (`none`, `active`, `timed_out`), which makes it sessions
+  contract v20.
 
 ### Security
 

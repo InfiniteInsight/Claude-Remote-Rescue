@@ -7038,6 +7038,60 @@ def test_an_abandoned_reauth_times_out_on_a_later_poll(tmp_path, monkeypatch, ca
     assert len(fake_tmux.new_session_calls) == 2
 
 
+def test_the_payload_says_when_a_reauth_timed_out(tmp_path, monkeypatch):
+    """(#94) A modal left open has to be told its sign-in is gone. The state
+    stays "timed_out" on later polls, so every device showing that modal
+    sees it, until a new reauth starts."""
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+
+    assert captured["provider"]()["auth_reauth_state"] == "none"
+    assert captured["reauth_provider"]()[0] is True
+    assert captured["provider"]()["auth_reauth_state"] == "active"
+
+    clock[0] += 601
+    assert captured["provider"]()["auth_reauth_state"] == "timed_out"
+    assert captured["provider"]()["auth_reauth_state"] == "timed_out"
+
+    assert captured["reauth_provider"]()[0] is True
+    assert captured["provider"]()["auth_reauth_state"] == "active"
+
+
+def test_a_code_sent_to_a_timed_out_reauth_is_told_why(tmp_path, monkeypatch):
+    """(#94) "No reauth in progress" says nothing to someone looking at a
+    link and a code box."""
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    assert captured["reauth_provider"]()[0] is True
+    clock[0] += 601
+    captured["provider"]()
+
+    ok, msg, _deg = captured["reauth_code_provider"]("abc123")
+    assert ok is False
+    assert "timed out" in msg and "Reauth" in msg
+    assert fake_tmux.send_keys_calls == []
+
+
+def test_a_code_with_no_reauth_ever_started_keeps_the_plain_refusal(tmp_path, monkeypatch):
+    captured, _clock = _expired_reauth_web(tmp_path, monkeypatch, FakeReauthTmux())
+    ok, msg, _deg = captured["reauth_code_provider"]("abc123")
+    assert ok is False and msg == "No reauth in progress"
+
+
+def test_a_finished_login_reports_no_reauth_state(tmp_path, monkeypatch):
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    monkeypatch.setattr(cli, "_post_reauth_recovery", lambda *a, **kw: None)
+    assert captured["provider"]()["auth_state"] == "expired"
+    assert captured["reauth_provider"]()[0] is True
+    assert captured["provider"]()["auth_reauth_state"] == "active"
+
+    _write_creds(tmp_path / ".credentials.json", clock[0], expired=False)
+    payload = captured["provider"]()
+    assert payload["auth_state"] == "valid"
+    assert payload["auth_reauth_state"] == "none"
+
+
 def test_a_stale_reauth_does_not_refuse_a_new_one_before_any_poll(tmp_path, monkeypatch):
     """The poll is what normally notices, but an attempt that arrives first
     must not be told "already in progress" about a flow that has timed out."""

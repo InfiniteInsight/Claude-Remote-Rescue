@@ -6023,6 +6023,10 @@ def _cmd_web(args: argparse.Namespace) -> int:
     # (#94) When the flow last saw activity: its start, or a submitted
     # code. None while no reauth is active. See `_reauth_abandoned`.
     _reauth_last_activity: float | None = None
+    # (#94) The last flow was closed by the timeout. Served as
+    # `auth_reauth_state` so a modal still showing that flow's link learns
+    # it is gone; cleared by a new flow or a login that succeeds.
+    _reauth_timed_out = False
     _prev_auth_state = "unknown"
 
     def reauth_provider() -> tuple[bool, str, bool]:
@@ -6036,7 +6040,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         socket open for however long ``claude auth login`` takes to print
         its URL.
         """
-        nonlocal _reauth_active, _reauth_url, _reauth_last_activity
+        nonlocal _reauth_active, _reauth_url, _reauth_last_activity, _reauth_timed_out
         with _reauth_lock:
             if _reauth_active and not _reauth_abandoned():
                 return (False, "Reauth already in progress", False)
@@ -6048,6 +6052,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
             # "is tmux installed?" until the session was killed by hand.
             _cleanup_reauth()
             _reauth_active = True
+            _reauth_timed_out = False
             _reauth_last_activity = time.time()
         try:
             tmux_spawner.new_detached_session(
@@ -6099,6 +6104,9 @@ def _cmd_web(args: argparse.Namespace) -> int:
         nonlocal _reauth_last_activity
         with _reauth_lock:
             if not _reauth_active:
+                if _reauth_timed_out:
+                    return (False, "That sign-in timed out and was closed — "
+                                   "press Reauth for a new link", False)
                 return (False, "No reauth in progress", False)
             # Someone is working on it: the abandonment clock starts over,
             # so a code pasted late is not cut off mid-exchange (#94).
@@ -6125,7 +6133,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         _reauth_last_activity = None
 
     def provider() -> dict:
-        nonlocal _prev_auth_state, _reauth_url
+        nonlocal _prev_auth_state, _reauth_url, _reauth_timed_out
         now = _now()
         if _guessed_upgradable(store, now):
             with mutation_lock(sd):
@@ -6157,6 +6165,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
                     and auth_state_value in ("valid", "expiring")):
                 recovery_needed = True
                 _cleanup_reauth()
+                _reauth_timed_out = False
             elif _reauth_active and _reauth_abandoned():
                 # (#94) Checked after the success transition on purpose: a
                 # login that finished while nobody was polling is a login,
@@ -6167,7 +6176,13 @@ def _cmd_web(args: argparse.Namespace) -> int:
                       "a new reauth can be started from the dashboard",
                       file=sys.stderr)
                 _cleanup_reauth()
+                _reauth_timed_out = True
             _prev_auth_state = auth_state_value
+            # Read together under the lock: a URL is only ever served beside
+            # "active" (the contract refuses any other pairing).
+            reauth_state_value = ("active" if _reauth_active
+                                  else "timed_out" if _reauth_timed_out else "none")
+            reauth_url_value = _reauth_url if _reauth_active else None
         if recovery_needed:
             _post_reauth_recovery(store, archive, boot, probe, controller, flags,
                                    config, sd, tmux_spawner)
@@ -6201,8 +6216,9 @@ def _cmd_web(args: argparse.Namespace) -> int:
             autokick_session_overrides=settings_store.read_session_overrides(),
             auth_state=auth_state_value,
             auth_expires_in_seconds=auth_expires_in_seconds,
-            auth_reauth_url=_reauth_url,
+            auth_reauth_url=reauth_url_value,
             auth_source=auth_source_value,
+            auth_reauth_state=reauth_state_value,
         )
         contracts.validate_sessions_payload(payload)
         return payload

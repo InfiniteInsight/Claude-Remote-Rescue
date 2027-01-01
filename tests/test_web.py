@@ -1170,10 +1170,13 @@ def test_page_take_over_shows_progress_and_stays_disabled_across_polls():
     assert "Taking over" in page
 
 
-def test_page_version_is_86():
-    """v86: Take over shows progress while it waits: a sticky notice, and a
+def test_page_version_is_87():
+    """v87: the reauth modal is told when its sign-in times out (or is otherwise
+    gone): the link and code box give way to a notice and a Start again
+    button, instead of a Submit that answers "No reauth in progress" (#94).
+    (v86: Take over shows progress while it waits: a sticky notice, and a
     "Taking over…" button that stays disabled when a poll rebuilds the card
-    (#164).
+    (#164).)
     (v85: the "Reauth in progress" badge reopens the reauth modal at its
     sign-in step, so a reload or a Cancel in the middle of a reauth is no
     longer a dead end (#95).)
@@ -1292,7 +1295,7 @@ def test_page_version_is_86():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 86
+    assert web.PAGE_VERSION == 87
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
@@ -3419,3 +3422,56 @@ def test_reauth_button_still_starts_a_reauth():
     fn = fn[:fn.index("\n}\n")]
     assert "authBadgeButton('Reauth')" in fn
     assert "btn.onclick = startReauth;" in fn
+
+
+# --------------------------------------------------------------------------
+# The reauth modal is told when its sign-in ends without a login (#94). The
+# timeout only withdrew the URL, so a modal left open kept its link and code
+# box, and Submit answered "No reauth in progress".
+# --------------------------------------------------------------------------
+
+def test_reauth_modal_is_told_when_its_sign_in_times_out():
+    page = web.render_page()
+    script = _auth_badge_script(page)
+    assert "var rs = data.auth_reauth_state;" in script
+    # Only a sign-in this page has seen running can end: a "timed_out" left
+    # over from an earlier flow says nothing about one just started.
+    assert "if (rs === 'active') {" in script
+    assert "reauthLive = true;" in script
+    assert "reauthEnded(rs === 'timed_out');" in script
+    start = page[page.index("function startReauth()"):]
+    start = start[:start.index("\n}\n")]
+    assert "reauthLive = false;" in start
+
+
+def test_reauth_ended_notice_replaces_the_link_and_the_code_box():
+    page = web.render_page()
+    fn = page[page.index("function reauthEnded(timedOut)"):]
+    fn = fn[:fn.index("\n}\n")]
+    # A modal that is closed is left alone; the badge already says expired.
+    assert "modal.style.display !== 'flex'" in fn
+    assert "timed out" in fn
+    assert "getElementById('reauthCodeSection').style.display = 'none'" in fn
+    assert "removeAttribute('href')" in fn
+    assert "getElementById('reauthRestartBtn').hidden = false" in fn
+    assert "innerHTML" not in fn
+    assert 'id="reauthRestartBtn"' in page
+    assert 'onclick="startReauth()" hidden' in page
+
+
+def test_reauth_start_again_button_goes_away_with_a_new_sign_in():
+    page = web.render_page()
+    for name in ("function startReauth()", "function showReauthStep(url)"):
+        fn = page[page.index(name):]
+        fn = fn[:fn.index("\n}\n")]
+        assert "getElementById('reauthRestartBtn').hidden = true" in fn, name
+
+
+def test_a_new_sign_in_starts_with_a_usable_code_box():
+    # Submit is left disabled once a code is sent. A sign-in started after
+    # that one ended must not inherit the dead button or the old code.
+    page = web.render_page()
+    fn = page[page.index("function startReauth()"):]
+    fn = fn[:fn.index("\n}\n")]
+    assert "getElementById('reauthSubmitBtn').disabled = false" in fn
+    assert "getElementById('reauthCodeInput').value = ''" in fn

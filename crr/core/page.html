@@ -727,6 +727,7 @@
       <input id="reauthCodeInput" type="text" style="width:100%; padding:6px; margin:8px 0; box-sizing:border-box; background:#1c222c; color:#cdd3dd; border:1px solid #2f3745; border-radius:6px;" />
       <button id="reauthSubmitBtn" onclick="submitReauthCode()">Submit code</button>
     </div>
+    <button id="reauthRestartBtn" onclick="startReauth()" hidden>Start again</button>
     <button onclick="cancelReauth()" style="margin-top:8px;">Cancel</button>
   </div>
 </div>
@@ -1549,6 +1550,17 @@ function renderAuthBadge(data) {
   badge.onclick = null;
   badge.removeAttribute('title');
 
+  // (#94) Follow the sign-in itself, not only its URL. One this page saw
+  // running that is no longer "active" has ended: by a login (the branch
+  // below says so), by reauth_timeout_seconds, or with a restarted crr web.
+  var rs = data.auth_reauth_state;
+  if (rs === 'active') {
+    reauthLive = true;
+  } else if (reauthLive) {
+    reauthLive = false;
+    if (state !== 'valid' && state !== 'expiring') reauthEnded(rs === 'timed_out');
+  }
+
   // `unknown` used to be handled HERE, alongside `valid` — same blank
   // badge, same early return. That is the bug: on any host that keeps no
   // credentials file (macOS login Keychain, a relocated
@@ -1645,6 +1657,7 @@ function reauthButton() {
 // the code it hands back. The URL was read off a terminal pane, so it is
 // written as text and as an href, never as markup.
 function showReauthStep(url) {
+  document.getElementById('reauthRestartBtn').hidden = true;
   document.getElementById('reauthStatus').textContent = 'Open this link to sign in:';
   var a = document.getElementById('reauthUrl');
   a.textContent = url;
@@ -1663,6 +1676,28 @@ function reopenReauth(url) {
   document.getElementById('reauthCodeInput').focus();
 }
 
+// (#94) Whether the server has reported the current sign-in as running.
+// Set by a poll, cleared by startReauth: a "timed_out" still being served
+// for an EARLIER sign-in must not end one that was only just started.
+var reauthLive = false;
+
+// The sign-in this modal is showing ended without a login. Its link and
+// code box would only lead to "No reauth in progress", so they go, and the
+// way forward is offered instead. A closed modal is left alone: the badge
+// is back to "Login expired" with its Reauth button.
+function reauthEnded(timedOut) {
+  var modal = document.getElementById('reauthModal');
+  if (!modal || modal.style.display !== 'flex') return;
+  document.getElementById('reauthStatus').textContent = timedOut
+    ? 'This sign-in timed out waiting for its code, and was closed. Start again to get a new link.'
+    : 'This sign-in is no longer running on the host. Start again to get a new link.';
+  var a = document.getElementById('reauthUrl');
+  a.textContent = '';
+  a.removeAttribute('href');
+  document.getElementById('reauthCodeSection').style.display = 'none';
+  document.getElementById('reauthRestartBtn').hidden = false;
+}
+
 function formatDuration(seconds) {
   if (seconds == null || seconds <= 0) return '—';
   var d = Math.floor(seconds / 86400);
@@ -1675,6 +1710,11 @@ function formatDuration(seconds) {
 function startReauth() {
   var modal = document.getElementById('reauthModal');
   modal.style.display = 'flex';
+  reauthLive = false;
+  document.getElementById('reauthRestartBtn').hidden = true;
+  // A code sent to the sign-in before this one left Submit disabled.
+  document.getElementById('reauthSubmitBtn').disabled = false;
+  document.getElementById('reauthCodeInput').value = '';
   document.getElementById('reauthStatus').textContent = 'Starting auth flow…';
   document.getElementById('reauthCodeSection').style.display = 'none';
   document.getElementById('reauthUrl').textContent = '';

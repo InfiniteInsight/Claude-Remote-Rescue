@@ -1,4 +1,4 @@
-"""Status assembler — journal entries -> /api/sessions payload (contract v19).
+"""Status assembler — journal entries -> /api/sessions payload (contract v20).
 
 Pure core: takes already-scanned entries plus the BootIdentity and
 ProcessProbe ports, classifies each entry, and emits the versioned
@@ -180,6 +180,7 @@ def assemble_sessions(
     auth_expires_in_seconds: int | None = None,
     auth_reauth_url: str | None = None,
     auth_source: str = "none",
+    auth_reauth_state: str = "none",
 ) -> dict[str, Any]:
     """Build the /api/sessions payload for ``entries``.
 
@@ -241,6 +242,10 @@ def assemble_sessions(
     only it can populate ``auth_expires_in_seconds`` or justify an
     ``"expiring"`` warning. A ``"cli_probe"`` answer is a bare
     signed-in-or-not, and the page must not dress it up as a countdown.
+
+    ``auth_reauth_state`` (v20) is where the dashboard's own reauth flow
+    stands (``contracts.REAUTH_STATES``). Only ``crr web`` runs one, so
+    every other caller keeps the default.
     """
     autokick_session_overrides = autokick_session_overrides or {}
     reachability_by_sid = reachability_by_sid or {}
@@ -362,4 +367,5 @@ def assemble_sessions(
         "auth_expires_in_seconds": auth_expires_in_seconds,
         "auth_reauth_url": auth_reauth_url,
         "auth_source": auth_source,
+        "auth_reauth_state": auth_reauth_state,
     }

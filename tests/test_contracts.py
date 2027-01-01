@@ -88,6 +88,7 @@ def _sessions_payload():
         "auth_expires_in_seconds": None,
         "auth_reauth_url": None,
         "auth_source": "none",
+        "auth_reauth_state": "none",
     }
 
 
@@ -418,7 +419,7 @@ def test_valid_sessions_payload_passes():
     contracts.validate_sessions_payload(_sessions_payload())
 
 
-def test_sessions_contract_version_is_19():
+def test_sessions_contract_version_is_20():
     # v4 adds last_active (T-A) + context_pressure (F2) to the session card.
     # v7 adds remote_control (spec 2026-08-07 — dropped-Remote-Control watchdog).
     # v8 adds autokick (same spec, Slice 3).
@@ -450,7 +451,9 @@ def test_sessions_contract_version_is_19():
     # interchangeable: only `credentials_file` carries timestamps. A v17
     # consumer would read a `cli_probe` "expired" as if a countdown came
     # with it.
-    assert contracts.SESSIONS_CONTRACT_VERSION == 19
+    # v20 adds `auth_reauth_state` to the PAYLOAD: the dashboard reauth's
+    # own state, so a modal left open learns its sign-in timed out (#94).
+    assert contracts.SESSIONS_CONTRACT_VERSION == 20
 
 
 def test_states_enum_includes_parked():
@@ -661,6 +664,7 @@ def test_sessions_payload_validates_auth_state_enum():
         "auth_expires_in_seconds": None,
         "auth_reauth_url": None,
         "auth_source": "none",
+        "auth_reauth_state": "none",
     }
     with pytest.raises(contracts.ContractError, match="auth_state"):
         contracts.validate_sessions_payload(payload)
@@ -675,6 +679,7 @@ def test_sessions_payload_accepts_valid_auth_fields():
             "auth_expires_in_seconds": 86400 if state != "unknown" else None,
             "auth_reauth_url": None,
             "auth_source": "none",
+            "auth_reauth_state": "none",
         }
         contracts.validate_sessions_payload(payload)  # should not raise
 
@@ -687,6 +692,7 @@ def test_sessions_payload_rejects_non_int_auth_expires_in_seconds():
         "auth_expires_in_seconds": "soon",
         "auth_reauth_url": None,
         "auth_source": "none",
+        "auth_reauth_state": "none",
     }
     with pytest.raises(contracts.ContractError, match="auth_expires_in_seconds"):
         contracts.validate_sessions_payload(payload)
@@ -700,6 +706,7 @@ def test_sessions_payload_rejects_non_str_auth_reauth_url():
         "auth_expires_in_seconds": None,
         "auth_reauth_url": 7,
         "auth_source": "none",
+        "auth_reauth_state": "none",
     }
     with pytest.raises(contracts.ContractError, match="auth_reauth_url"):
         contracts.validate_sessions_payload(payload)
@@ -1053,6 +1060,7 @@ def test_sessions_payload_validates_auth_source_enum():
         "auth_expires_in_seconds": None,
         "auth_reauth_url": None,
         "auth_source": "guesswork",
+        "auth_reauth_state": "none",
     }
     with pytest.raises(contracts.ContractError, match="auth_source"):
         contracts.validate_sessions_payload(payload)
@@ -1067,6 +1075,7 @@ def test_sessions_payload_accepts_every_auth_source():
             "auth_expires_in_seconds": None,
             "auth_reauth_url": None,
             "auth_source": source,
+            "auth_reauth_state": "none",
         }
         contracts.validate_sessions_payload(payload)  # should not raise
 
@@ -1083,6 +1092,7 @@ def test_sessions_payload_requires_auth_source():
         "auth_state": "expired",
         "auth_expires_in_seconds": None,
         "auth_reauth_url": None,
+        "auth_reauth_state": "none",
     }
     with pytest.raises(contracts.ContractError, match="missing key"):
         contracts.validate_sessions_payload(payload)
@@ -1340,3 +1350,54 @@ def test_invalid_qr_payload_is_refused(mutate):
     mutate(payload)
     with pytest.raises(contracts.ContractError):
         contracts.validate_qr_payload(payload)
+
+
+# --- auth_reauth_state (v20) ---------------------------------------------------
+
+
+def _reauth_payload(**over):
+    payload = {
+        "contract": contracts.SESSIONS_CONTRACT_VERSION,
+        "sessions": [],
+        "auth_state": "expired",
+        "auth_expires_in_seconds": None,
+        "auth_reauth_url": None,
+        "auth_source": "none",
+        "auth_reauth_state": "none",
+    }
+    payload.update(over)
+    return payload
+
+
+def test_reauth_states_enum_members():
+    assert contracts.REAUTH_STATES == ("none", "active", "timed_out")
+
+
+def test_sessions_payload_accepts_every_reauth_state():
+    for state in contracts.REAUTH_STATES:
+        contracts.validate_sessions_payload(_reauth_payload(auth_reauth_state=state))
+
+
+def test_sessions_payload_validates_the_reauth_state_enum():
+    with pytest.raises(contracts.ContractError, match="auth_reauth_state"):
+        contracts.validate_sessions_payload(_reauth_payload(auth_reauth_state="abandoned"))
+
+
+def test_sessions_payload_requires_the_reauth_state():
+    """A v19-shaped payload is now incomplete — the point of the bump."""
+    payload = _reauth_payload()
+    del payload["auth_reauth_state"]
+    with pytest.raises(contracts.ContractError, match="missing key"):
+        contracts.validate_sessions_payload(payload)
+
+
+def test_a_reauth_url_only_comes_with_an_active_reauth():
+    """The URL belongs to a running flow. One served beside "timed_out" would
+    send the user to a link whose pane is gone."""
+    url = "https://claude.com/cai/oauth/authorize?code=true"
+    contracts.validate_sessions_payload(
+        _reauth_payload(auth_reauth_url=url, auth_reauth_state="active"))
+    for state in ("none", "timed_out"):
+        with pytest.raises(contracts.ContractError, match="auth_reauth_url"):
+            contracts.validate_sessions_payload(
+                _reauth_payload(auth_reauth_url=url, auth_reauth_state=state))
