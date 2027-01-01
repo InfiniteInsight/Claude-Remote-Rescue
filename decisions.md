@@ -91,8 +91,103 @@ Work described here is on branch `claude/crr-expired-login-mobile-r23of2`.
   time may change `crr/core/page.html` and the config defaults version,
   because each is a single line that two branches cannot both bump.
 
+## D6. Settings are now range-checked (#183): what happens to a bad value
+
+- **Question:** When `config.toml` holds a value outside its allowed
+  range, drop that one key or ignore the whole file?
+- **Options:** (a) drop the one key; (b) set the whole file aside, which
+  is what a wrong-typed value already does.
+- **Picked:** (b), for consistency with the existing wrong-type handling.
+  `crr config set` refuses a bad value with exit 2 and writes nothing.
+- **Watch out on upgrade:** if your `config.toml` holds a value that is
+  now out of range, the whole file is ignored and crr runs on defaults
+  until you fix it. `crr doctor` reports this. The zeros that are now
+  refused and that you might have set: `zombie_strikes`,
+  `host_death_max_revivals`, `bridge_kick_max_attempts`,
+  `host_death_stable_seconds`, `diagnose_lookback_boots`,
+  `wsl_repair_run_timeout_seconds`, `rescue_prompt_timeout_seconds`.
+- **Also picked:** ceilings are real limits only (a 32-bit millisecond
+  timer for seconds, a TCP port range, and so on), never "more than I'd
+  advise". `crr config --effective --json` went to contract v2 and now
+  carries each key's range, for the tray's Settings tab.
+- **To reverse:** change (b) to (a) in `crr/core/config.py`; loosen any
+  single bound in the `BOUNDS` table there.
+
+## D7. Three functions only tests called
+
+- **Question:** Wire in, delete, or keep?
+- **Picked:**
+  - `linger_enabled`: wired into `crr doctor` as a `linger` line on
+    Linux and WSL. The plan that wrote it meant it to confirm linger, and
+    doctor only showed the consequence after a failed reboot. Doctor now
+    runs `loginctl`.
+  - `KickHistoryStore.last_attempt`: deleted. Nothing in production read
+    it.
+  - `_discoverable_rows`, and `discovery.untracked` which only it called:
+    deleted, as their own commit so it can be reverted alone. Both were
+    superseded when the Discoverable panel was paginated.
+- **To reverse:** revert the commit in question.
+
+## D8. #101: a revived archive record that cannot take a journal slot
+
+- **Question:** The main path of #101 was already fixed. A leftover was
+  found: when the revived pane's pid is unknown and the old pid belongs to
+  another shell, nothing was written, the strike was lost, and the
+  watchdog revived the session on every pass without ever giving up
+  (reproduced: 8 spawns with a strike cap of 3). Fix it now?
+- **Picked:** yes. The strike is written to the archive record, and a
+  record whose session is alive in tmux is journaled so it gets a card.
+- **To reverse:** revert that commit.
+
+## D9. `crr tunnel up` and `crr deploy` (#182, #181)
+
+- **Question (tunnel):** When the real dashboard port cannot be
+  determined, refuse or fall back to the configured port?
+- **Picked:** fall back and say so on stderr. Refusing would break every
+  host with no systemd unit (macOS, or `crr web` started by hand). The
+  dashboard's own tunnel controls had the same bug and now use the port
+  that dashboard process is serving on.
+- **Question (deploy):** With no crr-web unit loaded, still attempt the
+  restart or refuse like `crr service stop`?
+- **Picked:** refuse. The issue asks for fail-closed. This reverses one
+  previously pinned test. On macOS the message still points at
+  `crr systemd --install`, which is no more helpful there than before.
+- **To reverse:** each is one branch in `crr/cli.py`.
+
+## D10. `powershell.exe` lookup (#85)
+
+- **Question:** Try the well-known absolute path first, or PATH first?
+- **Picked:** PATH first, then the absolute path under the Windows mount.
+  No change for hosts that work today. Only the boot-facts read
+  (`reachable-at-boot`, `crr holder`) uses the new lookup; other callers
+  still name `powershell.exe` bare.
+- **Not verified:** on a real WSL host with a stripped PATH.
+
 ---
 
 ## Issues that look done (for the owner to close)
 
-_None yet. Filled in as work lands._
+Closed by me, because the fix was already on `main`:
+
+- **#99** shim deregister hard-delete. Closed with a comment naming the
+  three tests on `main` that pin the fix.
+
+Will close when pull request #209 merges (`Closes #N` in its body):
+
+- **#207** new session from the dashboard.
+- **#183** settings range checks.
+- **#101** archive-revived sessions (the leftover described in D8).
+- **#182**, **#181**, **#85**, **#80** CLI fixes.
+
+Left open on purpose, for the owner to decide:
+
+- **#100** post-reboot pid reuse. The fix (a revive pass at shell start)
+  is on `main`, and this branch adds an end-to-end test that fails without
+  it. One gap remains: with tmux not installed nothing revives, and the
+  superseded session is visible only in `crr archive --list` and the
+  Discoverable panel. Close it, or keep it open for that gap.
+- **#176** slow diagnostics on a large journal. The test no longer reads
+  the host journal, and the four `journalctl` queries now run side by
+  side, so the wait is one timeout instead of four. Not done: bounding
+  the two full-boot scans with a time window, which needs a new config
+  key.
