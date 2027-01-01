@@ -254,6 +254,23 @@ No tag or release has been cut yet. This section describes everything on
   - The parent must be an enterable directory; one crr cannot confirm is
     refused. The mode comes from the service's umask.
   - Off with `new_session = false` (503), like `/api/new-session`.
+- **A limit on sessions started from the dashboard.** A start is refused
+  while `new_session_max_live` (8; `0` = no limit) sessions started by
+  **+ New session** or `crr new` are still running, with a message that
+  names the setting. Until now nothing bounded how many `claude` processes
+  one dashboard visitor could start.
+  - The journal entry of such a session now carries `origin:
+    "new-session"`, which makes the journal schema v5. crr counts entries
+    with that mark whose tmux session is live; sessions started in a
+    terminal, adopted or revived never count. An unreadable tmux refuses
+    the start.
+  - Entries written by earlier versions stay valid as they are and read as
+    `origin: null`. **Rolling back:** a crr older than this one does not
+    read a v5 entry. It skips each one as unreadable (`crr status` and
+    `crr doctor` name the files) until you upgrade again, as with every
+    earlier journal version.
+  - Config defaults v38 also adds `new_session_max_live`; it applies on a
+    dashboard restart (`crr new` reads it each time).
 
 ### Changed
 

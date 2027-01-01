@@ -1920,6 +1920,7 @@ def _live_entry(pid, boot_id):
         "revived_boot": None,
         "revived_at": None,
         "host_deaths": 0,
+        "origin": None,
     }
 
 
@@ -10892,6 +10893,60 @@ def test_web_new_session_settle_zero_skips_the_wait_and_the_check(tmp_path, monk
     ok, _message, _degraded = captured["new_session_provider"](str(home / "projects" / "crr"))
     assert ok and sleeps == []
     assert len(JournalStore(sd).scan().entries) == 1
+
+
+@_posix_paths
+def test_web_new_session_stops_at_the_configured_limit(tmp_path, monkeypatch):
+    captured, fake, home, sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_max_live": 2})
+    proj = str(home / "projects" / "crr")
+    fake._pane_pid = 4242
+    assert captured["new_session_provider"](proj)[0]
+    fake._pane_pid = 4243
+    assert captured["new_session_provider"](proj)[0]
+    fake._pane_pid = 4244
+    ok, message, _degraded = captured["new_session_provider"](proj)
+    assert not ok and "new_session_max_live" in message and "2" in message
+    assert len(fake.new_session_calls) == 2
+    entries = JournalStore(sd).scan().entries
+    assert [e["origin"] for e in entries] == ["new-session", "new-session"]
+    # One of them ends: its place is free again.
+    fake._live.discard(entries[0]["tmux_session"])
+    assert captured["new_session_provider"](proj)[0]
+
+
+@_posix_paths
+def test_web_new_session_limit_zero_is_no_limit(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_max_live": 0})
+    proj = str(home / "projects" / "crr")
+    for pane in range(5000, 5012):
+        fake._pane_pid = pane
+        assert captured["new_session_provider"](proj)[0]
+    assert len(fake.new_session_calls) == 12
+
+
+@_posix_paths
+def test_cmd_new_counts_against_the_same_limit(tmp_path, monkeypatch, capsys):
+    from crr.adapters import tmux
+    home = tmp_path / "home"
+    (home / "projects").mkdir(parents=True)
+    set_home(monkeypatch, str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sd = tmp_path / "state"
+    sd.mkdir()
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    monkeypatch.setattr(cli, "_load_config", lambda: cfg.Config({"new_session_max_live": 1}))
+    fake = FakeNewSessionTmux()
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: fake)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cli, "_resolve_service_bin", lambda _explicit: "/opt/crr/bin/crr")
+    assert cli.main(["new", str(home / "projects")]) == 0
+    capsys.readouterr()
+    fake._pane_pid = 4243
+    assert cli.main(["new", str(home / "projects")]) == 2
+    assert "new_session_max_live" in capsys.readouterr().err
+    assert len(fake.new_session_calls) == 1
 
 
 @_posix_paths

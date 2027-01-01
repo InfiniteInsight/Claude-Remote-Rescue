@@ -175,6 +175,15 @@ dashboard service can already do in a shell:
     runs, and Claude Code stores it in the conversation's transcript like
     any message. Do not put a secret in it.
 
+- **A limit on how many.** Each start is a `claude` process, so one request
+  after another could exhaust the host. crr refuses a start while
+  `new_session_max_live` (8) sessions it started are still running, from
+  the dashboard and from `crr new` alike. It counts journal entries that
+  carry the mark crr wrote when it started them (`origin: "new-session"`)
+  and whose tmux session tmux itself lists as live; it never guesses from a
+  name. If tmux cannot say what is running, the start is refused. Sessions
+  you started in a terminal, adopted or revived are not counted and are
+  never refused by this. `0` removes the limit.
 - **Creating one folder.** `POST /api/mkdir` takes exactly `parent` and
   `name` and makes that one directory, as a plain `mkdir` by the service
   user (mode from its umask).

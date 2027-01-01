@@ -108,6 +108,9 @@ page's controls for these are still to come, and each is described in
   `"cwd"`, and the session starts with that message. From the dashboard
   this needs the dashboard login to be on; `crr new DIR --prompt TEXT` does
   the same from a shell.
+- **A limit.** At most `new_session_max_live` (8) sessions started this way
+  run at once; the next start is refused until one ends. Sessions you
+  started in a terminal do not count. `0` means no limit.
 - **A new folder.** `POST /api/mkdir` with `{"parent", "name"}` creates one
   folder inside a folder that exists: no missing parents, nothing
   overwritten, and a name that is a single plain component.

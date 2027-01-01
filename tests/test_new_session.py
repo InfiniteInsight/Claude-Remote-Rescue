@@ -27,7 +27,7 @@ _NOW = "2026-12-31T00:00:00+00:00"
 _SID = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 _NAME = f"crr-{_SID}"
 # The limits ``start`` requires from its caller (config keys in production).
-_LIMITS = {"prompt_max_bytes": 8000}
+_LIMITS = {"prompt_max_bytes": 8000, "max_live": 8}
 
 
 class FakeBrowser:
@@ -502,6 +502,8 @@ def test_start_journals_the_session_under_its_live_pane_pid(tmp_path):
     assert entry["boot_id"] == "current-boot"
     assert entry["claude"] == {"session_id": _SID, "sid_source": "injected",
                                "started": _NOW, "skip_permissions": False}
+    # Marked as started by crr: what the new-session limit counts.
+    assert entry["origin"] == "new-session"
     contracts.validate_journal_entry(entry)
     # Journaled on a real pid of this boot, so the card reads live and the
     # pid-keyed ops (Kick, Close) can reach it.
@@ -700,6 +702,111 @@ def test_start_makes_no_trust_claim_it_cannot_back(tmp_path, answer):
     _store, res = _start(tmp_path, tmux,
                          trust=FakeTrust({"/home/u/projects/crr": answer}))
     assert res.ok and res.degraded is False
+
+
+# --- the limit on live new sessions (new_session_max_live) -------------------
+
+def _sid(n):
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+def _started(store, n, *, origin="new-session", tmux_session="default"):
+    """Journal conversation ``n`` the way ``start`` leaves one."""
+    name = f"crr-{_sid(n)}" if tmux_session == "default" else tmux_session
+    store.write(new_entry(
+        pid=1000 + n, cwd="/home/u", host="tmux", shell="zsh", boot_id="current-boot",
+        now=_NOW, tmux_session=name, origin=origin,
+        claude={"session_id": _sid(n), "sid_source": "injected", "started": _NOW,
+                "skip_permissions": False}))
+    return name
+
+
+def test_live_new_sessions_counts_only_marked_entries_tmux_confirms_live(tmp_path):
+    store = JournalStore(tmp_path)
+    live = {_started(store, 1), _started(store, 2)}
+    _started(store, 3)                                    # started by crr, tmux session gone
+    live.add(_started(store, 4, origin=None))             # live, but not started by crr
+    _started(store, 5, tmux_session=None)                 # re-homed into a tab
+    live.add("someone-elses-session")
+    assert new_session.live_new_sessions(store.scan().entries, live) == 2
+
+
+def test_start_refuses_at_the_limit_before_any_spawn(tmp_path):
+    store = JournalStore(tmp_path)
+    live = {_started(store, n) for n in (1, 2)}
+    tmux = FakeTmux(live=live)
+    _store, res = _start(tmp_path, tmux, max_live=2)
+    assert not res.ok and tmux.created == []
+    assert "2" in res.message and "new_session_max_live" in res.message
+    assert len(store.scan().entries) == 2
+
+
+def test_start_is_allowed_below_the_limit_and_then_counts_itself(tmp_path):
+    store = JournalStore(tmp_path)
+    live = {_started(store, 1)}
+    tmux = FakeTmux(live=live, session_pids={_NAME: 4242})
+    _store, res = _start(tmp_path, tmux, max_live=2)
+    assert res.ok, res.message
+    entries = store.scan().entries
+    assert new_session.live_new_sessions(entries, tmux.list_sessions()) == 2
+    # ...so the next one is refused.
+    other = "9a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    res = new_session.start(store, tmux, FakeBoot(), FakeBrowser(_TREE),
+                            cwd="/home/u", sid=other, now=_NOW, shell="zsh",
+                            remote_control=True, crr_bin=None,
+                            **{**_LIMITS, "max_live": 2})
+    assert not res.ok and len(tmux.created) == 1
+
+
+def test_sessions_crr_did_not_start_do_not_use_up_the_limit(tmp_path):
+    # Shim-hosted, adopted and revived conversations are the user's own
+    # work; only sessions started here are capped.
+    store = JournalStore(tmp_path)
+    live = {_started(store, n, origin=None) for n in range(1, 6)}
+    tmux = FakeTmux(live=live, session_pids={_NAME: 4242})
+    _store, res = _start(tmp_path, tmux, max_live=1)
+    assert res.ok, res.message
+
+
+def test_a_session_that_ended_frees_its_place(tmp_path):
+    store = JournalStore(tmp_path)
+    _started(store, 1)                    # journaled, but tmux no longer has it
+    tmux = FakeTmux(live=set(), session_pids={_NAME: 4242})
+    _store, res = _start(tmp_path, tmux, max_live=1)
+    assert res.ok, res.message
+
+
+def test_the_mark_survives_the_watchdogs_re_key_and_a_schema_upgrade(tmp_path):
+    # A session journaled under the placeholder slot is moved onto its pane
+    # pid by the watchdog; it must still count afterwards.
+    from crr.core import reviver
+    from crr.core.journal import upgrade_entry
+    tmux = FakeTmux(session_pids={})
+    store, res = _start(tmp_path, tmux)
+    (entry,) = store.scan().entries
+    tmux._session_pids[_NAME] = 4242
+    assert reviver._rekey_onto_live_pid(store, tmux, FakeBoot(), entry, _NAME, _NOW)
+    (moved,) = store.scan().entries
+    assert moved["pid"] == 4242 and moved["origin"] == "new-session"
+    assert upgrade_entry(moved)["origin"] == "new-session"
+    assert new_session.live_new_sessions([moved], tmux.list_sessions()) == 1
+
+
+def test_zero_means_no_limit(tmp_path):
+    store = JournalStore(tmp_path)
+    live = {_started(store, n) for n in range(1, 30)}
+    tmux = FakeTmux(live=live, session_pids={_NAME: 4242})
+    _store, res = _start(tmp_path, tmux, max_live=0)
+    assert res.ok, res.message
+
+
+def test_the_limit_never_acts_on_an_unknown_tmux_state(tmp_path):
+    # tmux could not say what is live: the count is unknown, so is "under
+    # the limit". Refused (FakeTmux raises if a spawn is attempted).
+    store = JournalStore(tmp_path)
+    _started(store, 1)
+    _store, res = _start(tmp_path, FakeTmux(live=None), max_live=8)
+    assert not res.ok and "tmux" in res.message
 
 
 # --- confirm_started -------------------------------------------------------

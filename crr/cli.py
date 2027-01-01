@@ -5016,6 +5016,7 @@ def _start_new_session(config: cfg.Config, sd: Path, cwd: str, *, boot,
             remote_control=config.get("remote_control"),
             prompt=prompt,
             prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
+            max_live=config.get("new_session_max_live"),
             crr_bin=_resolve_service_bin(None), trust=_folder_trust(),
         )
     settle = config.get("new_session_settle_seconds")

@@ -147,7 +147,9 @@ from crr.core import contracts
 # v37: (held by a branch developed alongside this one; reconciled at merge)
 # v38: added new_session_prompt_max_bytes (the New session picker's first
 # prompt: the most UTF-8 bytes `POST /api/new-session` and `crr new --prompt`
-# pass to claude as its first message)
+# pass to claude as its first message) and new_session_max_live (how many
+# sessions started by New session or `crr new` may be running at once before
+# another start is refused; 0 = no limit)
 CONFIG_DEFAULTS_VERSION = 38
 
 # The audit "config floor": each of these was a hardcoded prior the audit
@@ -336,6 +338,15 @@ DEFAULTS: dict[str, Any] = {
     # is several screens of typed text and leaves half of that limit for the
     # folder path and the rest of the line.
     "new_session_prompt_max_bytes": 8000,
+    # How many sessions STARTED by New session or `crr new` may be running
+    # at once; one more is refused until one ends. Each is a `claude` process
+    # (several hundred MB) that anyone who can use the dashboard can start
+    # with one request, so this is the bound on that. Counted from the
+    # journal's `origin` mark and tmux's live list; sessions you started in a
+    # terminal, adopted or revived are never counted. 8 is more than a person
+    # drives from a phone at once and small enough to be safe on a laptop.
+    # 0 = no limit.
+    "new_session_max_live": 8,
     # Dropped-Remote-Control watchdog (spec 2026-08-09, Phases 1-3). Detects
     # a session whose mobile Remote Control link has gone down, by reading
     # Claude Code's OWN per-process `bridgeSessionId` state file — see
@@ -525,6 +536,7 @@ APPLY_RULES: dict[str, str] = {
     "new_session_suggest_cap": "restart-web",
     "new_session_settle_seconds": "restart-web",
     "new_session_prompt_max_bytes": "restart-web",
+    "new_session_max_live": "restart-web",
     "remote_control_watch": "restart-web",
     "launcher_tag": "restart-web",
     "reauth_success_display_ms": "restart-web",
@@ -667,6 +679,7 @@ BOUNDS: dict[str, Bounds] = {
     # of that and the rest of the line (tmux's own words, the exit hook, the
     # session id, the Remote Control name) stays under 1024.
     "new_session_prompt_max_bytes": Bounds(1, 16384 - 4096 - 1024, False),
+    "new_session_max_live": _count(zero_ok=True),               # 0 = no limit
     "rescue_prompt_timeout_seconds": _seconds(),     # rescue_auto_open skips the prompt
     # 0 = never give up on an abandoned reauth (#94).
     "reauth_timeout_seconds": _seconds(zero_ok=True),

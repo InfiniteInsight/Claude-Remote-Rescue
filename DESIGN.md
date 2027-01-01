@@ -257,6 +257,13 @@ under the adopted placeholder and the watchdog re-keys it.
   set where the session cookie is checked, so it cannot disagree with the
   check that let the request in.
 
+- **Starts are capped by what crr can count for certain.** `start` writes
+  `origin: "new-session"` on the journal entry (journal schema v5; older
+  entries upgrade to `origin: null`, "no record of how it began"). The
+  limit, `new_session_max_live`, counts entries with that mark whose
+  `tmux_session` is in tmux's live list, which `start` has already required
+  to be known. The mark is copied with the entry through a re-key, a
+  revival and an archive round trip, so a restarted session still counts.
 - **New folder is one `mkdir`.** `new_session.make_folder` checks the
   parent through the `DirectoryBrowser` port (True only: "could not tell"
   refuses), checks the name with `clean_name` (one component, returned

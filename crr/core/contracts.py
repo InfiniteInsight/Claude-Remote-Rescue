@@ -35,7 +35,15 @@ from typing import Any, Iterable, Mapping
 #    Also adds revived_at + host_deaths: uncounted host deaths get their own
 #    cap, cleared once a revival stays up (a revival that itself kills the
 #    VM must not be revived forever).
-JOURNAL_SCHEMA_VERSION = 4
+# v5 adds origin — how this entry came to exist, where crr itself knows:
+#    "new-session" for a session crr STARTED (the dashboard's New session,
+#    `crr new`), null for every other entry (registered by a shim, adopted,
+#    or written before v5 and upgraded). It is what `new_session_max_live`
+#    counts, so that limit never has to guess which sessions were started
+#    this way from a name or a flag. Entries stamped v1-v4 stay valid as
+#    they are; `journal.upgrade_entry` gives them origin null, which is the
+#    honest value: nothing recorded how they began. See JOURNAL_ORIGINS.
+JOURNAL_SCHEMA_VERSION = 5
 # v3 adds `tmux_session` (nullable per-session field; `detmux` op — 57195a5).
 #    Restored 2026-08-08 (#38): this line was DELETED by a later edit rather
 #    than superseded, which is how a ledger silently loses its own history.
@@ -244,6 +252,9 @@ def store_version_ok(raw: Any, current: int) -> bool:
 # --------------------------------------------------------------------------
 
 HOSTS = ("tab", "tmux", "ssh")
+# Journal `origin` (v5): the ways crr can KNOW an entry began. Null, not a
+# member, is "no record": a shim registration, an adoption, a pre-v5 entry.
+JOURNAL_ORIGINS = ("new-session",)
 SHELLS = ("zsh", "bash", "fish")
 SID_SOURCES = ("injected", "guessed", "verified")
 # "parked" (spec 2026-08-09, Phase 0) is a DISPLAY state only — a session
@@ -346,7 +357,8 @@ _JOURNAL_KEYS_V12 = (
     "updated",
 )
 _JOURNAL_KEYS_V3 = _JOURNAL_KEYS_V12 + ("revived_tx_mtime",)
-JOURNAL_KEYS = _JOURNAL_KEYS_V3 + ("revived_boot", "revived_at", "host_deaths")
+_JOURNAL_KEYS_V4 = _JOURNAL_KEYS_V3 + ("revived_boot", "revived_at", "host_deaths")
+JOURNAL_KEYS = _JOURNAL_KEYS_V4 + ("origin",)
 _JOURNAL_CLAUDE_KEYS_V1 = ("session_id", "sid_source", "started")
 JOURNAL_CLAUDE_KEYS = ("session_id", "sid_source", "started", "skip_permissions")
 
@@ -524,21 +536,26 @@ def _require_enum(value: Any, allowed: Iterable[str], what: str) -> None:
 # --------------------------------------------------------------------------
 
 def validate_journal_entry(entry: Any) -> None:
-    """Raise ContractError unless ``entry`` is a valid journal entry (v1 or v2)."""
+    """Raise ContractError unless ``entry`` is a valid journal entry (any
+    version from 1 to the current one, each with its own key set)."""
     entry = _require_mapping(entry, "journal entry")
     # 'v' selects the key set, so it is checked before the exact-keys pass.
     _require_type(entry.get("v"), int, "journal 'v'")
-    if entry["v"] not in (1, 2, 3, JOURNAL_SCHEMA_VERSION):
+    if entry["v"] not in (1, 2, 3, 4, JOURNAL_SCHEMA_VERSION):
         raise ContractError(
             f"journal 'v' is {entry['v']}, this build understands 1..{JOURNAL_SCHEMA_VERSION}"
         )
-    if entry["v"] >= 4:
+    if entry["v"] >= 5:
         keys = JOURNAL_KEYS
+    elif entry["v"] == 4:
+        keys = _JOURNAL_KEYS_V4
     elif entry["v"] == 3:
         keys = _JOURNAL_KEYS_V3
     else:
         keys = _JOURNAL_KEYS_V12
     _require_exact_keys(entry, keys, "journal entry")
+    if entry["v"] >= 5 and entry["origin"] is not None:
+        _require_enum(entry["origin"], JOURNAL_ORIGINS, "journal 'origin'")
     if entry["v"] >= 4:
         for key in ("revived_boot", "revived_at"):
             if entry[key] is not None:

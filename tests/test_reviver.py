@@ -14,6 +14,7 @@ JournalStore on a tmpdir). The behaviors that matter:
 
 import pytest
 
+from crr.core import contracts
 from crr.core.archive import ArchiveStore
 from crr.core.journal import JournalStore, new_entry
 from crr.core.flags import FlagStore
@@ -1438,7 +1439,7 @@ def test_revival_stamps_transcript_mtime_and_reports_strike_count(tmp_path):
     assert outcome.strike_counts == {42: 2}
     entry = store.read(42)
     assert entry["revived_tx_mtime"] == 123.5
-    assert entry["v"] == 4
+    assert entry["v"] == contracts.JOURNAL_SCHEMA_VERSION
 
 
 def test_held_strikes_accumulate_to_give_up_across_boots(tmp_path):

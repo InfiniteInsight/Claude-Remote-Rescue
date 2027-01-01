@@ -325,13 +325,15 @@ def test_journal_v2_rejects_revived_tx_mtime():
         contracts.validate_journal_entry(e)
 
 
-def test_new_entry_is_v4_with_null_stamps(tmp_path):
+def test_new_entry_is_v5_with_null_stamps_and_no_claimed_origin(tmp_path):
     from crr.core.journal import new_entry
     e = new_entry(pid=7, cwd="/home/u/p", host="tmux", shell="zsh",
                   boot_id="b", now="2026-08-29T00:00:00Z")
-    assert e["v"] == contracts.JOURNAL_SCHEMA_VERSION == 4
+    assert e["v"] == contracts.JOURNAL_SCHEMA_VERSION == 5
     assert e["revived_tx_mtime"] is None
     assert e["revived_boot"] is None
+    # Nothing said how this entry began, so nothing is claimed.
+    assert e["origin"] is None
 
 
 def test_v3_entry_without_revived_boot_is_still_valid():
@@ -375,14 +377,78 @@ def test_v4_revived_boot_must_be_a_string_or_null():
     contracts.validate_journal_entry(e)
 
 
-def test_upgrade_entry_brings_v3_to_v4_with_unknown_revived_boot():
+def test_upgrade_entry_brings_v3_to_current_with_unknown_revived_boot():
     from crr.core.journal import upgrade_entry
     up = upgrade_entry(_journal_entry_v3())
     contracts.validate_journal_entry(up)
-    assert up["v"] == 4
+    assert up["v"] == contracts.JOURNAL_SCHEMA_VERSION
     assert up["revived_boot"] is None
     assert up["revived_at"] is None
     assert up["host_deaths"] == 0
+    assert up["origin"] is None
+
+
+# --- v5: origin (how crr knows an entry began) -----------------------------
+
+def _journal_entry_v5(origin=None):
+    e = _journal_entry_v4()
+    e.update(v=5, origin=origin)
+    return e
+
+
+def test_v4_entry_without_origin_is_still_valid():
+    # Entries journaled before the new-session limit stay readable as-is.
+    contracts.validate_journal_entry(_journal_entry_v4())
+
+
+def test_v4_entry_may_not_carry_an_origin():
+    # A key a version does not define is an unknown key, not a bonus.
+    e = _journal_entry_v4()
+    e["origin"] = "new-session"
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_journal_entry(e)
+
+
+def test_v5_entry_requires_origin():
+    e = _journal_entry_v4()
+    e["v"] = 5
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_journal_entry(e)
+
+
+def test_v5_origin_is_null_or_a_known_origin():
+    contracts.validate_journal_entry(_journal_entry_v5(None))
+    contracts.validate_journal_entry(_journal_entry_v5("new-session"))
+    assert contracts.JOURNAL_ORIGINS == ("new-session",)
+    for bad in ("dashboard", "", True, 1, ["new-session"]):
+        with pytest.raises(contracts.ContractError):
+            contracts.validate_journal_entry(_journal_entry_v5(bad))
+
+
+def test_a_journal_version_from_the_future_is_refused():
+    e = _journal_entry_v5()
+    e["v"] = 6
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_journal_entry(e)
+
+
+def test_upgrade_entry_keeps_an_origin_already_recorded():
+    from crr.core.journal import upgrade_entry
+    up = upgrade_entry(_journal_entry_v5("new-session"))
+    contracts.validate_journal_entry(up)
+    assert up["origin"] == "new-session"
+    # ...and gives a v4 entry the honest null.
+    assert upgrade_entry(_journal_entry_v4())["origin"] is None
+
+
+def test_new_entry_records_the_origin_it_is_given():
+    from crr.core.journal import new_entry
+    e = new_entry(pid=7, cwd="/home/u/p", host="tmux", shell="zsh", boot_id="b",
+                  now="2026-08-29T00:00:00Z", origin="new-session")
+    assert e["origin"] == "new-session"
+    with pytest.raises(contracts.ContractError):
+        new_entry(pid=7, cwd="/home/u/p", host="tmux", shell="zsh", boot_id="b",
+                  now="2026-08-29T00:00:00Z", origin="somewhere")
 
 
 def test_upgrade_entry_brings_v1_to_current_schema():

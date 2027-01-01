@@ -368,6 +368,24 @@ def launch_argv(sid: str, cwd: str, *, remote_control: bool,
     return argv
 
 
+# The journal `origin` of a session ``start`` began (contracts.JOURNAL_ORIGINS).
+ORIGIN = "new-session"
+
+
+def live_new_sessions(entries: Iterable[Mapping[str, Any]], live: set[str]) -> int:
+    """How many sessions crr STARTED are running now.
+
+    Counted from two facts and no inference: the journal entry carries the
+    ``origin`` that ``start`` wrote, and tmux lists the entry's own session
+    as live. A conversation the user started in a terminal, an adopted one
+    and one that only looks similar (a ``crr-`` name, an injected session
+    id) are not counted. ``live`` is tmux's confirmed session list; the
+    caller never reaches here with an unknown one.
+    """
+    return sum(1 for entry in entries
+               if entry.get("origin") == ORIGIN and entry.get("tmux_session") in live)
+
+
 class StartResult(NamedTuple):
     ok: bool
     message: str
@@ -395,6 +413,7 @@ def start(
     shell: str,
     remote_control: bool,
     prompt_max_bytes: int,
+    max_live: int,
     prompt: Any = None,
     crr_bin: str | None = None,
     trust: FolderTrust | None = None,
@@ -404,8 +423,9 @@ def start(
     Every refusal happens BEFORE the spawn, so a failed start leaves nothing
     behind: a folder that is not (or cannot be confirmed to be) a directory,
     a first prompt ``clean_prompt`` rejects, an unknown tmux state (F16 —
-    never act on "can't tell"), a session id already journaled or already
-    live in tmux.
+    never act on "can't tell"), ``max_live`` sessions started here already
+    running (0 = no limit; see ``live_new_sessions``), a session id already
+    journaled or already live in tmux.
 
     ``prompt`` is claude's first message. It reaches claude as one argv
     element and is recorded NOWHERE by crr: not in the journal entry, not in
@@ -444,8 +464,16 @@ def start(
     name = f"crr-{sid}"
     if name in live:
         return _refused(f"new session: tmux session {name} already exists")
-    if any((e.get("claude") or {}).get("session_id") == sid for e in store.scan().entries):
+    entries = store.scan().entries
+    if any((e.get("claude") or {}).get("session_id") == sid for e in entries):
         return _refused(f"new session: {sid[:8]} is already tracked")
+    if max_live > 0:
+        running = live_new_sessions(entries, live)
+        if running >= max_live:
+            return _refused(
+                f"new session: {running} sessions started from here are already "
+                f"running and the limit is {max_live} (new_session_max_live). "
+                "Close one, or raise the limit")
 
     placeholder = adopted_pid(sid)
     try:
@@ -485,7 +513,7 @@ def start(
             pid, boot_id = live_pid, current_boot
     store.write(new_entry(
         pid=pid, cwd=folder, host="tmux", shell=shell, boot_id=boot_id, now=now,
-        tmux_session=name, claude=claude,
+        tmux_session=name, claude=claude, origin=ORIGIN,
     ))
 
     attach = f"tmux attach -t {name}"

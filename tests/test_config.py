@@ -123,7 +123,8 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # nobody finishes is given up after this long).
     # v34-v37: held by branches developed alongside this one.
     # v38 (2027-01-01): new_session_prompt_max_bytes (the New session picker's
-    # first prompt).
+    # first prompt) and new_session_max_live (how many sessions started that
+    # way may run at once).
     assert cfg.CONFIG_DEFAULTS_VERSION == 38
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
@@ -568,6 +569,16 @@ def test_new_session_defaults_and_how_they_apply():
                 "new_session_settle_seconds"):
         # `crr web` reads them from the config it loads once.
         assert cfg.APPLY_RULES[key] == "restart-web"
+
+
+def test_new_session_max_live_default_and_zero_means_no_limit():
+    assert cfg.DEFAULTS["new_session_max_live"] == 8
+    assert cfg.APPLY_RULES["new_session_max_live"] == "restart-web"
+    assert cfg.BOUNDS["new_session_max_live"].zero_ok is True
+    cfg.check_value("new_session_max_live", 0)
+    cfg.check_value("new_session_max_live", 1)
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value("new_session_max_live", -1)
 
 
 def test_new_session_prompt_limit_default_and_range():
