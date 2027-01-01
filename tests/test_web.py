@@ -1154,10 +1154,29 @@ def test_page_offers_take_over_on_an_adopted_running_session():
     assert "if (run) { run(b); }" in page
 
 
-def test_page_version_is_85():
-    """v85: the "Reauth in progress" badge reopens the reauth modal at its
+def test_page_take_over_shows_progress_and_stays_disabled_across_polls():
+    # (#164) Take over can wait out close_grace_seconds. sidAction says so, and
+    # remembers the op is in flight so a button a poll rebuilt comes back
+    # disabled instead of inviting a second request.
+    page = web.render_page()
+    assert "var sidBusy = {};" in page
+    assert "function sidBusyMark(btn, op, sid)" in page
+    assert 'sidBusyMark(addBtn("Take over", "takeover", true, true, function (b)' in page
+    assert "sidBusyMark(btn, a.op, r.session_id);" in page
+    # A second request for the same op on the same sid is not sent.
+    assert "if (sidBusy[key]) return;" in page
+    # The in-flight notice is sticky, like action()'s (#53).
+    assert "SID_WORKING[op].notice" in page
+    assert "Taking over" in page
+
+
+def test_page_version_is_86():
+    """v86: Take over shows progress while it waits: a sticky notice, and a
+    "Taking over…" button that stays disabled when a poll rebuilds the card
+    (#164).
+    (v85: the "Reauth in progress" badge reopens the reauth modal at its
     sign-in step, so a reload or a Cancel in the middle of a reauth is no
-    longer a dead end (#95).
+    longer a dead end (#95).)
     (v84: Disable login asks for the passphrase in an in-page dialog, not
     window.prompt, which Electron does not implement: inside the tray app
     the action silently did nothing (#186).)
@@ -1273,7 +1292,7 @@ def test_page_version_is_85():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 85
+    assert web.PAGE_VERSION == 86
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():

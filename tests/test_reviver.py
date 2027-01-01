@@ -2418,3 +2418,19 @@ def test_a_running_session_outside_tmux_is_left_alone(tmp_path):
     name, tx = _live_revival(store)
     _pass(store, archive, 0, _at(11), live=(), transcripts=tx)
     assert store.read(42)["revive_strikes"] == 3
+
+
+def test_gives_up_next_is_the_strike_caps_own_condition():
+    # (#164) Take over's messages ask the reviver what its next pass will do
+    # with a dead entry, rather than re-deriving the cap rule.
+    from crr.core.reviver import gives_up_next
+
+    at_cap = {"revive_strikes": 5}
+    assert gives_up_next(at_cap, 5, "boot-a") is True
+    assert gives_up_next({"revive_strikes": 4}, 5, "boot-a") is False
+    assert gives_up_next({}, 5, "boot-a") is False
+    # A revival that died with its host is revived again, cap or no cap (#138).
+    assert gives_up_next({"revive_strikes": 5, "revived_boot": "boot-a"}, 5, "boot-b") is False
+    assert gives_up_next({"revive_strikes": 5, "revived_boot": "boot-a"}, 5, "boot-a") is True
+    # No boot to compare against: the strikes alone decide, as in _decide.
+    assert gives_up_next({"revive_strikes": 5, "revived_boot": "boot-a"}, 5, None) is True

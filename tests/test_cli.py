@@ -5896,6 +5896,123 @@ def test_takeover_reaches_a_crashed_session_crr_really_tracked(tmp_path, monkeyp
     assert store.read(4242)["claude"]["session_id"] == _TAKEOVER_SID
 
 
+def test_takeover_of_a_session_at_the_strike_cap_says_it_will_be_archived(tmp_path, monkeypatch):
+    # (#164) "Revives once nothing else is running it" is wrong for an entry
+    # sitting at the cap: the next sweep archives it gave-up instead.
+    calls: list = []
+    store = JournalStore(tmp_path)
+    entry = _adopted_placeholder(store)
+    entry["revive_strikes"] = cfg.Config().get("zombie_strikes")
+    store.write(entry)
+
+    ok, msg = _take_over(store, tmp_path, _running_controller(calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert ok, msg
+    assert _killed(calls)
+    assert "revives it" not in msg
+    assert "gave-up" in msg
+    assert "Reopen" in msg
+
+
+def test_takeover_below_the_strike_cap_still_promises_a_revival(tmp_path, monkeypatch):
+    calls: list = []
+    store = JournalStore(tmp_path)
+    entry = _adopted_placeholder(store)
+    entry["revive_strikes"] = cfg.Config().get("zombie_strikes") - 1
+    store.write(entry)
+
+    ok, msg = _take_over(store, tmp_path, _running_controller(calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert ok, msg
+    assert "revives it" in msg
+    assert "gave-up" not in msg
+
+
+def test_takeover_at_the_cap_after_a_host_death_still_promises_a_revival(tmp_path, monkeypatch):
+    # (#138) A revival that died with its host is revived again whatever its
+    # strikes say, so the message must not threaten an archive.
+    calls: list = []
+    store = JournalStore(tmp_path)
+    entry = _adopted_placeholder(store)
+    entry["revive_strikes"] = cfg.Config().get("zombie_strikes")
+    entry["revived_boot"] = "an-earlier-boot"
+    store.write(entry)
+
+    ok, msg = _take_over(store, tmp_path, _running_controller(calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert ok, msg
+    assert "revives it" in msg
+    assert "gave-up" not in msg
+
+
+def test_takeover_refusal_for_a_journaled_session_does_not_say_adopt(tmp_path, monkeypatch):
+    # (#164) Nothing is running it any more. "Adopt without --takeover" can't
+    # work for a session that is already journaled.
+    calls: list = []
+    store = JournalStore(tmp_path)
+    _adopted_placeholder(store)
+
+    ok, msg = _take_over(store, tmp_path, _FakeResumeController(None, calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert not ok
+    assert "adopt" not in msg
+    assert "revives it" in msg
+    assert not _killed(calls)
+
+
+def test_takeover_refusal_after_the_live_process_exits_first(tmp_path, monkeypatch):
+    # (#164) The race itself: running at the first look, gone under the lock.
+    calls: list = []
+    store = JournalStore(tmp_path)
+    _adopted_placeholder(store)
+    proc = ResumeProcess(pid=100, ppid=50, pgid=100)
+
+    ok, msg = _take_over(store, tmp_path, _FakeResumeController([proc, None], calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert not ok
+    assert "exited" in msg
+    assert "adopt" not in msg
+    assert "revives it" in msg
+    assert not _killed(calls)
+    assert not any(c[0] == "arm_close" for c in calls)
+
+
+def test_takeover_refusal_at_the_strike_cap_does_not_promise_a_revival(tmp_path, monkeypatch):
+    calls: list = []
+    store = JournalStore(tmp_path)
+    entry = _adopted_placeholder(store)
+    entry["revive_strikes"] = cfg.Config().get("zombie_strikes")
+    store.write(entry)
+    proc = ResumeProcess(pid=100, ppid=50, pgid=100)
+
+    ok, msg = _take_over(store, tmp_path, _FakeResumeController([proc, None], calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert not ok
+    assert "adopt" not in msg
+    assert "revives it" not in msg
+    assert "gave-up" in msg and "Reopen" in msg
+
+
+def test_takeover_refusal_for_an_unjournaled_session_still_says_adopt(tmp_path, monkeypatch):
+    # Not journaled, so a plain adopt is exactly what is left to do.
+    calls: list = []
+    proc = ResumeProcess(pid=100, ppid=50, pgid=100)
+
+    ok, msg = _take_over(JournalStore(tmp_path), tmp_path,
+                         _FakeResumeController([proc, None], calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert not ok
+    assert "exited" in msg
+    assert "adopt without --takeover" in msg
+
+
 def test_takeover_refuses_when_a_live_shell_sits_beside_the_placeholder(tmp_path, monkeypatch):
     calls: list = []
     store = JournalStore(tmp_path)

@@ -887,6 +887,16 @@ No tag or release has been cut yet. This section describes everything on
   watchdogs) show the PATH and the `claude` it finds. Run
   `crr schtasks --install` again to get this; until then an existing task
   works as before and `crr doctor` warns. Not yet checked on real Windows.
+- Take over says what it is doing and what happens next (#164). The button
+  reads "Taking over…" with a notice while crr waits for the other copy to
+  stop (up to `close_grace_seconds`), and stays disabled when the dashboard
+  refreshes the card meanwhile, so a second tap cannot send a second request.
+  When the other copy has already exited, a session crr already tracks is no
+  longer told to "adopt without --takeover", which could not work: it is told
+  the watchdog revives it, or to Reopen it. And for a session sitting at the
+  `zombie_strikes` limit, both the success and the refusal now say the next
+  sweep archives it as `gave-up` instead of reviving it, and to Reopen it to
+  keep it.
 
 ### Security
 

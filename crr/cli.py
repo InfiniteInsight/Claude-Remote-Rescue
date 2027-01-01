@@ -4651,6 +4651,40 @@ def _process_owner_check(config: cfg.Config, boot, probe) -> Callable[[Mapping[s
     return lambda entry: reviver.owns_a_process(entry, boot, probe, _live_tmux_sessions(config))
 
 
+def _nothing_to_take_over(
+    lead: str,
+    entries: Sequence[Mapping[str, Any]],
+    owns_process: Callable[[Mapping[str, Any]], bool],
+    config: cfg.Config,
+    boot_id: str,
+    sid: str,
+    unjournaled: str,
+) -> str:
+    """``_takeover``'s refusal when no live process is left to stop (#164).
+
+    ``unjournaled`` is the advice for a sid crr doesn't track: a plain adopt.
+    That can't work for one already journaled, so those get what actually
+    happens next instead.
+    """
+    if not entries:
+        return f"{lead}; {unjournaled}"
+    if any(owns_process(e) for e in entries):
+        return f"{lead}; crr already runs {sid[:8]} itself — nothing to take over"
+    return f"{lead}; nothing to take over — {_after_takeover(entries, config, boot_id)}"
+
+
+def _after_takeover(entries: Sequence[Mapping[str, Any]], config: cfg.Config, boot_id: str) -> str:
+    """What the next sweep does with a journaled sid nothing runs any more
+    (#164): revive it, unless it sits at the strike cap."""
+    cap = config.get("zombie_strikes")
+    if all(reviver.gives_up_next(e, cap, boot_id) for e in entries):
+        return (
+            f"it is at the revive strike limit ({cap}), so the next sweep archives "
+            "it as gave-up instead of reviving it; Reopen it now to keep it"
+        )
+    return "the watchdog revives it on its next sweep, or Reopen it now"
+
+
 def _takeover(
     store: JournalStore,
     sd: Path,
@@ -4723,9 +4757,15 @@ def _takeover(
                 "/resume), and crr only stops a process it can identify that way; "
                 "exit it in its own terminal first"
             )
-        return False, (
-            f"no live 'claude --resume {sid}' found; adopt without --takeover, "
-            "or exit it in its own terminal first"
+        # A lock-free read, like ``_adopt``'s: it only picks the wording.
+        journaled = [
+            e for e in store.scan().entries
+            if (e.get("claude") or {}).get("session_id") == sid
+        ]
+        return False, _nothing_to_take_over(
+            f"no live 'claude --resume {sid}' found", journaled, owns_process,
+            config, boot_id, sid,
+            "adopt without --takeover, or exit it in its own terminal first",
         )
 
     idle_window = config.get("takeover_idle_seconds")
@@ -4766,8 +4806,9 @@ def _takeover(
         # the function.
         proc = controller.find_resume_process(sid)
         if proc is None:
-            return False, (
-                f"the live process for {sid[:8]} exited; adopt without --takeover"
+            return False, _nothing_to_take_over(
+                f"the live process for {sid[:8]} exited", entries, owns_process,
+                config, boot_id, sid, "adopt without --takeover",
             )
         flags.arm_close(proc.ppid, boot_id=boot_id)
         try:
@@ -4779,7 +4820,7 @@ def _takeover(
     sid8 = sid[:8]
     prefix = f"took over {sid8} (stopped live pid {proc.pid})"
     if already_journaled:
-        return True, f"{prefix}; the watchdog revives it once nothing else is running it"
+        return True, f"{prefix}; {_after_takeover(entries, config, boot_id)}"
     ok, msg = _adopt(store, sd, sid, competing_note=False)
     if ok:
         return True, f"{prefix}; {msg}"

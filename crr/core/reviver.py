@@ -511,6 +511,23 @@ def _stayed_up(entry: Mapping[str, Any], tx: "TranscriptProbe | None",
     return tx.mtime - started >= stable_seconds
 
 
+def _died_with_host(entry: Mapping[str, Any], current_boot: str | None) -> bool:
+    """Did this entry's last revival go down with its host (#138)?"""
+    revived_boot = entry.get("revived_boot")
+    return (current_boot is not None and revived_boot is not None
+            and not same_boot(revived_boot, current_boot))
+
+
+def gives_up_next(entry: Mapping[str, Any], max_strikes: int,
+                  current_boot: str | None) -> bool:
+    """Would the next pass archive this DEAD entry as ``gave-up`` instead of
+    reviving it? ``_decide``'s own condition, exported so a caller that tells
+    the user what happens next (Take over, #164) can't drift from it.
+    """
+    return (not _died_with_host(entry, current_boot)
+            and entry.get("revive_strikes", 0) >= max_strikes)
+
+
 def _decide(entry: Mapping[str, Any], live: set[str], max_strikes: int, now: str,
             tx: "TranscriptProbe | None" = None, attached: set[str] | None = None,
             current_boot: str | None = None, max_host_deaths: int | None = None,
@@ -560,10 +577,8 @@ def _decide(entry: Mapping[str, Any], live: set[str], max_strikes: int, now: str
             updated["host_deaths"] = 0
         updated["updated"] = now
         return "reset", updated, name
-    revived_boot = entry.get("revived_boot")
-    host_died = (current_boot is not None and revived_boot is not None
-                 and not same_boot(revived_boot, current_boot))
-    if not host_died and entry["revive_strikes"] >= max_strikes:
+    host_died = _died_with_host(entry, current_boot)
+    if gives_up_next(entry, max_strikes, current_boot):
         return "give_up", entry, name
     updated = upgrade_entry(entry)
     if host_died:
