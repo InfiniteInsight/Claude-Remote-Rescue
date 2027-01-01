@@ -163,6 +163,69 @@ Work described here is on branch `claude/crr-expired-login-mobile-r23of2`.
   still name `powershell.exe` bare.
 - **Not verified:** on a real WSL host with a stripped PATH.
 
+## D11. Dashboard fixes (#186, #95, #94, #93)
+
+- **Disable login (#186): modal or inline form?** The issue says inline;
+  picked a modal stacked above Settings, matching the page's other
+  dialogs. Errors show inside the dialog. The page now calls no
+  `prompt()`, `confirm()` or `alert()` anywhere.
+- **Reauth badge (#95):** picked a visible Continue button on the badge,
+  because a phone has no hover, and the whole badge is pressable.
+- **Reauth timeout (#94):** new setting `reauth_timeout_seconds`, default
+  600, 0 turns it off. It counts from the last activity, so a submitted
+  code restarts the clock.
+- **Scope extension on #94:** a new reauth first kills any leftover
+  `crr-reauth` tmux session. The issue assumed a dashboard restart clears
+  it. It does not, and Reauth then failed with "is tmux installed?" until
+  someone killed the session by hand.
+- **Guard 0 (#93):** the check is skipped when `remote_control_watch` is
+  off, which also saves one `claude auth status` per watchdog pass.
+- **Not verified:** inside the real Electron tray app, or with a real
+  `claude auth login`.
+
+## D12. Chat and typing into a session: the design
+
+- **Question:** How should "chat in the app like Qwen Code Remote" work,
+  given crr does not carry Claude Code's traffic the way Qwen's gateway
+  does?
+- **Options:** (a) mirror the tmux pane and type into it; (b) render the
+  conversation from the transcript file and send messages by typing into
+  the pane; (c) run a second, headless `claude` per message; (d) both (a)
+  and (b) as two views of one session.
+- **Picked:** (d). The terminal view is what answers a folder-trust or
+  permission prompt; the chat view is what reads well on a phone. (c) was
+  rejected: it would be a second process on the same conversation, the
+  very thing crr exists to prevent.
+- **Gates on typing, all enforced on the server:** the dashboard login
+  must be enabled (your instruction; a pending or dismissed first-visit
+  gate does not count), the `session_input` setting must be on, the
+  target must be a session crr itself holds in tmux, and keys come from a
+  fixed list (Enter, Escape, Tab, Shift-Tab, arrows, Backspace, Ctrl-C).
+  Text is sent literally, never interpreted as key names, and every input
+  writes one log line without the text.
+- **Viewing** a pane or chat follows the dashboard's normal access, with
+  a `session_view` setting to turn it off. Reason: the dashboard already
+  shows last prompts and transcript search without a login.
+- **Limit:** only sessions held in tmux can be driven. A session running
+  in a visible terminal tab cannot, and the dashboard says so.
+- **To reverse:** `session_input = false` and `session_view = false`.
+
+## D13. Picker extras: what needs the login
+
+- **Question:** Which of the new picker actions should need the dashboard
+  login, as typing does?
+- **Picked:** cloning a repository needs it (it fetches from the network
+  and writes files). Creating an empty folder, pinning a folder, and a
+  first prompt do not need more than starting a session already does.
+- **Clone restrictions:** only `https://`, `ssh://` and `user@host:path`
+  URLs; git's `ext` and `file` transports are switched off; no
+  submodules; a timeout; credential prompts fail fast. `new_session_clone
+  = false` turns it off.
+- **Session limit:** a `new_session_max_live` setting caps how many
+  sessions started from the dashboard can be live at once (Qwen Code
+  Remote caps at 3; the default here will be higher and is recorded when
+  the work lands).
+
 ---
 
 ## Issues that look done (for the owner to close)
@@ -178,6 +241,7 @@ Will close when pull request #209 merges (`Closes #N` in its body):
 - **#183** settings range checks.
 - **#101** archive-revived sessions (the leftover described in D8).
 - **#182**, **#181**, **#85**, **#80** CLI fixes.
+- **#186**, **#95**, **#94**, **#93** dashboard fixes.
 
 Left open on purpose, for the owner to decide:
 
