@@ -211,3 +211,200 @@ def test_done_refuses_an_id_that_is_not_one(sd, capsys, bad):
 def test_tray_without_a_subcommand_is_a_usage_error(sd, capsys):
     assert cli.main(["tray"]) == 2
     assert "usage: crr tray" in capsys.readouterr().err
+
+
+# --- selecting the tray tier (crr.cli is the composition root) -------------
+
+def _wsl_host(monkeypatch, *, interop=True, distro="Ubuntu"):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: True)
+    monkeypatch.setattr(cli.host, "distro_name", lambda env, timeout=None: distro)
+    monkeypatch.setattr(cli.tab_spawn_windows.shutil, "which",
+                        lambda b: "/mnt/c/wt.exe" if b == "wt.exe" else None)
+    monkeypatch.setattr(cli.tab_spawn_windows, "interop_registered", lambda: interop)
+
+
+def _heartbeat(sd, age=0.0):
+    (sd / tray_handoff.HEARTBEAT_FILENAME).write_text(
+        json.dumps(tray_handoff.heartbeat_document("0.1.0", 4242, time.time() - age)),
+        encoding="utf-8")
+
+
+def test_the_conftest_guard_keeps_the_tray_tier_out_of_other_tests(sd, monkeypatch):
+    # No marker on this test: even with a fresh heartbeat in the state dir,
+    # selection answers as it did before the tier existed.
+    _wsl_host(monkeypatch)
+    _heartbeat(sd)
+    spawner, _expected = cli._tab_spawner(cfg.Config())
+    assert isinstance(spawner, cli.tab_spawn_windows.WindowsTerminalSpawner)
+
+
+@pytest.mark.real_tray_tier
+def test_without_a_heartbeat_selection_is_unchanged(sd, monkeypatch):
+    _wsl_host(monkeypatch)
+    spawner, expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert isinstance(spawner, cli.tab_spawn_windows.WindowsTerminalSpawner)
+    assert (expected, reason) == (True, "")
+
+
+@pytest.mark.real_tray_tier
+def test_a_stale_heartbeat_selects_the_existing_tiers(sd, monkeypatch):
+    _wsl_host(monkeypatch)
+    fresh = tray_handoff.fresh_seconds(cfg.DEFAULTS["tray_poll_interval_seconds"],
+                                       cfg.DEFAULTS["tray_heartbeat_fresh_polls"])
+    _heartbeat(sd, age=fresh + 5)
+    spawner, _expected = cli._tab_spawner(cfg.Config())
+    assert isinstance(spawner, cli.tab_spawn_windows.WindowsTerminalSpawner)
+
+
+@pytest.mark.real_tray_tier
+def test_a_fresh_heartbeat_puts_the_tray_tier_first(sd, monkeypatch):
+    _wsl_host(monkeypatch)
+    _heartbeat(sd)
+    config = cfg.Config(overrides={"wt_profile": "Ubuntu (crr)"})
+    spawner, expected, reason = cli._tab_spawner_with_reason(config)
+    assert isinstance(spawner, tray_handoff.TraySpawner)
+    assert (expected, reason) == (True, "")
+    assert spawner.tray_alive() is True
+    # The existing tiers are still behind it.
+    assert isinstance(spawner._fallback, cli.tab_spawn_windows.WindowsTerminalSpawner)
+    assert (spawner._distro, spawner._profile) == ("Ubuntu", "Ubuntu (crr)")
+    assert spawner._claim_timeout == cfg.DEFAULTS["tray_claim_timeout_seconds"]
+    assert spawner._result_timeout == cfg.DEFAULTS["tray_result_timeout_seconds"]
+    assert spawner._wait_step == cfg.DEFAULTS["tray_wait_step_seconds"]
+
+
+@pytest.mark.real_tray_tier
+def test_the_tray_tier_alone_is_a_spawner_when_interop_is_gone(sd, monkeypatch):
+    # Without the app this host has no spawner at all (and says why); with
+    # it, the tab can still be opened from the Windows side.
+    _wsl_host(monkeypatch, interop=False)
+    spawner, expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert spawner is None and expected is True
+    assert "WSLInterop" in reason
+    _heartbeat(sd)
+    spawner, expected, reason = cli._tab_spawner_with_reason(cfg.Config())
+    assert isinstance(spawner, tray_handoff.TraySpawner)
+    assert spawner._fallback is None
+    assert "WSLInterop" in spawner._fallback_reason
+    assert (expected, reason) == (True, "")
+
+
+@pytest.mark.real_tray_tier
+def test_zero_fresh_polls_switches_the_tier_off(sd, monkeypatch):
+    _wsl_host(monkeypatch)
+    _heartbeat(sd)
+    config = cfg.Config(overrides={"tray_heartbeat_fresh_polls": 0})
+    spawner, _expected = cli._tab_spawner(config)
+    assert isinstance(spawner, cli.tab_spawn_windows.WindowsTerminalSpawner)
+
+
+@pytest.mark.real_tray_tier
+def test_the_tray_tier_is_wsl_only(sd, monkeypatch):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setattr(cli.tab_spawn_linux, "detect", lambda *a, **k: None)
+    _heartbeat(sd)
+    assert cli._tab_spawner(cfg.Config())[0] is None
+
+
+@pytest.mark.real_tray_tier
+def test_end_to_end_a_tab_goes_through_the_queue_and_the_two_commands(sd, monkeypatch, capsys):
+    # The spawner cli builds, against the real file queue, with a thread
+    # playing the tray app through the real commands' own code paths.
+    import threading
+
+    _wsl_host(monkeypatch)
+    _heartbeat(sd)
+    config = cfg.Config(overrides={"tray_wait_step_seconds": 0.02})
+    spawner, _expected = cli._tab_spawner(config)
+    queue = tray_queue.FileTrayQueue(sd)
+    seen = []
+
+    def app():
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            now = time.time()
+            claimed = queue.poll(tray_handoff.heartbeat_document("0.1.0", 4242, now), now=now,
+                                 claim_timeout=8.0, retention=1e6)
+            if claimed:
+                seen.extend(claimed)
+                queue.complete(claimed[0]["id"], ok=True, detail="", now=time.time())
+                return
+            time.sleep(0.02)
+
+    thread = threading.Thread(target=app, daemon=True)
+    with cli.mutation_lock(sd):                    # as every real caller does
+        thread.start()
+        spawner.open_tab(["tmux", "attach", "-t", "crr-12345678"], cwd="/home/u")
+    thread.join(timeout=10)
+    assert [r["argv"] for r in seen] == [["tmux", "attach", "-t", "crr-12345678"]]
+    assert (seen[0]["cwd"], seen[0]["distro"]) == ("/home/u", "Ubuntu")
+    assert contracts.valid_tray_request_id(seen[0]["id"])
+    assert (spawner.last_tier, spawner.last_confirmed) == ("tray", True)
+    assert queue.get(seen[0]["id"]) is None        # read, then forgotten
+
+
+# --- crr doctor -------------------------------------------------------------
+
+class _Boot:
+    def current(self):
+        return "boot-a"
+
+
+def _doctor(sd, monkeypatch, capsys, config_toml=None):
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: True)
+    monkeypatch.setattr(cli.boot_identity, "detect", lambda: _Boot())
+    if config_toml is not None:
+        (sd / "config.toml").write_text(config_toml, encoding="utf-8")
+    cli.main(["doctor"])
+    return [line for line in capsys.readouterr().out.splitlines() if "tray app" in line]
+
+
+def test_doctor_says_the_tray_app_has_never_polled(sd, monkeypatch, capsys):
+    lines = _doctor(sd, monkeypatch, capsys)
+    assert len(lines) == 1
+    assert "[ok  ] tray app" in lines[0] and "never polled" in lines[0]
+
+
+def test_doctor_says_the_tray_app_is_running(sd, monkeypatch, capsys):
+    _heartbeat(sd, age=1.0)
+    lines = _doctor(sd, monkeypatch, capsys)
+    assert "[ok  ] tray app" in lines[0]
+    assert "running" in lines[0] and "0.1.0" in lines[0] and "4242" in lines[0]
+
+
+def test_doctor_says_the_tray_app_stopped_polling(sd, monkeypatch, capsys):
+    _heartbeat(sd, age=3600.0)
+    lines = _doctor(sd, monkeypatch, capsys)
+    assert "[ok  ] tray app" in lines[0]
+    assert "not running" in lines[0] and "60 minutes ago" in lines[0]
+
+
+def test_doctor_says_the_tier_is_switched_off(sd, monkeypatch, capsys):
+    _heartbeat(sd)
+    lines = _doctor(sd, monkeypatch, capsys, "tray_heartbeat_fresh_polls = 0\n")
+    assert "switched off" in lines[0] and "tray_heartbeat_fresh_polls" in lines[0]
+
+
+def test_doctor_does_not_guess_about_a_heartbeat_it_cannot_read(sd, monkeypatch, capsys):
+    (sd / tray_handoff.HEARTBEAT_FILENAME).write_text('{"v": 99}', encoding="utf-8")
+    lines = _doctor(sd, monkeypatch, capsys)
+    assert "[unkn] tray app" in lines[0]
+
+
+def test_doctor_warns_about_a_queue_it_cannot_read(sd, monkeypatch, capsys):
+    _heartbeat(sd)
+    (sd / tray_handoff.QUEUE_FILENAME).write_text("{not json", encoding="utf-8")
+    lines = _doctor(sd, monkeypatch, capsys)
+    assert "[WARN] tray app" in lines[0]
+    assert tray_handoff.QUEUE_FILENAME in lines[0]
+
+
+def test_doctor_has_no_tray_line_off_wsl(sd, monkeypatch, capsys):
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: False)
+    monkeypatch.setattr(cli.boot_identity, "detect", lambda: _Boot())
+    cli.main(["doctor"])
+    assert "tray app" not in capsys.readouterr().out

@@ -254,3 +254,27 @@ def _no_real_service_probes(request, monkeypatch):
     # The crr-wsl-repair timer's install state (#196), asked of the SYSTEM
     # manager whenever a WSL tab refusal is about a dead C:.
     monkeypatch.setattr(systemd, "wsl_repair_state", lambda timeout: "unknown")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_tray_app(request, monkeypatch):
+    """Keep the Windows tray app's tab-spawn tier (#161) out of the suite.
+
+    On WSL, ``cli._tab_spawner`` puts the ``tray`` tier first while the tray
+    app's heartbeat in the state dir is fresh. A test that selects a spawner
+    without isolating the state dir would read the DEVELOPER's heartbeat: on
+    a machine with the app running, selection tests would get a different
+    spawner than in CI, and a test that then opened a tab would have the
+    real app open a real Windows Terminal tab. Same failure class and same
+    remedy as ``_forbid_unstubbed_tab_spawn`` above: the tier answers "no
+    tray app" unless a test asks for it.
+
+    The tests of the tier's selection opt in with ``real_tray_tier`` and
+    point the state dir at a tmp path themselves.
+    """
+    if "real_tray_tier" in request.keywords:
+        return
+    from crr import cli
+
+    monkeypatch.setattr(cli, "_tray_tier", lambda *args, **kwargs: None)
+

@@ -234,7 +234,14 @@ TRAY_POLL_CONTRACT_VERSION = 1
 # --------------------------------------------------------------------------
 EXCLUSIONS_STORE_VERSION = 1
 SETTINGS_STORE_VERSION = 1
-TAB_HEALTH_STORE_VERSION = 1
+# tab_health.json: which launcher tier last opened a tab.
+# v1: `{"v", "tier", "detail", "ts", "boot_id"}`, tier one of wt / aumid /
+# console / none.
+# v2 (#161): `tier` may also be "tray" (the Windows tray app opened the tab),
+# and the record gains `tray`: why the tray app, asked first, did not open it
+# ("" when it did, or when it was not running). A v1 record is still read,
+# its `tray` taken as "".
+TAB_HEALTH_STORE_VERSION = 2
 KICKS_STORE_VERSION = 1
 # v1: dashboard login — optional passphrase auth gate (spec 2026-08-26; see
 # crr.core.dashboard_auth). Brand new store: no prior unversioned shape.

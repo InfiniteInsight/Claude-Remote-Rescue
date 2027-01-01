@@ -13,7 +13,8 @@ race are tested, at the transition level and through the spawner.
 
 import pytest
 
-from crr.core import contracts, tray_handoff
+from crr.core import contracts, tab_health, tray_handoff
+from crr.core.ports import TabSpawnTimeout
 
 ID_A = "a" * 32
 ID_B = "b" * 32
@@ -297,3 +298,506 @@ def test_a_malformed_poll_payload_is_refused(mutate):
     mutate(payload)
     with pytest.raises(contracts.ContractError):
         contracts.validate_tray_poll_payload(payload)
+
+
+# --- the spawner ----------------------------------------------------------
+
+class _MemoryQueue:
+    """The TrayQueue port over a list, using the same transitions the file
+    adapter does. ``fail`` names methods that raise, to stand in for a state
+    dir that cannot be read or written."""
+
+    def __init__(self):
+        self.requests = []
+        self.beat = None
+        self.fail = set()
+        self.enqueued = []
+
+    def _check(self, name):
+        if name in self.fail:
+            raise OSError(f"{name}: state dir unavailable")
+
+    def heartbeat(self):
+        self._check("heartbeat")
+        return self.beat
+
+    def enqueue(self, request, *, now, retention):
+        self._check("enqueue")
+        self.requests = tray_handoff.enqueue(self.requests, request, now=now,
+                                             retention=retention)
+        self.enqueued.append(request["id"])
+
+    def get(self, request_id):
+        self._check("get")
+        return tray_handoff.find(self.requests, request_id)
+
+    def withdraw(self, request_id):
+        self._check("withdraw")
+        self.requests, state = tray_handoff.withdraw(self.requests, request_id)
+        return state
+
+    def forget(self, request_id):
+        self._check("forget")
+        self.requests = tray_handoff.forget(self.requests, request_id)
+
+    def poll(self, heartbeat, *, now, claim_timeout, retention):
+        self.beat = heartbeat
+        self.requests, claimed = tray_handoff.claim(
+            self.requests, now=now, claim_timeout=claim_timeout, retention=retention)
+        return claimed
+
+    def complete(self, request_id, *, ok, detail, now):
+        self.requests, outcome = tray_handoff.complete(
+            self.requests, request_id, ok=ok, detail=detail, now=now)
+        return outcome
+
+
+class _Fallback:
+    """Stands in for the wt/aumid/console spawner."""
+
+    def __init__(self, *, tier=tab_health.TIER_WT, confirmed=True, error=None):
+        self.calls = []
+        self.last_tier = None
+        self.last_confirmed = False
+        self._tier, self._confirmed, self._error = tier, confirmed, error
+
+    def available(self):
+        return True
+
+    def open_tab(self, argv, cwd=None):
+        self.calls.append((list(argv), cwd))
+        self.last_tier = self._tier
+        self.last_confirmed = self._confirmed
+        if self._error is not None:
+            raise self._error
+
+
+class _World:
+    """A fake clock whose ``sleep`` also plays the tray app: ``at(t, fn)``
+    runs ``fn`` the first time the clock reaches ``t``."""
+
+    def __init__(self, queue):
+        self.queue = queue
+        self.now = 1000.0
+        self.script = []
+        self.ids = iter([ID_A, ID_B, "c" * 32, "d" * 32])
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds > 0
+        self.now += seconds
+        due = [entry for entry in self.script if entry[0] <= self.now]
+        self.script = [entry for entry in self.script if entry[0] > self.now]
+        for _, fn in sorted(due, key=lambda entry: entry[0]):
+            fn()
+
+    def at(self, t, fn):
+        self.script.append((1000.0 + t, fn))
+
+    def app_polls(self, now=None):
+        now = self.now if now is None else now
+        return self.queue.poll(tray_handoff.heartbeat_document("0.1.0", 1, now),
+                               now=now, claim_timeout=CLAIM_TIMEOUT,
+                               retention=RETENTION)
+
+    def app_reports(self, ok, detail=""):
+        return self.queue.complete(self.queue.enqueued[-1], ok=ok, detail=detail, now=self.now)
+
+
+def _spawner(queue, world, fallback, **over):
+    options = dict(
+        fallback=fallback, distro="Ubuntu", profile="",
+        fresh_seconds=10.0, claim_timeout=CLAIM_TIMEOUT, result_timeout=RESULT_TIMEOUT,
+        wait_step=0.1, now=world.clock, clock=world.clock, sleep=world.sleep,
+        new_id=lambda: next(world.ids),
+    )
+    options.update(over)
+    return tray_handoff.TraySpawner(queue, **options)
+
+
+def _alive(queue, world):
+    queue.beat = tray_handoff.heartbeat_document("0.1.0", 1, world.now)
+
+
+def test_without_a_fresh_heartbeat_the_existing_tiers_run_as_today():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV, cwd="/home/u")
+    assert fallback.calls == [(ARGV, "/home/u")]
+    assert queue.enqueued == []                    # nothing was ever queued
+    assert world.now == 1000.0                     # and nothing was waited for
+    assert (spawner.last_tier, spawner.last_confirmed) == (tab_health.TIER_WT, True)
+    assert spawner.last_tray_note == ""
+
+
+def test_a_stale_heartbeat_is_not_alive():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    queue.beat = tray_handoff.heartbeat_document("0.1.0", 1, world.now - 10.5)
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    assert spawner.tray_alive() is False
+    spawner.open_tab(ARGV)
+    assert queue.enqueued == []
+    assert len(fallback.calls) == 1
+
+
+def test_the_tray_opens_the_tab_and_no_other_tier_runs():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(1.5, world.app_polls)
+    world.at(2.5, lambda: world.app_reports(True))
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback, profile="Ubuntu (crr)")
+    spawner.open_tab(ARGV, cwd="/home/u/proj")
+    assert fallback.calls == []
+    assert (spawner.last_tier, spawner.last_confirmed) == (tab_health.TIER_TRAY, True)
+    assert spawner.last_tray_note == ""
+    assert queue.requests == []                    # read, then forgotten
+
+
+def test_the_request_carries_argv_cwd_distro_and_profile():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    seen = []
+    world.at(1.0, lambda: seen.extend(world.app_polls()))
+    world.at(2.0, lambda: world.app_reports(True))
+    spawner = _spawner(queue, world, _Fallback(), profile="Ubuntu (crr)")
+    spawner.open_tab(ARGV, cwd="/home/u/proj")
+    assert len(seen) == 1
+    request = seen[0]
+    assert (request["argv"], request["cwd"]) == (ARGV, "/home/u/proj")
+    assert (request["distro"], request["profile"]) == ("Ubuntu", "Ubuntu (crr)")
+    assert request["created_at"] == 1000.0
+
+
+def test_an_unclaimed_request_is_withdrawn_and_the_next_tier_runs_once():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert len(fallback.calls) == 1
+    assert CLAIM_TIMEOUT - 0.2 < world.now - 1000.0 < CLAIM_TIMEOUT + 0.5
+    assert spawner.last_tier == tab_health.TIER_WT
+    assert "did not take the request within 8s" in spawner.last_tray_note
+    # The withdrawn request is gone: a poll that arrives now gets nothing.
+    assert world.app_polls() == []
+    assert queue.complete(ID_A, ok=True, detail="", now=world.now) == "missing"
+
+
+def test_race_a_claim_just_before_the_deadline_is_never_also_run_by_the_next_tier():
+    # The app's poll lands in the last moment before crr's claim deadline.
+    # crr's withdrawal then fails, so it must wait for the app's answer.
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(CLAIM_TIMEOUT - 0.25, world.app_polls)
+    world.at(CLAIM_TIMEOUT + 5.0, lambda: world.app_reports(True))
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert fallback.calls == []
+    assert spawner.last_tier == tab_health.TIER_TRAY
+
+
+def test_race_a_at_the_lock_the_claim_wins_between_the_read_and_the_withdrawal():
+    # Tighter still: crr reads "pending" at its deadline, and the claim lands
+    # before crr's withdrawal takes the lock. Only the atomic withdrawal's
+    # own answer may decide.
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    real_withdraw = queue.withdraw
+
+    def withdraw_after_a_late_claim(request_id):
+        # `crr tray poll` reads its clock before it takes the lock, so its
+        # "now" can be a little behind: by its own reckoning the request has
+        # not expired yet, and it claims.
+        assert len(world.app_polls(now=world.now - 0.5)) == 1
+        return real_withdraw(request_id)
+
+    queue.withdraw = withdraw_after_a_late_claim
+    world.at(CLAIM_TIMEOUT + 3.0, lambda: world.app_reports(True))
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert fallback.calls == []
+    assert spawner.last_tier == tab_health.TIER_TRAY
+
+
+def test_race_b_a_poll_just_after_the_withdrawal_claims_nothing():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    claimed_late = []
+    real_forget = queue.forget
+
+    def poll_between_withdraw_and_forget(request_id):
+        # The narrowest window: withdrawn, but not yet removed.
+        claimed_late.extend(world.app_polls())
+        real_forget(request_id)
+
+    queue.forget = poll_between_withdraw_and_forget
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert claimed_late == []
+    assert len(fallback.calls) == 1
+
+
+def test_a_poll_at_the_deadline_either_claims_or_expires_never_both():
+    # The same moment seen the other way: the poll's clock is NOT behind, so
+    # it finds the request past its claim timeout and expires it. crr's
+    # withdrawal then reads "withdrawn" and the next tier runs, once.
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    real_withdraw = queue.withdraw
+    late = []
+
+    def withdraw_after_a_late_poll(request_id):
+        late.extend(world.app_polls(now=world.now + 0.5))
+        return real_withdraw(request_id)
+
+    queue.withdraw = withdraw_after_a_late_poll
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert late == []
+    assert len(fallback.calls) == 1
+
+
+def test_a_request_the_poll_itself_expired_falls_through():
+    # The poll's own expiry (for requesters that died) fires a moment before
+    # crr's deadline: the request is withdrawn, so the next tier runs.
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+
+    def expire():
+        queue.requests, _ = tray_handoff.withdraw(queue.requests, ID_A)
+
+    world.at(3.0, expire)
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert len(fallback.calls) == 1
+    assert world.now - 1000.0 < CLAIM_TIMEOUT
+    assert queue.requests == []
+
+
+def test_a_claimed_request_with_no_answer_is_unconfirmed_never_a_second_tab():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(1.0, world.app_polls)                 # claimed; the app then goes quiet
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    with pytest.raises(TabSpawnTimeout) as exc:
+        spawner.open_tab(ARGV)
+    assert exc.value.seconds == RESULT_TIMEOUT
+    assert fallback.calls == []
+    assert (spawner.last_tier, spawner.last_confirmed) == (tab_health.TIER_TRAY, False)
+    assert RESULT_TIMEOUT - 0.2 < world.now - 1001.0 < RESULT_TIMEOUT + 0.5
+
+
+def test_an_answer_the_app_could_not_confirm_is_unconfirmed_never_a_second_tab():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(1.0, world.app_polls)
+    world.at(16.0, lambda: world.app_reports(None, "wt.exe did not exit within 15s"))
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    with pytest.raises(TabSpawnTimeout):
+        spawner.open_tab(ARGV)
+    assert fallback.calls == []
+    assert (spawner.last_tier, spawner.last_confirmed) == (tab_health.TIER_TRAY, False)
+    assert queue.requests == []
+
+
+def test_a_refusal_from_the_app_runs_the_next_tier_and_keeps_the_reason():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(1.0, world.app_polls)
+    world.at(1.5, lambda: world.app_reports(False, "refused: argv[0] 'sh' is not allowed"))
+    fallback = _Fallback(tier=tab_health.TIER_AUMID, confirmed=False)
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert len(fallback.calls) == 1
+    assert (spawner.last_tier, spawner.last_confirmed) == (tab_health.TIER_AUMID, False)
+    assert spawner.last_tray_note == "refused: argv[0] 'sh' is not allowed"
+
+
+def test_with_no_other_launcher_a_refusal_is_the_error():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(1.0, world.app_polls)
+    world.at(1.5, lambda: world.app_reports(False, "wt.exe not found"))
+    spawner = _spawner(queue, world, None,
+                       fallback_reason="Linux cannot run Windows programs right now")
+    with pytest.raises(tray_handoff.TrayHandoffError) as exc:
+        spawner.open_tab(ARGV)
+    assert "wt.exe not found" in str(exc.value)
+    assert "Linux cannot run Windows programs right now" in str(exc.value)
+    assert spawner.last_tier == tab_health.TIER_NONE
+
+
+def test_with_no_other_launcher_the_tray_alone_still_opens_tabs():
+    # The case the tray tier exists for: WSL interop is dead in the service's
+    # namespace, so wt.exe cannot be run from here at all.
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(1.0, world.app_polls)
+    world.at(1.5, lambda: world.app_reports(True))
+    spawner = _spawner(queue, world, None)
+    assert spawner.available() is True
+    spawner.open_tab(ARGV)
+    assert spawner.last_tier == tab_health.TIER_TRAY
+
+
+def test_available_needs_the_tray_or_another_launcher():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    assert _spawner(queue, world, None).available() is False
+    assert _spawner(queue, world, _Fallback()).available() is True
+    queue.fail.add("heartbeat")
+    assert _spawner(queue, world, None).available() is False
+
+
+def test_a_fallback_timeout_propagates_with_the_fallback_tier():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    fallback = _Fallback(confirmed=False, error=TabSpawnTimeout(30))
+    spawner = _spawner(queue, world, fallback)
+    with pytest.raises(TabSpawnTimeout):
+        spawner.open_tab(ARGV)
+    assert (spawner.last_tier, spawner.last_confirmed) == (tab_health.TIER_WT, False)
+
+
+def test_a_fallback_failure_propagates_as_no_launcher_worked():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    fallback = _Fallback(tier=tab_health.TIER_NONE, confirmed=False, error=OSError("ENOEXEC"))
+    spawner = _spawner(queue, world, fallback)
+    with pytest.raises(OSError):
+        spawner.open_tab(ARGV)
+    assert spawner.last_tier == tab_health.TIER_NONE
+
+
+def test_each_spawn_starts_from_a_clean_slate():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(1.0, world.app_polls)
+    world.at(1.5, lambda: world.app_reports(False, "refused"))
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert spawner.last_tray_note == "refused"
+    queue.beat = None                               # the app went away
+    spawner.open_tab(ARGV)
+    assert spawner.last_tray_note == ""
+
+
+def test_a_queue_that_cannot_be_written_falls_through_before_anything_is_queued():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    queue.fail.add("enqueue")
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert len(fallback.calls) == 1
+    assert "could not queue" in spawner.last_tray_note
+    assert world.now == 1000.0
+
+
+def test_an_unreadable_heartbeat_is_not_alive():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    queue.fail.add("heartbeat")
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert queue.enqueued == []
+    assert len(fallback.calls) == 1
+
+
+def test_without_a_distro_name_the_tray_is_not_asked():
+    # Every request names its distro; crr does not send a guess.
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback, distro=None)
+    spawner.open_tab(ARGV)
+    assert queue.enqueued == []
+    assert len(fallback.calls) == 1
+    assert "distro" in spawner.last_tray_note
+
+
+def test_a_queue_that_goes_unreadable_mid_wait_is_unknown_never_a_second_tab():
+    # Once the request is queued, the app may have taken it. If crr can no
+    # longer read the queue it cannot know, and it does not act on unknown.
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(0.5, lambda: queue.fail.update({"get", "withdraw"}))
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    with pytest.raises(TabSpawnTimeout):
+        spawner.open_tab(ARGV)
+    assert fallback.calls == []
+    assert spawner.last_tier == tab_health.TIER_TRAY
+    assert world.now - 1000.0 < CLAIM_TIMEOUT + RESULT_TIMEOUT + 1
+
+
+def test_a_request_that_vanishes_mid_wait_is_unknown_never_a_second_tab():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(1.0, world.app_polls)
+
+    def vanish():
+        queue.requests = []
+
+    world.at(2.0, vanish)
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    with pytest.raises(TabSpawnTimeout):
+        spawner.open_tab(ARGV)
+    assert fallback.calls == []
+
+
+def test_a_failed_forget_does_not_turn_a_success_into_a_failure():
+    queue = _MemoryQueue()
+    world = _World(queue)
+    _alive(queue, world)
+    world.at(1.0, world.app_polls)
+    world.at(1.5, lambda: world.app_reports(True))
+    queue.fail.add("forget")
+    fallback = _Fallback()
+    spawner = _spawner(queue, world, fallback)
+    spawner.open_tab(ARGV)
+    assert fallback.calls == []
+    assert spawner.last_tier == tab_health.TIER_TRAY
+
+
+def test_the_spawner_satisfies_the_tab_spawner_port():
+    from crr.core.ports import TabSpawner
+
+    queue = _MemoryQueue()
+    assert isinstance(_spawner(queue, _World(queue), None), TabSpawner)

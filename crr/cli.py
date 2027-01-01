@@ -2733,6 +2733,12 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         _check("config_overrides.json", True,
                f"{overlay_path}: {len(overlay)} setting(s) override config.toml")
 
+    # The Windows tray app (#161): whether crr would hand it a tab right now.
+    # Needs `config`, so it sits here rather than beside the tab-spawn line.
+    # WSL only, like that line: nowhere else is there an app to hand to.
+    if is_wsl_host:
+        _check(*_tray_doctor_line(config))
+
     # Power hold (spec 2026-08-12, Task 6; state-file read fixed round 1,
     # 2026-08-13). Needs `config` (just resolved above), so this can't sit
     # right next to the boot-identity check — what matters is that `crr
@@ -4220,6 +4226,62 @@ def _cmd_dismiss(args: argparse.Namespace) -> int:
     return 0 if res.ok else 2
 
 
+def _tray_fresh_seconds(config: cfg.Config) -> float:
+    """How old the tray app's heartbeat may be while crr calls it alive; 0
+    when the tier is switched off (tray_heartbeat_fresh_polls = 0)."""
+    return tray_handoff.fresh_seconds(config.get("tray_poll_interval_seconds"),
+                                      config.get("tray_heartbeat_fresh_polls"))
+
+
+def _tray_tier(
+    config: cfg.Config, fallback: object | None, fallback_reason: str, distro: str | None,
+) -> tray_handoff.TraySpawner | None:
+    """The ``tray`` tab-spawn tier in front of ``fallback`` (#161), or None
+    while the Windows tray app is not alive: no fresh heartbeat, or the tier
+    switched off.
+
+    ``fallback`` is the WSL spawner crr runs itself (wt, aumid, console), or
+    None when there is none right now, with ``fallback_reason`` saying why.
+    The returned spawner asks the app first and checks its heartbeat again
+    at every spawn, so an app that quits mid-pass costs nothing.
+
+    The suite stubs this to None (tests/conftest.py): a test that reached a
+    developer's running tray app would have it open a real tab.
+    """
+    fresh = _tray_fresh_seconds(config)
+    if fresh <= 0:
+        return None
+    spawner = tray_handoff.TraySpawner(
+        _tray_queue(),
+        fallback=fallback,
+        fallback_reason=fallback_reason,
+        distro=distro,
+        profile=config.get("wt_profile"),
+        fresh_seconds=fresh,
+        claim_timeout=config.get("tray_claim_timeout_seconds"),
+        result_timeout=config.get("tray_result_timeout_seconds"),
+        wait_step=config.get("tray_wait_step_seconds"),
+        now=time.time,
+        clock=time.monotonic,
+        sleep=time.sleep,
+        new_id=lambda: uuid.uuid4().hex,
+    )
+    return spawner if spawner.tray_alive() else None
+
+
+def _tray_doctor_line(config: cfg.Config) -> tuple[str, bool | None, str]:
+    """`crr doctor`'s line about the tray app. Reads only; never probes the
+    Windows side."""
+    queue = _tray_queue()
+    queue_error = ""
+    try:
+        queue.get("0" * 32)   # any id: this only asks whether the file reads
+    except (OSError, contracts.ContractError) as exc:
+        queue_error = str(exc)
+    return tray_handoff.doctor_line(queue.heartbeat(), time.time(),
+                                    _tray_fresh_seconds(config), queue_error=queue_error)
+
+
 def _tab_spawner(config: cfg.Config, *, probe: bool = False) -> tuple[object | None, bool]:
     """Return ``(spawner, tabs_expected)`` for this host.
 
@@ -4244,8 +4306,9 @@ def _tab_spawner_with_reason(
     windowless checks (wt_path + interop_registered) still catch truly
     headless contexts.
 
-    macOS → Terminal.app / iTerm2. WSL → Windows Terminal (wt.exe). Other
-    Linux (desktop) → gnome-terminal / konsole / kitty / wezterm.
+    macOS → Terminal.app / iTerm2. WSL → Windows Terminal (wt.exe), with the
+    Windows tray app asked first while it is alive (#161, ``_tray_tier``).
+    Other Linux (desktop) → gnome-terminal / konsole / kitty / wezterm.
 
     ``tabs_expected`` says whether this host has a concept of visible tabs at
     all — independently of whether one can be opened right now. The two
@@ -4271,15 +4334,17 @@ def _tab_spawner_with_reason(
     if system == "Linux":
         # WSL first: reach the Windows side via wt.exe (crr runs in the distro).
         if host.is_wsl():
+            # Resolved now, not read from a value baked at install time: a
+            # renamed distro leaves the baked env pointing at one that no
+            # longer exists (#54). The env stays the fallback.
+            distro = host.distro_name(os.environ,
+                                      timeout=config.get("interop_timeout_seconds"))
             spawner = tab_spawn_windows.WindowsTerminalSpawner(
-                timeout, config.get("wt_profile"),
-                # Resolved now, not read from a value baked at install time:
-                # a renamed distro leaves the baked env pointing at one that
-                # no longer exists (#54). The env stays the fallback.
-                host.distro_name(os.environ, timeout=config.get("interop_timeout_seconds")),
-            )
+                timeout, config.get("wt_profile"), distro)
             if spawner.available(probe=probe):
-                return spawner, True, ""
+                # The tray app first while it is alive (#161); crr's own
+                # tiers stay behind it.
+                return _tray_tier(config, spawner, "", distro) or spawner, True, ""
             # No usable spawner, but this host still owes a tab.
             reason = (spawner.unavailable_reason()
                       or "the Windows launcher did not answer its probe")
@@ -4292,6 +4357,12 @@ def _tab_spawner_with_reason(
                         config.get("interop_timeout_seconds")) == "missing"):
                 reason += ("; run `crr wsl-repair --install` to have a root "
                            "timer repair this automatically")
+            # crr cannot start a Windows program from here, but the tray app
+            # runs on the Windows side and can: with it alive there is a
+            # spawner after all.
+            tray = _tray_tier(config, None, reason, distro)
+            if tray is not None:
+                return tray, True, ""
             return None, True, reason
         # A graphical session is the "should have tabs" signal on native
         # Linux; without one there is no display to draw a tab on.

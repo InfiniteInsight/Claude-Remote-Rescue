@@ -211,8 +211,11 @@ rescue your sessions from a reboot.
 
 On Windows with WSL, [`tray/`](tray/) holds an Electron tray app that shows crr's
 state in the system tray, embeds the dashboard, shows crr's service logs, edits
-crr's settings, and starts and stops crr in WSL without ever waking it. It is
-built separately from the Python package; see [tray/README.md](tray/README.md).
+crr's settings, and starts and stops crr in WSL without ever waking it. While
+it runs, crr hands it the terminal tabs it wants opened (a reopen, an
+untrack, the watchdog's revival): the app sits in your interactive Windows
+session, where a tab it opens reliably appears. It is built separately from
+the Python package; see [tray/README.md](tray/README.md).
 
 ### Reaching the dashboard on your tailnet
 
@@ -299,6 +302,7 @@ the Tailscale API**, so both are done by hand:
 | `crr config --effective [--json]` | Every config key with its value and origin (`override` / `configured` / `default`), including values set from the dashboard. `--json` adds each key's default, type, how a change takes effect and, for a number, its `range` (`min`, `max`, and `zero_ok` when 0 is also legal), plus `degraded` when `config.toml` was set aside as bad or a settings file could not be read |
 | `crr config set KEY VALUE` / `crr config unset KEY` | Change a setting without touching `config.toml` (crr never writes it): the value is validated and stored in a crr-owned `config_overrides.json` (the dashboard-owned keys go to the dashboard's own stores). Prints how the change takes effect (`live`, `restart-web`, `restart-awake`, `reinstall`, `windows-installer`) and the command to run. List keys take JSON, e.g. `crr config set host_allowlist_extras '["a.example"]'`. `discover_exclude_dirs` takes the whole list `--effective` shows: entries that come from `config.toml` (or the built-in default) stay there and can only be removed in `config.toml`, and the rest go to the dashboard's exclusions. A value that starts with `-` needs `--` before the key, e.g. `crr config set -- wt_profile -x`; the tray always passes `--`. A number must be inside its key's range (`crr config --effective --json` lists them): a port of 0 or a negative timeout is refused. Exit 2 for an unknown key, a bad or out-of-range value, or a built-in prior crr doesn't read from settings; exit 1 when a store it would write is unreadable |
 | `crr doctor` | Install-health checklist |
+| `crr tray poll --json --app-version V --pid N` / `crr tray done --id ID (--ok \| --error TEXT \| --unconfirmed TEXT)` | [tray app] The Windows tray app's side of the tab handoff; not for running by hand. `poll` records the app's heartbeat and claims the pending tab requests, each handed out exactly once, and prints them as a versioned payload with the interval to poll at (`tray_poll_interval_seconds`). `done` reports what became of a claimed request: the tab opened, it certainly did not (crr then uses its own launchers), or the app could not tell (crr reports "could not confirm" and opens nothing itself). On WSL crr asks the app first while its last poll is at most `tray_heartbeat_fresh_polls` intervals old (0 switches that off); a request nobody claims within `tray_claim_timeout_seconds` is withdrawn, so one tab never opens twice. `crr doctor` says whether the app is polling |
 | `crr shim <shell>` | Print the shell shim to source from your rc file (fish/bash/zsh) |
 | `crr repair-check --pid N` | [shim] Read/clear a session's relaunch/close flag |
 | `crr rescue-check` | [shim] Once per boot, offer to re-home rescued conversations into visible tabs |

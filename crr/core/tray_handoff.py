@@ -27,9 +27,10 @@ Times are epoch seconds.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
-from crr.core import contracts
+from crr.core import contracts, tab_health
+from crr.core.ports import TabSpawner, TabSpawnTimeout, TrayQueue
 
 QUEUE_FILENAME = "tray_queue.json"
 HEARTBEAT_FILENAME = "tray_heartbeat.json"
@@ -144,6 +145,58 @@ def poll_payload(claimed: Sequence[Mapping[str, Any]], poll_interval: float) -> 
     }
 
 
+# --- crr doctor -----------------------------------------------------------
+
+DOCTOR_LABEL = "tray app"
+_OWN_LAUNCHERS = "tabs open through crr's own launchers"
+
+
+def _ago(seconds: float) -> str:
+    if seconds < 120:
+        return f"{seconds:.0f}s"
+    if seconds < 2 * 3600:
+        return f"{seconds / 60:.0f} minutes"
+    if seconds < 2 * 86400:
+        return f"{seconds / 3600:.0f} hours"
+    return f"{seconds / 86400:.0f} days"
+
+
+def doctor_line(raw: Any, now: float, max_age: float, *,
+                queue_error: str = "") -> tuple[str, bool | None, str]:
+    """The tray app's line in `crr doctor`, as ``cli._check`` arguments.
+
+    The app is optional, so its absence is not a warning. What is one: a
+    queue file crr cannot read, because then no tab can be handed over
+    however alive the app is. A heartbeat crr cannot interpret is unknown,
+    never "not running".
+    """
+    if max_age <= 0:
+        return (DOCTOR_LABEL, True,
+                f"switched off (tray_heartbeat_fresh_polls is 0) — {_OWN_LAUNCHERS}")
+    if queue_error:
+        return (DOCTOR_LABEL, False,
+                f"{QUEUE_FILENAME} cannot be read ({queue_error}), so no tab can be "
+                f"handed to the tray app — {_OWN_LAUNCHERS}; the file only holds "
+                "requests in flight, so removing it is safe")
+    if raw is None:
+        return DOCTOR_LABEL, True, f"not running (it has never polled) — {_OWN_LAUNCHERS}"
+    age = heartbeat_age(raw, now)
+    if age is None:
+        return (DOCTOR_LABEL, None,
+                f"{HEARTBEAT_FILENAME} is not a heartbeat this crr knows — "
+                f"{_OWN_LAUNCHERS} until the app polls again")
+    if age < 0:
+        return (DOCTOR_LABEL, None,
+                "its last poll is dated in the future (the clock moved) — "
+                f"{_OWN_LAUNCHERS} until it polls again")
+    if age <= max_age:
+        return (DOCTOR_LABEL, True,
+                f"running (version {raw['app_version']}, Windows pid {raw['pid']}), "
+                f"polled {_ago(age)} ago — tabs are handed to it first")
+    return (DOCTOR_LABEL, True,
+            f"not running (last polled {_ago(age)} ago) — {_OWN_LAUNCHERS}")
+
+
 # --- transitions ----------------------------------------------------------
 # Each takes the queue's requests and returns a NEW list; none mutates what
 # it was given. An implementation of ``TrayQueue`` runs one under its lock.
@@ -227,3 +280,209 @@ def complete(requests: Sequence[Mapping[str, Any]], request_id: str, *, ok: bool
 
 def forget(requests: Sequence[Mapping[str, Any]], request_id: str) -> list[dict[str, Any]]:
     return [dict(request) for request in requests if request["id"] != request_id]
+
+
+# --- the spawner ----------------------------------------------------------
+
+class TrayHandoffError(Exception):
+    """Neither the tray app nor any other launcher opened the tab."""
+
+
+class _Unreadable:
+    """The queue could not be read this time round: the request's state is
+    unknown, which is different from every state it can hold."""
+
+
+_UNREADABLE = _Unreadable()
+
+
+class TraySpawner:
+    """TabSpawner for a WSL host with the tray app alive: the ``tray`` tier,
+    tried first, in front of the tiers crr runs itself (``fallback``).
+
+    ``open_tab`` hands the request to the app while the app's heartbeat is
+    fresh, and otherwise goes straight to ``fallback``, exactly as before.
+    After a handoff that the app certainly did NOT carry out (it never took
+    the request, or it answered with an error) ``fallback`` runs, and
+    ``last_tray_note`` says why the app was passed over. After one whose
+    fate is unknown nothing else runs: see the module docstring.
+
+    ``fallback`` is None when crr has no launcher of its own right now (WSL
+    interop gone from this process's namespace); the app can still open the
+    tab, since it starts ``wt.exe`` from Windows.
+
+    ``last_tier`` / ``last_confirmed`` are read by crr.cli after a spawn,
+    like ``WindowsTerminalSpawner``'s.
+    """
+
+    def __init__(
+        self,
+        queue: TrayQueue,
+        *,
+        fallback: TabSpawner | None,
+        distro: str | None,
+        profile: str,
+        fresh_seconds: float,
+        claim_timeout: float,
+        result_timeout: float,
+        wait_step: float,
+        now: Callable[[], float],
+        clock: Callable[[], float],
+        sleep: Callable[[float], None],
+        new_id: Callable[[], str],
+        fallback_reason: str = "",
+        title: str = "",
+    ) -> None:
+        self._queue = queue
+        self._fallback = fallback
+        self._fallback_reason = fallback_reason
+        self._distro = distro
+        self._profile = profile
+        self._title = title
+        self._fresh_seconds = fresh_seconds
+        self._claim_timeout = claim_timeout
+        self._result_timeout = result_timeout
+        self._wait_step = wait_step
+        self._now = now        # wall clock: what a request and a heartbeat are stamped with
+        self._clock = clock    # monotonic: what the waits are measured on
+        self._sleep = sleep
+        self._new_id = new_id
+        self.last_tier: str | None = None
+        self.last_confirmed: bool = False
+        self.last_tray_note: str = ""
+
+    def tray_alive(self) -> bool:
+        """Is the app's heartbeat fresh right now? A heartbeat that cannot be
+        read is not a yes."""
+        try:
+            beat = self._queue.heartbeat()
+        except Exception:
+            return False
+        return heartbeat_fresh(beat, self._now(), self._fresh_seconds)
+
+    def available(self) -> bool:
+        if self.tray_alive():
+            return True
+        return self._fallback is not None and self._fallback.available()
+
+    def open_tab(self, argv: Sequence[str], cwd: str | None = None) -> None:
+        # Reset up front, for the reason WindowsTerminalSpawner does: one
+        # instance serves many spawns, and a stale tier must never be
+        # recorded as this spawn's.
+        self.last_tier = None
+        self.last_confirmed = False
+        self.last_tray_note = ""
+        try:
+            note = self._hand_to_tray(argv, cwd)
+        except TabSpawnTimeout:
+            # The app may have opened it. Never fall through.
+            self.last_tier = tab_health.TIER_TRAY
+            raise
+        if note is None:
+            self.last_tier = tab_health.TIER_TRAY
+            # The app's wt.exe exited 0 in the interactive session: the same
+            # evidence tier 1 has, from the one place it is reliable.
+            self.last_confirmed = True
+            return
+        self.last_tray_note = note
+        fallback = self._fallback
+        if fallback is None:
+            self.last_tier = tab_health.TIER_NONE
+            none = self._fallback_reason or "no other launcher is available"
+            if note:
+                raise TrayHandoffError(
+                    f"the tray app did not open the tab ({note}), and crr has no "
+                    f"launcher of its own: {none}")
+            raise TrayHandoffError(none)
+        try:
+            fallback.open_tab(argv, cwd)
+        except BaseException:
+            self.last_tier = getattr(fallback, "last_tier", None)
+            raise
+        self.last_tier = getattr(fallback, "last_tier", None)
+        self.last_confirmed = getattr(fallback, "last_confirmed", True)
+
+    def _hand_to_tray(self, argv: Sequence[str], cwd: str | None) -> str | None:
+        """Ask the app to open the tab. None: it did. A string: it certainly
+        did not, and this is why ("" when it was never asked because it is
+        not alive). Raises ``TabSpawnTimeout`` when that cannot be told."""
+        if not self.tray_alive():
+            return ""
+        if not self._distro:
+            return ("crr could not tell its own WSL distro name, "
+                    "so it did not ask the tray app")
+        request_id = self._new_id()
+        try:
+            request = new_request(
+                request_id, argv=argv, cwd=cwd, title=self._title,
+                distro=self._distro, profile=self._profile, now=self._now())
+            self._queue.enqueue(request, now=request["created_at"],
+                                retention=retention_seconds(self._claim_timeout,
+                                                            self._result_timeout))
+        except Exception as exc:  # unwritable state dir, unreadable queue, bad argv
+            # Nothing was queued, so nothing can have been claimed.
+            return f"could not queue the request for the tray app: {exc}"
+        return self._await(request_id)
+
+    def _await(self, request_id: str) -> str | None:
+        started = self._clock()
+        claim_deadline = started + self._claim_timeout
+        give_up = claim_deadline + self._result_timeout
+        claimed_since: float | None = None
+        while True:
+            t = self._clock()
+            try:
+                record: Any = self._queue.get(request_id)
+            except Exception:
+                record = _UNREADABLE
+            if record is None:
+                # Queued a moment ago, gone now, and not by this spawner.
+                raise TabSpawnTimeout(round(t - started, 1))
+            if record is not _UNREADABLE:
+                state = record["state"]
+                if state == STATE_DONE:
+                    return self._read_result(request_id, record, t - started)
+                if state == STATE_WITHDRAWN:
+                    self._forget(request_id)
+                    return "the request expired before the tray app took it"
+                if state == STATE_PENDING and t >= claim_deadline:
+                    # The read above is not the decision: the app may claim
+                    # between it and this call. Only the atomic withdrawal's
+                    # own answer says whether the next tier may run.
+                    try:
+                        state = self._queue.withdraw(request_id)
+                    except Exception:
+                        state = None
+                    if state == STATE_WITHDRAWN:
+                        self._forget(request_id)
+                        return (f"the tray app did not take the request within "
+                                f"{self._claim_timeout:g}s")
+                    if state == MISSING:
+                        raise TabSpawnTimeout(round(t - started, 1))
+                if state == STATE_CLAIMED:
+                    if claimed_since is None:
+                        claimed_since = t
+                    if t - claimed_since >= self._result_timeout:
+                        raise TabSpawnTimeout(self._result_timeout)
+            if t >= give_up:
+                raise TabSpawnTimeout(self._claim_timeout + self._result_timeout)
+            self._sleep(self._wait_step)
+
+    def _read_result(self, request_id: str, record: Mapping[str, Any],
+                     elapsed: float) -> str | None:
+        result = record["result"]
+        self._forget(request_id)
+        if result["ok"] is True:
+            return None
+        if result["ok"] is None:
+            # The app launched it and could not tell whether it landed.
+            raise TabSpawnTimeout(round(elapsed, 1))
+        return result["detail"] or "the tray app reported a failure"
+
+    def _forget(self, request_id: str) -> None:
+        """Best effort: a record left behind is pruned later, and a failed
+        cleanup must not change what is reported about the tab."""
+        try:
+            self._queue.forget(request_id)
+        except Exception:
+            pass
