@@ -846,6 +846,17 @@ def stop_argv() -> list[str]:
 LOG_UNITS = {"revive": SERVICE_NAME, "web": WEB_SERVICE_NAME, "awake": AWAKE_SERVICE_NAME}
 
 
+# `crr service restart --service`: the two long-running services, by the same
+# names `crr logs` uses. The watchdog is a timer firing a oneshot, so there is
+# nothing of it to restart.
+RESTART_UNITS = {name: LOG_UNITS[name] for name in ("web", "awake")}
+
+
+def restart_argv(unit: str) -> list[str]:
+    """``crr service restart``: restart one user unit now."""
+    return ["systemctl", "--user", "restart", unit]
+
+
 def journal_argv(unit: str, lines: int, follow: bool) -> list[str]:
     """``crr logs``: the last ``lines`` journal lines of a user unit, plus
     ``-f`` to keep following it."""

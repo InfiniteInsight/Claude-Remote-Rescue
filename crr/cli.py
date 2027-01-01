@@ -852,7 +852,8 @@ def _build_parser() -> argparse.ArgumentParser:
     conf.set_defaults(func=_cmd_config)
 
     svc = sub.add_parser("service", help="report on or control crr's own background units")
-    svc_sub = svc.add_subparsers(dest="service_action", metavar="{status,start,stop}")
+    svc_sub = svc.add_subparsers(dest="service_action",
+                                 metavar="{status,start,stop,restart}")
     svc_status = svc_sub.add_parser(
         "status",
         help="which of the watchdog, dashboard and keep-awake units are "
@@ -873,6 +874,17 @@ def _build_parser() -> argparse.ArgumentParser:
              "running sessions are left alone; they come back at the next WSL restart, "
              "reboot or `crr service start`. Refused while the dashboard's loaded unit "
              "predates KillMode=process (run `crr systemd --install` first)",
+    )
+    svc_restart = svc_sub.add_parser(
+        "restart",
+        help="restart the dashboard or keep-awake now, so it picks up changed "
+             "settings; running sessions are left alone. Restarting the dashboard "
+             "is refused while its loaded unit predates KillMode=process (run "
+             "`crr systemd --install` first)",
+    )
+    svc_restart.add_argument(
+        "--service", choices=list(systemd.RESTART_UNITS), required=True,
+        help="which service to restart: web (the dashboard) or awake (keep-awake)",
     )
     svc.set_defaults(func=_cmd_service)
 
@@ -7338,14 +7350,14 @@ def _cmd_holder(args: argparse.Namespace) -> int:
 # What to tell the user to run so a changed setting takes effect, by apply
 # kind (cfg.APPLY_RULES). "live" needs nothing. The stderr hint is a note, not
 # an action: `crr config set` never restarts anything itself.
-_RESTART_WEB = "systemctl --user restart crr-web"
+_RESTART_WEB = "crr service restart --service web"
 # dashboard_port: the install writes the new port into the unit, but its
 # `enable --now` leaves a running crr-web on the old one until a restart. The
 # restart is safe after the install, which writes KillMode=process (#140).
 _DASHBOARD_PORT_APPLY = ["crr systemd --install", _RESTART_WEB]
 _APPLY_COMMANDS = {
     "restart-web": [_RESTART_WEB],
-    "restart-awake": ["systemctl --user restart crr-awake"],
+    "restart-awake": ["crr service restart --service awake"],
     "reinstall": ["crr systemd --install"],
 }
 
@@ -7508,7 +7520,9 @@ def _cmd_service(args: argparse.Namespace) -> int:
         return _service_status(args.json)
     if action in ("start", "stop"):
         return _service_action(action)
-    print("usage: crr service {status|start|stop} ...", file=sys.stderr)
+    if action == "restart":
+        return _service_action(action, args.service)
+    print("usage: crr service {status|start|stop|restart} ...", file=sys.stderr)
     return 2
 
 
@@ -7575,11 +7589,13 @@ def _cmd_logs(args: argparse.Namespace) -> int:
 _REPAIR_LINE = "run crr systemd --install to repair a partial install"
 
 
-def _service_action(action: str) -> int:
-    """``crr service start|stop``: a runtime action on crr's three units.
+def _service_action(action: str, service: str | None = None) -> int:
+    """``crr service start|stop``: a runtime action on crr's three units, or
+    ``crr service restart --service web|awake``: a restart of one of them.
 
     Stop only stops the units; running sessions keep running. The units come back at the next WSL restart, reboot
-    or ``crr service start``, because they stay enabled.
+    or ``crr service start``, because they stay enabled. Restart takes the
+    one ``service`` it is given, so the unit picks up changed settings.
     """
     config = _load_config()
     _, reason, units = _service_backend(config)
@@ -7592,17 +7608,24 @@ def _service_action(action: str) -> int:
               "units; run `crr systemd --install`", file=sys.stderr)
         return 1
     timeout = config.get("interop_timeout_seconds")
-    if action == "stop":
-        # Stopping an old crr-web (#140) ends the conversations in the tmux
-        # servers its cgroup holds. Unknown is refused too: a stop crr cannot
-        # vouch for must not run. Start is unaffected.
+    if action == "stop" or (action == "restart" and service == "web"):
+        # Stopping or restarting an old crr-web (#140) ends the conversations
+        # in the tmux servers its cgroup holds. Unknown is refused too: a stop
+        # crr cannot vouch for must not run. Start, and a restart of
+        # keep-awake (which holds no sessions), are unaffected.
         kill_mode = _web_kill_mode(timeout)
         if kill_mode != "process":
-            print(_web_unit_refusal("crr service stop", "stopping", "stop",
-                                    "crr service stop", unknown=kill_mode is None),
+            doing, then = (("stopping", "crr service stop") if action == "stop" else
+                           ("restarting", "crr service restart --service web"))
+            print(_web_unit_refusal(f"crr service {action}", doing, action,
+                                    then, unknown=kill_mode is None),
                   file=sys.stderr)
             return 1
-    argv = systemd.start_argv() if action == "start" else systemd.stop_argv()
+    if action == "restart":
+        unit = systemd.RESTART_UNITS[service]
+        argv = systemd.restart_argv(unit)
+    else:
+        argv = systemd.start_argv() if action == "start" else systemd.stop_argv()
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -7624,6 +7647,8 @@ def _service_action(action: str) -> int:
     if action == "stop":
         print("stopped; crr comes back at the next WSL restart or reboot, "
               "or with crr service start")
+    elif action == "restart":
+        print(f"restarted {unit}")
     return 0
 
 

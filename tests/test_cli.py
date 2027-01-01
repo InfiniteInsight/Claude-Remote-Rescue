@@ -1498,7 +1498,7 @@ def test_set_names_the_restart_for_a_web_key(tmp_path, monkeypatch, capsys):
     assert cli.main(["config", "set", "zombie_strikes", "7"]) == 0
     cap = capsys.readouterr()
     assert "(takes effect: restart-web)" in cap.out
-    assert "systemctl --user restart crr-web" in cap.err
+    assert "crr service restart --service web" in cap.err
 
 
 @pytest.mark.parametrize("web_props", [
@@ -1514,7 +1514,7 @@ def test_restart_web_hint_reinstalls_first_unless_the_restart_spares_sessions(
     assert cli.main(["config", "set", "zombie_strikes", "7"]) == 0
     assert capsys.readouterr().err == (
         "crr config: run `crr systemd --install`, then "
-        "`systemctl --user restart crr-web` for this to take effect\n")
+        "`crr service restart --service web` for this to take effect\n")
 
 
 def test_restart_web_hint_is_the_bare_restart_when_it_spares_sessions(
@@ -1524,13 +1524,13 @@ def test_restart_web_hint_is_the_bare_restart_when_it_spares_sessions(
                         lambda timeout: {"LoadState": "loaded", "KillMode": "process"})
     assert cli.main(["config", "set", "zombie_strikes", "7"]) == 0
     assert capsys.readouterr().err == (
-        "crr config: run `systemctl --user restart crr-web` for this to take effect\n")
+        "crr config: run `crr service restart --service web` for this to take effect\n")
 
 
 def test_set_names_the_command_for_each_apply_kind(tmp_path, monkeypatch, capsys):
     _config_sd(tmp_path, monkeypatch)
     assert cli.main(["config", "set", "power_block_max_hours", "5"]) == 0
-    assert "systemctl --user restart crr-awake" in capsys.readouterr().err
+    assert "crr service restart --service awake" in capsys.readouterr().err
     assert cli.main(["config", "set", "dashboard_port", "9000"]) == 0
     assert "crr systemd --install" in capsys.readouterr().err
     assert cli.main(["config", "set", "power_block", "off"]) == 0
@@ -9969,7 +9969,7 @@ def test_dashboard_url_prefers_the_running_dashboards_port(monkeypatch, tmp_path
                               units=_svc_units(), args=["--json"])
     assert json.loads(cap.out)["dashboard_url"] == "http://127.0.0.1:8377/"
     assert ("dashboard_port is 9000 in settings but the running dashboard uses 8377; "
-            "run crr systemd --install, then systemctl --user restart crr-web "
+            "run crr systemd --install, then crr service restart --service web "
             "to apply") in cap.err
 
 
@@ -10002,7 +10002,7 @@ def test_dashboard_port_hint_restarts_after_the_reinstall(tmp_path, monkeypatch,
     assert cli.main(["config", "set", "dashboard_port", "9001"]) == 0
     assert capsys.readouterr().err == (
         "crr config: run `crr systemd --install`, then "
-        "`systemctl --user restart crr-web` for this to take effect\n")
+        "`crr service restart --service web` for this to take effect\n")
     assert cli.main(["config", "set", "watchdog_interval_seconds", "90"]) == 0
     assert capsys.readouterr().err == (
         "crr config: run `crr systemd --install` for this to take effect\n")
@@ -10043,7 +10043,7 @@ _WEB_SPARES_SESSIONS = {"LoadState": "loaded", "ActiveState": "active",
 
 def _service_action(monkeypatch, tmp_path, capsys, action, *, units,
                     system="Linux", result=None, raises=None,
-                    web_props=_WEB_SPARES_SESSIONS):
+                    web_props=_WEB_SPARES_SESSIONS, args=()):
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
     set_home(monkeypatch, tmp_path)
     monkeypatch.setattr(platform, "system", lambda: system)
@@ -10058,7 +10058,7 @@ def _service_action(monkeypatch, tmp_path, capsys, action, *, units,
         return result or subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
-    rc = cli.main(["service", action])
+    rc = cli.main(["service", action, *args])
     return rc, capsys.readouterr(), calls
 
 
@@ -10170,6 +10170,108 @@ def test_service_action_timeout_is_still_in_progress_not_a_bad_install(
             "crr service status") in cap.err
     assert "repair" not in cap.err
     assert "Traceback" not in cap.err
+    assert cap.out == ""
+
+
+# --- crr service restart (#161, part 3) ---------------------------------------
+
+def _restart(monkeypatch, tmp_path, capsys, service, **kwargs):
+    kwargs.setdefault("units", _svc_units())
+    return _service_action(monkeypatch, tmp_path, capsys, "restart",
+                           args=["--service", service], **kwargs)
+
+
+@pytest.mark.parametrize("web_props, why", [
+    ({"LoadState": "loaded", "ActiveState": "active",
+      "KillMode": "control-group", "MainPID": "4242"},
+     "its installed unit predates KillMode=process"),
+    (None, "could not read its loaded KillMode"),
+])
+def test_restart_web_refuses_without_killmode_process(
+        monkeypatch, tmp_path, capsys, web_props, why):
+    # Restarting a crr-web from before #140 ends its cgroup, and with it the
+    # tmux servers (the conversations) the dashboard started. Unknown is
+    # refused too. No systemctl call may happen before the check.
+    rc, cap, calls = _restart(monkeypatch, tmp_path, capsys, "web",
+                              web_props=web_props)
+    assert rc == 1
+    assert calls == []
+    assert cap.err.startswith("crr service restart: NOT restarting crr-web.service")
+    assert why in cap.err
+    assert ("Run `crr systemd --install` (rewrites the units; restarts nothing), "
+            "then `crr service restart --service web`.") in cap.err
+    assert cap.out == ""
+
+
+def test_restart_web_with_killmode_process_runs_exact_argv(monkeypatch, tmp_path, capsys):
+    rc, cap, calls = _restart(monkeypatch, tmp_path, capsys, "web")
+    assert rc == 0
+    assert [argv for argv, _ in calls] == [
+        ["systemctl", "--user", "restart", "crr-web.service"]]
+    assert calls[0][1]["timeout"] == cfg.DEFAULTS["interop_timeout_seconds"]
+    assert cap.out == "restarted crr-web.service\n"
+    assert cap.err == ""
+
+
+def test_restart_awake_needs_no_killmode(monkeypatch, tmp_path, capsys):
+    # Keep-awake holds no sessions, so the dashboard's KillMode is not asked.
+    monkeypatch.setattr(cli, "_web_kill_mode",
+                        lambda timeout: pytest.fail("must not read crr-web's KillMode"))
+    rc, cap, calls = _restart(monkeypatch, tmp_path, capsys, "awake", web_props=None)
+    assert rc == 0
+    assert [argv for argv, _ in calls] == [
+        ["systemctl", "--user", "restart", "crr-awake.service"]]
+    assert cap.out == "restarted crr-awake.service\n"
+
+
+@pytest.mark.parametrize("service", ["web", "awake"])
+def test_restart_unsupported_exits_2(monkeypatch, tmp_path, capsys, service):
+    rc, cap, calls = _restart(monkeypatch, tmp_path, capsys, service, units=None)
+    assert rc == 2
+    assert "crr service restart: unsupported here (no systemd user manager)" in cap.err
+    assert calls == []
+
+
+@pytest.mark.parametrize("args", [[], ["--service", "revive"], ["--service", "nope"]])
+def test_restart_needs_a_known_service(monkeypatch, capsys, args):
+    # Only the two long-running services can be restarted; the watchdog is a
+    # timer, which has nothing to restart.
+    monkeypatch.setattr(cli.subprocess, "run",
+                        lambda *a, **k: pytest.fail("must not run systemctl"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["service", "restart", *args])
+    assert exc.value.code == 2
+    assert "--service" in capsys.readouterr().err
+
+
+def test_restart_refuses_when_not_installed(monkeypatch, tmp_path, capsys):
+    rc, cap, calls = _restart(
+        monkeypatch, tmp_path, capsys, "web",
+        units=_svc_units(installed=False, enabled=False, active=False))
+    assert rc == 1
+    assert "crr systemd --install" in cap.err
+    assert calls == []
+
+
+def test_restart_timeout_says_in_progress(monkeypatch, tmp_path, capsys):
+    timeout = cfg.DEFAULTS["interop_timeout_seconds"]
+    rc, cap, calls = _restart(
+        monkeypatch, tmp_path, capsys, "web",
+        raises=subprocess.TimeoutExpired(["systemctl"], timeout))
+    assert rc == 1
+    assert (f"crr service restart: systemctl did not answer within {timeout} "
+            "seconds; the restart may still be in progress — check with "
+            "crr service status") in cap.err
+    assert "Traceback" not in cap.err
+    assert cap.out == ""
+
+
+def test_restart_passes_systemctl_errors_through(monkeypatch, tmp_path, capsys):
+    failed = subprocess.CompletedProcess(
+        ["systemctl"], 5, "", "Failed to restart crr-awake.service: Unit not found.\n")
+    rc, cap, calls = _restart(monkeypatch, tmp_path, capsys, "awake", result=failed)
+    assert rc == 1
+    assert "Failed to restart crr-awake.service: Unit not found." in cap.err
     assert cap.out == ""
 
 

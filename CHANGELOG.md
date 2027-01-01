@@ -220,9 +220,20 @@ No tag or release has been cut yet. This section describes everything on
   watchdog stop at logout and do not start at boot until someone logs in,
   which doctor could previously only report after a reboot that did not come
   back. When `loginctl` cannot answer, the line reads `unkn`, not off.
+- `crr service restart --service web|awake`: restart the dashboard or
+  keep-awake now, so it picks up a changed setting. Running sessions are left
+  alone. Restarting the dashboard refuses under the same rule as
+  `crr service stop`: while the loaded unit predates `KillMode=process` (#140),
+  or its KillMode can't be read, run `crr systemd --install` first. The
+  Windows tray's Settings tab uses it for its "Restart to apply" buttons (#161).
 
 ### Changed
 
+- `crr config set` and `crr config unset` now name crr's own guarded command
+  for a change that needs a restart: `crr service restart --service web` (or
+  `--service awake`) instead of `systemctl --user restart crr-web` (or
+  `crr-awake`). The dashboard-port note from `crr service status` and `crr qr`
+  says the same.
 - **Any nonzero `claude` exit — including a SIGINT quit — now triggers the
   shim's resume offer.** Without the crr shim, a nonzero `claude` exit returns silently to the shell prompt; with it, the `claude()` wrapper prompts to resume. Only an explicit `n`/`no`
   declines; anything else — including no answer at all — a non-tty stdin skips the prompt entirely in all three shells, and bash/zsh additionally time out an unanswered prompt after 30 seconds via `read -t` (fish has no timed read) —

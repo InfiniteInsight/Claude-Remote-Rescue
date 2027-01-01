@@ -642,6 +642,18 @@ def test_stop_argv():
         "crr-revive.timer", "crr-web.service", "crr-awake.service"]
 
 
+def test_restart_argv():
+    # One unit at a time: `crr service restart --service web|awake`.
+    assert systemd.restart_argv("crr-web.service") == [
+        "systemctl", "--user", "restart", "crr-web.service"]
+
+
+def test_restartable_units_are_the_two_long_running_services():
+    # The watchdog is a timer firing a oneshot; there is nothing to restart.
+    assert systemd.RESTART_UNITS == {
+        "web": "crr-web.service", "awake": "crr-awake.service"}
+
+
 # --- crr logs (#161) ----------------------------------------------------------
 
 def test_log_units_map_the_three_service_names():
