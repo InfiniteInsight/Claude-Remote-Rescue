@@ -25,8 +25,9 @@ Three things do that:
 
 Save your work first, and run those steps only when the sessions are
 disposable or you trust crr's revival (the watchdog normally revives them; it
-is not guaranteed). Checks 5, 6, 7, 21, 22 and 34 are the ⚠ ones. Check 3
-kills a session's `claude`, so it uses a throwaway session.
+is not guaranteed). Checks 5, 6, 7, 21, 22, 34, 41, 42 and 54 are the ⚠ ones.
+Check 3 kills a session's `claude`, so it uses a throwaway session. Checks 46
+to 53 change crr settings; each says how to put the setting back.
 
 A check that fails becomes an issue or a fix PR. The three known gaps are
 marked "Known gap" and are not failures.
@@ -94,9 +95,11 @@ Run `wsl -l --running` from a Windows terminal.
    (start one in a new tmux window), not one you care about. Make it crash by
    killing that session's `claude` and let the watchdog notice, or use a
    session that is already crashed or running elsewhere. *Expected:* the "needs attention"
-   icon and `N sessions, M crashed · K need attention` with K at least 1 (M
-   too, for a crash). After the session is revived or dismissed the icon
-   returns to "running" and the `need attention` part goes.
+   icon. A crash reads `N sessions, M crashed` with M at least 1 and nothing
+   after it: the crash is counted once. A session running elsewhere or in
+   conflict adds `· K running elsewhere or in conflict`, and K doesn't count
+   the crashed ones. After the session is revived or dismissed the icon
+   returns to "running" and M or K drops.
 
 4. **Menu content and order.** Right-click the icon. *Expected, top to bottom:*
    a greyed status line; Open CRR; Open dashboard in browser (greyed while the
@@ -219,7 +222,7 @@ Run `wsl -l --running` from a Windows terminal.
     *Expected:* the same scroll position, not a reload.
 
 20. **Port change.** Change `dashboard_port` and apply it (reinstall plus
-    restart crr-web). *Expected:* within a poll the Sessions tab shows the
+    restart crr-web; check 49 does this from the Settings tab). *Expected:* within a poll the Sessions tab shows the
     dashboard on the new port, and Alt+Left or the mouse back button don't
     return to the old port.
 
@@ -324,3 +327,176 @@ Run `wsl -l --running` from a Windows terminal.
 36. **Known gap: no custom executable icon.** `CRR.exe` in Explorer carries
     Electron's default icon. The tray icons (running, attention, stopped, WSL
     down) are drawn in code and are not affected.
+
+## H. Logs tab
+
+The Logs tab reads `crr logs --service <s> --lines 200` again about 3 s after
+each answer, only while the tab is on screen. It never runs `crr logs
+--follow`, so nothing is left running inside WSL.
+
+37. **All three services show.** Open the Logs tab. *Expected:* Service reads
+    Watchdog and the box shows the same lines as `crr logs --service revive
+    --lines 200` in WSL, ending at the newest line. Pick Dashboard, then
+    Keep-awake. *Expected:* each shows that service's journal (`crr logs
+    --service web`, `--service awake`) within a few seconds, with "Loading…"
+    in between and no lines left over from the previous service. A service
+    with an empty journal says `No log lines yet.`
+
+38. **It refreshes and stays at the end.** On Watchdog, wait for the next
+    watchdog pass (every `watchdog_interval_seconds`, 30 s by default).
+    *Expected:* its new lines appear at the bottom within about 5 s without
+    touching anything. Scroll up a screen: the text stays where you put it
+    across the next refreshes. Scroll back to the end: it follows again.
+    Switch to Control and back to Logs: it is at the end.
+
+39. **Pause holds the text.** Click Pause. *Expected:* the button reads
+    Resume, the text stops changing, and Process Monitor shows no further
+    `wsl.exe -d ... logs` call (the poll's `service status` and `status` calls
+    go on). Click Resume: the text refreshes at once and the button reads
+    Pause.
+
+40. **Nothing is read off screen.** With Process Monitor running and Logs not
+    paused, switch to the Control tab, then minimize the window, then close it
+    to the tray, a minute each. *Expected:* no `wsl.exe -d ... logs` call in
+    any of the three. Reopen the window on Logs: the refreshes start again.
+
+41. **Logs never wake WSL.** ⚠ Ends every WSL process, tmux and Claude
+    sessions included; see Before you start. With the Logs tab open and not
+    paused, run `wsl --shutdown`. *Expected:* within a few seconds the text is
+    replaced by `WSL is stopped`, `wsl -l --running` **stays empty for 2
+    minutes** with the window left on Logs, and Process Monitor shows no
+    `wsl.exe -d` call. Click Start CRR (Control tab or tray): the log comes
+    back by itself.
+
+42. **A hold stops the refreshes.** ⚠ The hold lets WSL idle out about 60 s
+    after the last WSL terminal closes; see Before you start. On the Logs tab,
+    run `crr holder pause 10`. *Expected:* within a poll the text is replaced
+    by `crr holder is holding WSL down — not checking crr`, and no `wsl.exe
+    -d` call follows. Clean up with `crr holder resume`; the log returns.
+
+43. **Sleep and resume on Logs.** Sleep and wake the machine with the Logs tab
+    open. *Expected:* after wake the tab says it is waiting for a fresh check
+    of WSL (or shows the status line) until the first poll lands, then the log
+    returns. No `wsl.exe -d` call between resume and that poll.
+
+## I. Settings tab
+
+The Settings tab shows every key from `crr config --effective --json`. crr
+writes every change: the tab runs `crr config set -- KEY VALUE` and `crr
+config unset -- KEY`, and never touches crr's files or `config.toml`.
+
+44. **Every setting shows, with its origin.** Open Settings. *Expected:* the
+    rows are grouped by the first word of the key, with an "other" group last.
+    The number of rows equals `crr config --effective | grep -c ' = '`.
+    Spot-check three values against `crr config --effective`. A key set in
+    `config.toml` reads `from config.toml (default: …)`; one changed with `crr
+    config set` or from the dashboard reads `changed (default: …)` and has a
+    Reset button; the rest read `default`.
+
+45. **It loads without a second click.** Quit the app, start it and click
+    Settings at once, before the first status appears. *Expected:* "Loading
+    settings…" or `Settings can't be read right now: Checking crr…`, then the
+    rows appear by themselves within a poll (about 5 to 7 s).
+
+46. **A live setting.** Change `power poll seconds` from 30 to 45 and click
+    Save (Save is greyed until the value differs). *Expected:* the field keeps
+    45, the origin reads `changed (default: 30)`, a Reset button appears, and
+    no "to apply" button shows. `crr config --effective | grep
+    power_poll_seconds` says `45  (override)`. Click Reset: back to 30 and
+    `default`, and the Reset button goes.
+
+47. **A dashboard setting, and Restart dashboard keeps the sessions.** Run
+    `tmux ls` and note the list. Change `notice seconds` from 3 to 4 and Save.
+    *Expected:* a notice with crr's own words, naming `crr service restart
+    --service web`, and a **Restart dashboard to apply** button. Click it.
+    *Expected:* the notice reads `restarted crr-web.service`, the button goes,
+    the Sessions tab shows the dashboard again within a poll, and `tmux ls`
+    lists **exactly the same sessions**. `systemctl --user show crr-web -p
+    ActiveEnterTimestamp` is newer than before. Put it back: Reset, then
+    Restart dashboard to apply again.
+
+48. **Keep-awake.** Change `power block max hours` and Save. *Expected:* a
+    **Restart keep-awake to apply** button; clicking it gives `restarted
+    crr-awake.service`. Now stop keep-awake (`systemctl --user stop
+    crr-awake`), change the value again and click the button. *Expected:* the
+    notice says keep-awake is stopped and there was nothing to restart, and
+    `crr service status` still shows it stopped: the button never starts a
+    service you stopped. Put it back: Reset, and `systemctl --user start
+    crr-awake`.
+
+49. **Port change, applied from the tab.** Run `tmux ls`. Change `dashboard
+    port` from 8377 to 8378 and Save. *Expected:* a **Reinstall and restart to
+    apply** button. Click it. *Expected:* the notice reads `Reinstalled crr's
+    units and restarted the dashboard.`, within a poll the Sessions tab shows
+    the dashboard on port 8378 (`crr service status` agrees), and `tmux ls` is
+    unchanged. Put it back: Reset on `dashboard port`, then Reinstall and
+    restart to apply again, and confirm the Sessions tab is back on 8377.
+    Note: the reinstall starts crr if it was stopped, as Repair does.
+
+50. **A value crr refuses shows crr's message.** In `tunnel provider`, type
+    `bogus` and Save. *Expected:* crr's own refusal in red under that field
+    (`crr config: tunnel provider must be one of ('tailscale', 'cloudflare',
+    'none'), got 'bogus'`), the text you typed still in the field, no notice,
+    no "to apply" button, and `crr config --effective | grep tunnel_provider`
+    unchanged. Then type `1.5` into `dashboard port` and Save. *Expected:*
+    `Enter a whole number.` under the field, and Process Monitor shows no
+    `wsl.exe -d ... config set` call for it. Once crr has range checks (#183),
+    also try `dashboard port` 80: crr's range message shows under the field
+    and the port stays as it was. Clear each by typing the old value back.
+
+51. **Read-only rows.** `harden active hours start` and `boot holder rearm
+    minutes` have a greyed field, no Save button, and a note naming `crr
+    harden --apply` and `crr reachable-at-boot --install`. `context bytes per
+    token` is greyed and says crr doesn't read it from settings. `wsl repair
+    interval seconds` can be edited; its note, and crr's notice after a Save,
+    name `crr wsl-repair --install`, and no "to apply" button appears for it
+    (Reset it afterwards).
+
+52. **What you typed survives another row's save.** Type a new value into one
+    field and don't save it. Save a different field. *Expected:* the first
+    field still holds what you typed, with its Save button enabled.
+
+53. **An unreadable settings file.** In WSL, back up
+    `~/.local/state/crr/config_overrides.json` (create it first with any `crr
+    config set` if it doesn't exist), then overwrite it with `{not json`.
+    Click the Settings tab again. *Expected:* the banner `Some settings files
+    couldn't be read; crr won't save changes to them until they're fixed.`
+    Change `notice seconds` and Save. *Expected:* crr's refusal under the
+    field (`… config_overrides.json cannot be read; fix or remove it before
+    changing settings`), the value unchanged, no "to apply" button. Restore
+    the backup and click the Settings tab: the banner goes.
+
+54. **Settings never wake WSL.** ⚠ Ends every WSL process, tmux and Claude
+    sessions included; see Before you start. With the Settings tab open, run
+    `wsl --shutdown` and leave the window alone. *Expected:* `wsl -l
+    --running` **stays empty for 2 minutes** and Process Monitor shows no
+    `wsl.exe -d` call. Click the Logs tab and back to Settings: the banner
+    reads `Not refreshed: WSL is stopped. These are the settings as last
+    read.` and still no `-d` call. Saving a setting now **does** boot WSL:
+    like Start CRR, it is an explicit action.
+
+55. **The restart guard (only on an old install).** Skip this unless
+    `systemctl --user show crr-web -p KillMode` prints something other than
+    `KillMode=process`. On such a host, Restart dashboard to apply must be
+    refused: crr's message (`crr service restart: NOT restarting
+    crr-web.service — …`) shows in the Settings banner, the button stays, and
+    `tmux ls` is unchanged. Run Repair or `crr systemd --install`, then the
+    button works.
+
+## J. Follow-ups from the first release (#188)
+
+56. **wsl.exe's own messages read whole.** Quit the app. In
+    `%APPDATA%\crr-tray\crr-tray.json` set `"distro"` to `NoSuchDistro` and
+    remove the `"crrPath"` line, then start the app and click Start CRR.
+    *Expected:* the Control banner names the failure in readable text, ending
+    in `Error code: Wsl/Service/WSL_E_DISTRO_NOT_FOUND`, not blank and not
+    spaced-out or garbled letters. Pick your real distro in the picker
+    afterwards. (The app now starts `wsl.exe` with `WSL_UTF8=1`, so wsl.exe's
+    own text and crr's arrive in one encoding.)
+
+57. **The window coming back counts as you acting.** After a sleep and resume,
+    restore the window from the taskbar, or click a tab. *Expected:* the
+    status is fresh within a poll and nothing stays frozen on the pre-sleep
+    state. This matters when Windows sends the app a suspend but no resume,
+    which can't be forced by hand; the check is that the ordinary path still
+    works.
