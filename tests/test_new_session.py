@@ -584,9 +584,11 @@ def test_start_hands_claude_the_first_prompt_as_its_last_argument(tmp_path):
 
 
 def test_start_without_a_prompt_runs_the_same_command_as_before(tmp_path):
-    for prompt in (None, "", "  \n"):
+    # A numbered scratch folder each: repr("  \n") holds a backslash and
+    # quotes, which is not a folder name on Windows.
+    for n, prompt in enumerate((None, "", "  \n")):
         tmux = FakeTmux(session_pids={_NAME: 4242})
-        _store, res = _start(tmp_path / repr(prompt), tmux, prompt=prompt)
+        _store, res = _start(tmp_path / f"case{n}", tmux, prompt=prompt)
         assert res.ok
         assert tmux.created[0][2][4:] == ["--session-id", _SID, "--remote-control", "crr"]
 
