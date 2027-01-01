@@ -251,9 +251,15 @@ Work described here is on branch `claude/crr-expired-login-mobile-r23of2`.
   accepts a boolean where a version number belongs; the tray rejects it.
   My recommendation is that the tray is right and the Python side should
   reject it too. Left as is for now.
-- **Found at merge and being fixed:** the tray was written against the
-  range format its plan assumed (`[min, max]`); crr serves
-  `{min, max, zero_ok}`. The tray is being corrected to the real format.
+- **Found at merge and fixed:** the tray was written against the range
+  format its plan assumed (`[min, max]`); crr serves
+  `{min, max, zero_ok}`. The tray now reads the real format, and is tested
+  against a copy of crr's actual output. It still accepts the older
+  contract, so an older crr keeps a working Settings tab.
+- **Strict or lenient on a bad payload?** If crr reports a value outside
+  its own range, the tray treats the whole payload as a mismatch and says
+  to update crr, because crr's own validator does the same. Say if you
+  would rather it still show the rows.
 - **Not verified, and cannot be here:** anything in real Electron or on
   Windows. `tray/OPERATOR-VERIFY.md` has checks 37-57 for the new tabs.
 
