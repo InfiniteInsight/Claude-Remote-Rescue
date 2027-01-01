@@ -33,7 +33,7 @@ def _obs(**over):
 def test_record_kick_stores_the_justifying_observation(tmp_path):
     store = bridge_kicks.KickHistoryStore(tmp_path)
     store.record_kick(SID, 1000.0, observation=_obs())
-    entry = store.last_attempt(SID)
+    entry = store.attempt_log(SID)[-1]
     assert entry["pid"] == 4242
     assert entry["bridge_since"] == 812
     assert entry["stale_after"] == 150
@@ -45,7 +45,7 @@ def test_the_thresholds_in_force_are_recorded_not_assumed(tmp_path):
     # decisions taken under the old one.
     store = bridge_kicks.KickHistoryStore(tmp_path)
     store.record_kick(SID, 1000.0, observation=_obs(stale_after=999, max_attempts=7))
-    entry = store.last_attempt(SID)
+    entry = store.attempt_log(SID)[-1]
     assert entry["stale_after"] == 999
     assert entry["max_attempts"] == 7
 
@@ -54,7 +54,7 @@ def test_the_outcome_is_recordable_after_the_kick_returns(tmp_path):
     store = bridge_kicks.KickHistoryStore(tmp_path)
     store.record_kick(SID, 1000.0, observation=_obs())
     store.record_outcome(SID, ok=False, message="no such process")
-    entry = store.last_attempt(SID)
+    entry = store.attempt_log(SID)[-1]
     assert entry["outcome_ok"] is False
     assert "no such process" in entry["outcome"]
 
@@ -108,7 +108,6 @@ def test_a_legacy_counter_only_file_still_reads(tmp_path):
     assert store.is_degraded() is False
     assert store.attempts(SID) == 2
     assert store.attempt_log(SID) == []
-    assert store.last_attempt(SID) is None
 
 
 # --- end to end: a real watchdog kick records real lineage, and a human
@@ -156,8 +155,9 @@ def test_a_watchdog_kick_records_its_justification(tmp_path, capsys):
         clock=lambda: 10_000.0,
     )
 
-    attempt = bridge_kicks.KickHistoryStore(tmp_path).last_attempt(SID)
-    assert attempt is not None, "the kick recorded no lineage at all"
+    log = bridge_kicks.KickHistoryStore(tmp_path).attempt_log(SID)
+    assert log, "the kick recorded no lineage at all"
+    attempt = log[-1]
     assert attempt["pid"] == 4242
     # What justified it, under the reachability detector (spec 2026-08-09):
     # Claude Code's own null bridgeSessionId, read off a state file whose

@@ -4095,7 +4095,7 @@ def _untracked_view(record: dict, cap: int, model_tail_lines: int) -> dict:
     The wrapped journal entry never carries ``last_prompt`` itself (that's a
     status-CARD field, contracts.py), but the untracked session's transcript
     is still on disk, so we read the real last prompt from it — parity with
-    the discoverable panel (``_discoverable_rows``), so the user can tell one
+    the discoverable panel (``_enrich_discoverable``), so the user can tell one
     retrack candidate from another. One ``read_tail_facts`` per record; safe
     here because ``/api/untracked`` is a lazy panel (opened on demand, capped
     at 10 records), never the poll path. A gone/unreadable transcript degrades
@@ -4160,38 +4160,6 @@ def _cmd_retrack(args: argparse.Namespace) -> int:
         print(res.message, file=sys.stdout if res.ok else sys.stderr)
         ok_all = ok_all and res.ok
     return 0 if ok_all else 1
-
-
-def _discoverable_rows(
-    store: JournalStore, config: cfg.Config | None = None,
-) -> tuple[list[dict], list[tuple[str, str]]]:
-    """Untracked transcripts (T-C): everything on disk crr's journal doesn't
-    know about, enriched + recency-sorted (``crr.core.discovery.untracked``).
-
-    Filters against the journal BEFORE reading any transcript content
-    (``transcript_source.list_all_transcripts`` is glob+stat only), so a
-    mostly-already-tracked ``~/.claude/projects`` doesn't pay a
-    ``read_tail_facts``/``read_cwd`` read per already-journaled transcript
-    — only the (usually much smaller) untracked subset does. Acceptable
-    here (unlike the poll path) because every caller — `crr discover`, the
-    lazy `/api/discoverable` panel, and adopt's cwd resolution — is
-    on-demand, never the dashboard poll.
-
-    Returns ``(rows, problems)``: ``problems`` is the journal scan's
-    ``JournalScan.problems`` (corrupt/stale ``tabs/<pid>.json`` files) —
-    NOT silently dropped, because a corrupt file means its session_id never
-    entered the "journaled" exclusion set, so that already-tracked session
-    would otherwise appear as falsely "discoverable" (and adoptable into a
-    SECOND journal entry). The listing caller (`crr discover`) surfaces
-    these on stderr, mirroring `_cmd_retrack`/`_cmd_status`; a single-sid
-    caller (`_adopt`) and the web provider (which can't print) drop them —
-    same precedent as `_cmd_retrack --sid` not consulting the archive
-    scan's problems for a targeted lookup.
-    """
-    if config is None:
-        config = _load_config()
-    candidates, journaled, problems = _discoverable_candidates(store)
-    return discovery.untracked(journaled, _enrich_discoverable(candidates, config)), problems
 
 
 def _discoverable_candidates(store: JournalStore, config=None):
@@ -4280,11 +4248,10 @@ def _enrich_discoverable(candidates, config) -> list[dict]:
 def _discoverable_row(store: JournalStore, sid: str, config=None) -> dict | None:
     """One discoverable row by sid, enriching ONLY that transcript.
 
-    ``_adopt``/takeover need a single row's authoritative cwd. Going through
-    the full ``_discoverable_rows`` for that read every untracked transcript
-    on the machine (~10s here) just to use one of them — and, once the
-    dashboard paginates, would also have to be careful never to page. Filter
-    the cheap candidate list first, then enrich exactly one.
+    ``_adopt``/takeover need a single row's authoritative cwd. Enriching
+    every untracked transcript on the machine for that (~10s here) just to
+    use one of them is what the candidates/enrich split exists to avoid:
+    filter the cheap candidate list first, then enrich exactly one.
     """
     if config is None:
         config = _load_config()
@@ -4304,7 +4271,7 @@ def _adopt(store: JournalStore, sd: Path, sid: str, *, competing_note: bool = Tr
     NOT stopped any live process, so the "a second ``claude --resume`` may
     start" hazard is real and must be disclosed) and by ``_takeover`` (which
     passes ``competing_note=False`` — it just stopped the live process, so
-    that warning would be false there). The cwd resolution (``_discoverable_rows``)
+    that warning would be false there). The cwd resolution (``_discoverable_row``)
     reads transcript content and runs OUTSIDE any lock; only the final
     re-check + write happens under ``mutation_lock`` — holding the lock
     across N transcript reads would stall every other op (the revive timer

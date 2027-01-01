@@ -242,11 +242,6 @@ class KickHistoryStore:
         log = entry.get("log")
         return [a for a in log if isinstance(a, dict)] if isinstance(log, list) else []
 
-    def last_attempt(self, sid: str) -> dict[str, Any] | None:
-        """The most recent recorded attempt, or None."""
-        log = self.attempt_log(sid)
-        return log[-1] if log else None
-
     def record_outcome(self, sid: str, *, ok: bool, message: str) -> None:
         """Attach the kick's result to the attempt just recorded (#35).
 
