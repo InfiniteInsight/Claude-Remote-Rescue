@@ -226,6 +226,18 @@ No tag or release has been cut yet. This section describes everything on
   `crr service stop`: while the loaded unit predates `KillMode=process` (#140),
   or its KillMode can't be read, run `crr systemd --install` first. The
   Windows tray's Settings tab uses it for its "Restart to apply" buttons (#161).
+- **The Windows tray app (`tray/`) gains Logs and Settings tabs** (#161).
+  Logs shows the journal of the watchdog, the dashboard or keep-awake
+  (`crr logs`), read again every few seconds while the tab is on screen, with
+  Pause. Settings lists every key from `crr config --effective --json`,
+  grouped, with where each value comes from; Save runs `crr config set`, Reset
+  runs `crr config unset`, and a value crr refuses shows crr's own message
+  under the field. A change that needs it gets a button: Restart dashboard,
+  Restart keep-awake, or Reinstall and restart. Settings a Windows installer
+  bakes in, and ones crr never reads from settings, are shown read-only with
+  the command to run. Neither tab ever boots a stopped WSL on its own: each
+  log refresh and each settings load first checks, afresh, that the distro is
+  running and no `crr holder` hold is in place.
 
 ### Changed
 
@@ -350,6 +362,20 @@ No tag or release has been cut yet. This section describes everything on
   passphrase is reported in that dialog. Escape, Cancel or a click outside
   closes it and leaves Settings open. The page no longer calls `prompt()`,
   `confirm()` or `alert()` anywhere (page v84).
+- Tray app follow-ups parked from its first release (#188):
+  - Every `wsl.exe` call now sets `WSL_UTF8=1`. A `wsl.exe` warning (UTF-16LE)
+    ahead of crr's own error (UTF-8) on one stream used to garble crr's part,
+    so an older crr or a moved launcher could go unrecognised.
+  - The status line counted a crashed session twice (`1 crashed · 1 need
+    attention`). It now reads `1 crashed`, and adds `· N running elsewhere or
+    in conflict` only for sessions that are not crashed.
+  - A hold that lands while the tray is looking up crr's path now stops that
+    poll's `crr service status` call as well.
+  - The crr path lookup was shared across a distro switch, so the new distro
+    could briefly be given the old one's path.
+  - Restoring the window from the taskbar, or clicking a tab, now clears a
+    missed resume, as the other actions already did.
+  - A distro choice the app refused no longer stays shown in the picker.
 - Revived sessions find the tools on your shell's PATH again (#205). Since
   #189 a revival ran with only the PATH baked into the watchdog unit (crr's
   dir, the dirs of tmux, ps and claude, the system dirs). On 2026-12-04 a

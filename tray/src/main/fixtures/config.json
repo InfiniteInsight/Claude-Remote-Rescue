@@ -1,0 +1,565 @@
+{
+  "contract": 1,
+  "defaults_version": 32,
+  "keys": {
+    "archive_retention_days": {
+      "value": 14,
+      "default": 14,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "boot_headless_window_seconds": {
+      "value": 300,
+      "default": 300,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "boot_holder_rearm_minutes": {
+      "value": 1,
+      "default": 1,
+      "origin": "default",
+      "type": "int",
+      "apply": "windows-installer"
+    },
+    "boot_preferred_tailnet": {
+      "value": "",
+      "default": "",
+      "origin": "default",
+      "type": "str",
+      "apply": "windows-installer"
+    },
+    "bridge_kick_cooldown_seconds": {
+      "value": 600,
+      "default": 600,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "bridge_kick_max_attempts": {
+      "value": 3,
+      "default": 3,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "claude_auth_probe_timeout_seconds": {
+      "value": 15,
+      "default": 15,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "close_grace_seconds": {
+      "value": 5,
+      "default": 5,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "cloudflare_hostname": {
+      "value": "",
+      "default": "",
+      "origin": "default",
+      "type": "str",
+      "apply": "live"
+    },
+    "cloudflare_tunnel_name": {
+      "value": "",
+      "default": "",
+      "origin": "default",
+      "type": "str",
+      "apply": "live"
+    },
+    "confirm_arm_seconds": {
+      "value": 4,
+      "default": 4,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "context_bytes_per_token": {
+      "value": 4,
+      "default": 4,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed"
+    },
+    "context_compact_fraction": {
+      "value": 1.0,
+      "default": 1.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web"
+    },
+    "context_tight_fraction": {
+      "value": 0.7,
+      "default": 0.7,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web"
+    },
+    "cwd_scan_lines": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed"
+    },
+    "dashboard_poll_seconds": {
+      "value": 10,
+      "default": 5,
+      "origin": "configured",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "dashboard_port": {
+      "value": 8377,
+      "default": 8377,
+      "origin": "default",
+      "type": "int",
+      "apply": "reinstall"
+    },
+    "dashboard_session_hours": {
+      "value": 720,
+      "default": 720,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "diag_error_display_cap": {
+      "value": 20,
+      "default": 20,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "diagnose_event_cap": {
+      "value": 50,
+      "default": 50,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "diagnose_line_cap": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "diagnose_lookback_boots": {
+      "value": 1,
+      "default": 1,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "diagnose_macos_lookback": {
+      "value": "1d",
+      "default": "1d",
+      "origin": "default",
+      "type": "str",
+      "apply": "restart-web"
+    },
+    "diagnose_macos_timeout_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "diagnose_scan_cap": {
+      "value": 5000,
+      "default": 5000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "discover_exclude_dirs": {
+      "value": [
+        ".claude-mem",
+        "node_modules"
+      ],
+      "default": [
+        ".claude-mem"
+      ],
+      "origin": "override",
+      "type": "list",
+      "apply": "live"
+    },
+    "discoverable_page_size": {
+      "value": 20,
+      "default": 20,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed"
+    },
+    "filter_debounce_ms": {
+      "value": 250,
+      "default": 250,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "flash_ms": {
+      "value": 1400,
+      "default": 1400,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "harden_active_hours_end": {
+      "value": 2,
+      "default": 2,
+      "origin": "default",
+      "type": "int",
+      "apply": "windows-installer"
+    },
+    "harden_active_hours_start": {
+      "value": 8,
+      "default": 8,
+      "origin": "default",
+      "type": "int",
+      "apply": "windows-installer"
+    },
+    "harden_restart_lookback_days": {
+      "value": 14,
+      "default": 14,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "host_allowlist_extras": {
+      "value": [],
+      "default": [],
+      "origin": "default",
+      "type": "list",
+      "apply": "restart-web"
+    },
+    "host_death_max_revivals": {
+      "value": 10,
+      "default": 10,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "host_death_stable_seconds": {
+      "value": 600,
+      "default": 600,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "interop_timeout_seconds": {
+      "value": 5,
+      "default": 5,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "last_prompt_display_cap": {
+      "value": 280,
+      "default": 280,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "launcher_tag": {
+      "value": "tag:crr",
+      "default": "tag:crr",
+      "origin": "default",
+      "type": "str",
+      "apply": "restart-web"
+    },
+    "logs_default_lines": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "longpress_move_px": {
+      "value": 10,
+      "default": 10,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "longpress_ms": {
+      "value": 500,
+      "default": 500,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "model_tail_lines": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "new_session": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web"
+    },
+    "new_session_dir_cap": {
+      "value": 500,
+      "default": 500,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "new_session_settle_seconds": {
+      "value": 1.0,
+      "default": 1.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web"
+    },
+    "new_session_suggest_cap": {
+      "value": 8,
+      "default": 8,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "notice_seconds": {
+      "value": 3,
+      "default": 3,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "power_block": {
+      "value": "off",
+      "default": "off",
+      "origin": "default",
+      "type": "str",
+      "apply": "live"
+    },
+    "power_block_max_hours": {
+      "value": 12,
+      "default": 12,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-awake"
+    },
+    "power_block_requires_ac": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "live"
+    },
+    "power_poll_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "power_state_max_age_multiplier": {
+      "value": 3,
+      "default": 3,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "reauth_success_display_ms": {
+      "value": 2000,
+      "default": 2000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "recall_match_cap": {
+      "value": 10,
+      "default": 10,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "recall_per_session_cap": {
+      "value": 2,
+      "default": 2,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "recall_scan_byte_budget": {
+      "value": 0,
+      "default": 0,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "recall_snippet_cap": {
+      "value": 500,
+      "default": 500,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "reload_delay_ms": {
+      "value": 800,
+      "default": 800,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "remote_control": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web"
+    },
+    "remote_control_autokick": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "live"
+    },
+    "remote_control_watch": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web"
+    },
+    "reply_tail_lines": {
+      "value": 400,
+      "default": 400,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed"
+    },
+    "rescue_auto_open": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "live"
+    },
+    "rescue_prompt_timeout_seconds": {
+      "value": 15,
+      "default": 15,
+      "origin": "default",
+      "type": "int",
+      "apply": "live"
+    },
+    "tab_spawn_timeout_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "takeover_idle_seconds": {
+      "value": 20.0,
+      "default": 20.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web"
+    },
+    "takeover_max_wait_seconds": {
+      "value": 180.0,
+      "default": 180.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "live"
+    },
+    "takeover_poll_seconds": {
+      "value": 2.0,
+      "default": 2.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web"
+    },
+    "terminal": {
+      "value": "auto",
+      "default": "auto",
+      "origin": "default",
+      "type": "str",
+      "apply": "restart-web"
+    },
+    "tunnel_provider": {
+      "value": "tailscale",
+      "default": "tailscale",
+      "origin": "default",
+      "type": "str",
+      "apply": "live"
+    },
+    "version_check_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web"
+    },
+    "watchdog_interval_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "reinstall"
+    },
+    "web_restart_seconds": {
+      "value": 2,
+      "default": 2,
+      "origin": "default",
+      "type": "int",
+      "apply": "reinstall"
+    },
+    "wsl_repair_command_timeout_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed"
+    },
+    "wsl_repair_interval_seconds": {
+      "value": 300,
+      "default": 300,
+      "origin": "default",
+      "type": "int",
+      "apply": "reinstall"
+    },
+    "wsl_repair_run_timeout_seconds": {
+      "value": 180,
+      "default": 180,
+      "origin": "default",
+      "type": "int",
+      "apply": "reinstall"
+    },
+    "wsl_repair_stat_timeout_seconds": {
+      "value": 5,
+      "default": 5,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed"
+    },
+    "wt_profile": {
+      "value": "",
+      "default": "",
+      "origin": "default",
+      "type": "str",
+      "apply": "restart-web"
+    },
+    "zombie_strikes": {
+      "value": 7,
+      "default": 5,
+      "origin": "override",
+      "type": "int",
+      "apply": "restart-web"
+    }
+  },
+  "degraded": false
+}

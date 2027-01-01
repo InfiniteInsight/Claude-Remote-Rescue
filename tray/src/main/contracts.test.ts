@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   ContractError,
+  parseConfig,
   parseQr,
   parseServiceStatus,
   parseSessionCounts,
@@ -217,5 +218,111 @@ describe('parseSessionCounts', () => {
       parseSessionCounts(edited('status', (o) => (o.sessions[0] = 3))),
     ).toThrow(ContractError);
     expect(() => parseSessionCounts('')).toThrow(ContractError);
+  });
+});
+
+describe('parseConfig', () => {
+  // test_parse_config_fixture
+  it('reads crr config --effective --json as this branch prints it', () => {
+    const c = parseConfig(fixture('config'));
+    expect(c.contract).toBe(1);
+    expect(c.degraded).toBe(false);
+    expect(c.keys.zombie_strikes).toEqual({
+      value: 7,
+      default: 5,
+      origin: 'override',
+      type: 'int',
+      apply: 'restart-web',
+    });
+    expect(c.keys.dashboard_poll_seconds.origin).toBe('configured');
+    expect(c.keys.discover_exclude_dirs.value).toEqual(['.claude-mem', 'node_modules']);
+    expect(c.keys.dashboard_port.apply).toBe('reinstall');
+  });
+
+  // test_config_v1_is_the_contract_crr_serves (the plan expected v2; crr is on v1)
+  it('rejects a contract version it does not know', () => {
+    expect(() => parseConfig(edited('config', (o) => (o.contract = 3)))).toThrow(ContractError);
+    expect(() => parseConfig(edited('config', (o) => (o.contract = 0)))).toThrow(ContractError);
+    expect(() => parseConfig(edited('config', (o) => (o.contract = true)))).toThrow(ContractError);
+  });
+
+  it('rejects missing and unknown keys, top level and per setting', () => {
+    expect(() => parseConfig(edited('config', (o) => delete o.degraded))).toThrow(/missing/);
+    expect(() => parseConfig(edited('config', (o) => (o.extra = 1)))).toThrow(/unknown/);
+    expect(() =>
+      parseConfig(edited('config', (o) => delete o.keys.zombie_strikes.apply)),
+    ).toThrow(/missing/);
+    expect(() =>
+      parseConfig(edited('config', (o) => (o.keys.zombie_strikes.extra = 1))),
+    ).toThrow(/unknown/);
+  });
+
+  it('rejects bad enums and types', () => {
+    const bad: Array<(o: any) => void> = [
+      (o) => (o.keys.zombie_strikes.origin = 'guessed'),
+      (o) => (o.keys.zombie_strikes.type = 'dict'),
+      (o) => (o.keys.zombie_strikes.apply = 'reboot'),
+      (o) => (o.degraded = 'no'),
+      (o) => (o.defaults_version = '32'),
+      (o) => (o.keys = []),
+      (o) => (o.keys.zombie_strikes = 7),
+    ];
+    for (const edit of bad) {
+      expect(() => parseConfig(edited('config', edit))).toThrow(ContractError);
+    }
+  });
+
+  it("requires each value and default to have the key's declared type, as crr does", () => {
+    const bad: Array<(o: any) => void> = [
+      (o) => (o.keys.zombie_strikes.value = '7'),
+      (o) => (o.keys.zombie_strikes.value = 7.5),
+      (o) => (o.keys.zombie_strikes.default = true),
+      (o) => (o.keys.remote_control.value = 1),
+      (o) => (o.keys.context_tight_fraction.value = '0.7'),
+      (o) => (o.keys.terminal.value = null),
+      (o) => (o.keys.discover_exclude_dirs.value = 'a'),
+      (o) => (o.keys.discover_exclude_dirs.value = ['a', 1]),
+    ];
+    for (const edit of bad) {
+      expect(() => parseConfig(edited('config', edit))).toThrow(ContractError);
+    }
+    // A float key may hold a whole number: crr prints 1.0, which JSON reads as 1.
+    expect(
+      parseConfig(edited('config', (o) => (o.keys.context_tight_fraction.value = 1))).keys
+        .context_tight_fraction.value,
+    ).toBe(1);
+  });
+
+  describe('contract v2 (planned with #183: each setting gains a range)', () => {
+    const v2 = (edit: (o: any) => void = () => {}): string =>
+      edited('config', (o) => {
+        o.contract = 2;
+        for (const k of Object.values<any>(o.keys)) {
+          k.range = k.type === 'int' || k.type === 'float' ? [0, 100000] : null;
+        }
+        edit(o);
+      });
+
+    it('reads a [min, max] range per numeric setting and null for the rest', () => {
+      const c = parseConfig(v2((o) => (o.keys.dashboard_port.range = [1024, 65535])));
+      expect(c.contract).toBe(2);
+      expect(c.keys.dashboard_port.range).toEqual([1024, 65535]);
+      expect(c.keys.terminal.range).toBeNull();
+    });
+
+    it('rejects a v2 payload without ranges, and a v1 payload with them', () => {
+      expect(() => parseConfig(v2((o) => delete o.keys.dashboard_port.range))).toThrow(/missing/);
+      expect(() =>
+        parseConfig(edited('config', (o) => (o.keys.dashboard_port.range = [1, 2]))),
+      ).toThrow(/unknown/);
+    });
+
+    it('rejects a malformed range', () => {
+      for (const range of [[1], [1, 2, 3], ['1', '2'], 5, [2, 1], [null, 5]]) {
+        expect(() => parseConfig(v2((o) => (o.keys.dashboard_port.range = range))), JSON.stringify(range)).toThrow(
+          ContractError,
+        );
+      }
+    });
   });
 });

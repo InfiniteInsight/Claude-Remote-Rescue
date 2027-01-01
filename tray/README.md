@@ -7,6 +7,22 @@ and stops crr in WSL. It reaches crr only through the dashboard's HTTP port and
 TypeScript, and reuses code from the owner's Qwen Remote Launcher (see
 `NOTICE`).
 
+The window has four tabs:
+
+- **Control**: the three services, Start and Stop, the distro picker and the
+  phone QR code.
+- **Sessions**: crr's own dashboard.
+- **Logs**: the journal of the watchdog, the dashboard or keep-awake (`crr
+  logs`), read again every few seconds while the tab is open, with Pause.
+- **Settings**: every crr setting (`crr config --effective --json`), editable.
+  crr validates and writes each change (`crr config set`, `crr config unset`);
+  when crr refuses a value, its message shows under the field. A change that
+  needs a restart gets a button that runs `crr service restart`, or `crr
+  systemd --install` and then the restart.
+
+Nothing the app does on its own (polling, log refreshes, loading the settings)
+ever boots a stopped WSL; only something you click does.
+
 ## Develop
 
 ```

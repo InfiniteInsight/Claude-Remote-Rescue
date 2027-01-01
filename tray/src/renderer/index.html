@@ -13,6 +13,8 @@
     <header class="tabs" role="tablist">
       <button type="button" class="tab-button active" id="tab-control" data-tab="control" role="tab" aria-selected="true" aria-controls="panel-control">Control</button>
       <button type="button" class="tab-button" id="tab-sessions" data-tab="sessions" role="tab" aria-selected="false" aria-controls="panel-sessions">Sessions</button>
+      <button type="button" class="tab-button" id="tab-logs" data-tab="logs" role="tab" aria-selected="false" aria-controls="panel-logs">Logs</button>
+      <button type="button" class="tab-button" id="tab-settings" data-tab="settings" role="tab" aria-selected="false" aria-controls="panel-settings">Settings</button>
     </header>
 
     <main>
@@ -49,6 +51,24 @@
           <button type="button" id="sessions-start">Start CRR</button>
         </div>
         <p id="sessions-message" class="message hidden"></p>
+      </section>
+
+      <section id="panel-logs" class="panel" role="tabpanel" aria-labelledby="tab-logs">
+        <div class="field-row">
+          <label for="log-service">Service</label>
+          <select id="log-service"></select>
+          <button type="button" id="log-pause" class="secondary">Pause</button>
+        </div>
+        <p id="log-status" class="muted hidden" role="status"></p>
+        <pre id="log-text" class="log hidden" tabindex="0" aria-label="Log lines"></pre>
+      </section>
+
+      <section id="panel-settings" class="panel" role="tabpanel" aria-labelledby="tab-settings">
+        <div id="settings-banner" class="banner hidden" role="alert"></div>
+        <p id="settings-notice" class="notice hidden" role="status"></p>
+        <div id="settings-pending" class="buttons hidden"></div>
+        <p id="settings-placeholder" class="muted hidden"></p>
+        <div id="settings-groups"></div>
       </section>
     </main>
 

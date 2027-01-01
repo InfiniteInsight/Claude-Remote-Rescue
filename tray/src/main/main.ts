@@ -30,21 +30,26 @@ import {
 } from './appLifecycle.js';
 import {
   dashboardActive,
-  qrGate,
+  freshWslGate,
+  inFlightByKey,
   qrStateAllows,
   safeExternalUrl,
   shouldForgetCrrPath,
   SleepTracker,
+  unitActive,
+  type FreshGateDeps,
 } from './appGates.js';
 import { trayTooltip, windowTitle } from './buildInfo.js';
 import { controlView, type ControlView } from './controlView.js';
 import type { QrInfo } from './contracts.js';
 import { CrrClient, resolveCrrPath, type CrrResult } from './crrClient.js';
 import { holds, machineBootSeconds, readHold } from './hold.js';
+import { LogsController } from './logsController.js';
 import { Poller, type PollState, type TrayIcon } from './poll.js';
 import { summarizeError } from './summarizeError.js';
 import { sessionsViewUrl } from './sessionsView.js';
 import { attachSessionsView } from './sessionsViewElectron.js';
+import { SettingsController } from './settingsController.js';
 import { createTray, type TrayHandle } from './tray.js';
 import { trayIconPng } from './trayIcon.js';
 import { mainWindowWebPreferences } from './windowPrefs.js';
@@ -143,7 +148,8 @@ function watchedClient(run: ReturnType<typeof realRunInDistro>, path: string): C
   return client;
 }
 
-let resolving: Promise<Awaited<ReturnType<typeof resolveCrrPath>>> | undefined;
+/** One path lookup at a time per distro; a lookup for one distro is never handed to another. */
+const resolveShared = inFlightByKey<Awaited<ReturnType<typeof resolveCrrPath>>>();
 
 /**
  * The only place the crr path is resolved. Resolving is a `wsl.exe -d` call, so
@@ -158,10 +164,7 @@ async function getClient(): Promise<CrrClient | { error: string }> {
     crrPathError = undefined;
     return watchedClient(run, cachedCrrPath);
   }
-  resolving ??= resolveCrrPath(run).finally(() => {
-    resolving = undefined;
-  });
-  const found = await resolving;
+  const found = await resolveShared(d, () => resolveCrrPath(run));
   if (distro !== d) return { error: 'the WSL distro changed while looking for crr' };
   if (!found.ok) {
     crrPathError = found.error;
@@ -222,6 +225,13 @@ function pushView(): void {
   win.webContents.send('view', buildView());
 }
 
+/** Send one of the window's views to its renderer, if there is a window to take it. */
+function sendToWindow(channel: 'logs' | 'settings', view: unknown): void {
+  const win = mainWindow;
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+  win.webContents.send(channel, view);
+}
+
 /** Everything that shows state: the tray (once there is a first poll) and the window. */
 function refreshUi(): void {
   if (lastState) tray?.update(lastState, busy);
@@ -247,6 +257,9 @@ function onState(s: PollState): void {
   refreshUi();
   updateSessionsView();
   if (windowOnControlTab() && qr === undefined) void refreshQr();
+  // A Settings tab opened before crr could be read (no poll yet, WSL down)
+  // tries again as the state changes; the load itself is gated.
+  if (activeTab === 'settings' && windowShown() && settings.wantsLoad()) void settings.load();
 }
 
 // ---- The Sessions tab ------------------------------------------------------
@@ -293,20 +306,77 @@ function openExternal(raw: string): void {
   });
 }
 
+// ---- The never-wake gate for automatic calls --------------------------------
+
+/** The window is on screen: it exists, is visible and is not minimized. */
+function windowShown(): boolean {
+  const win = mainWindow;
+  return !!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized();
+}
+
+/**
+ * What every automatic `wsl.exe -d` call outside the poller checks first
+ * (freshWslGate): the phone link, a log refresh, loading the settings. The
+ * listing here is the plain one: the poller's own marks the start of a poll.
+ */
+const gateDeps: FreshGateDeps = {
+  runningDistros,
+  distro: () => distro,
+  held: heldNow,
+  state: () => lastState,
+  suspended: () => sleep.suspended,
+};
+
+// ---- The Logs and Settings tabs ---------------------------------------------
+
+/**
+ * The Logs tab: `crr logs` read again a few seconds after each answer, only
+ * while the tab is on screen, and only through the never-wake gate.
+ */
+const logs = new LogsController({
+  onScreen: () => ({ tabVisible: activeTab === 'logs', windowVisible: windowShown() }),
+  gate: () => freshWslGate(gateDeps),
+  client: getClient,
+  schedule: (fn, ms) => {
+    const timer = setTimeout(fn, ms);
+    return () => clearTimeout(timer);
+  },
+  onChange: () => sendToWindow('logs', logs.view()),
+});
+
+/**
+ * The Settings tab. Loading is automatic (the tab was opened) and gated;
+ * saving, resetting and applying are explicit user actions and may boot WSL.
+ */
+const settings = new SettingsController({
+  gate: () => freshWslGate(gateDeps),
+  client: getClient,
+  serviceActive: (service) =>
+    unitActive(lastState, service === 'web' ? 'dashboard' : 'keep-awake'),
+  onChange: () => sendToWindow('settings', settings.view()),
+  // A restart or reinstall changes what the tray and the other tabs show; a
+  // new dashboard port reloads the Sessions view through the poll's state.
+  onApplied: () => void pollFresh(),
+});
+
+/** The window, or the tab showing in it, changed: start or stop what depends on being seen. */
+function onVisibilityChange(): void {
+  updateSessionsView();
+  logs.wake();
+  if (activeTab === 'settings' && windowShown()) void settings.load();
+}
+
 // ---- The phone link --------------------------------------------------------
 
 function windowOnControlTab(): boolean {
-  const win = mainWindow;
-  return (
-    !!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && activeTab === 'control'
-  );
+  return windowShown() && activeTab === 'control';
 }
 
 /**
  * Ask crr for the phone link. Never wakes WSL: it runs only when the latest
  * poll found the distro running with the dashboard up, the machine is not
  * (just back from) sleeping, and, read just before the call, the distro is
- * still listed as running and no hold is in place (qrGate).
+ * still listed as running and no hold is in place (freshWslGate).
  */
 async function refreshQr(): Promise<void> {
   if (qrBusy) return;
@@ -318,11 +388,8 @@ async function refreshQr(): Promise<void> {
     // The latest poll can be seconds old, and `crr qr` is a `-d` call: a
     // `wsl --shutdown` since then would be undone by it. Listing running
     // distros and reading the hold never boot anything.
-    const running = await runningDistros();
+    if ((await freshWslGate(gateDeps, 'dashboard')) !== undefined) return;
     if (distro !== d) return;
-    if (!qrGate({ running, distro: d, held: heldNow(), state: lastState, suspended: sleep.suspended })) {
-      return;
-    }
     const client = await getClient();
     if (!(client instanceof CrrClient)) return;
     const result = await client.qr();
@@ -413,6 +480,9 @@ async function chooseDistro(d: string): Promise<void> {
     crrPathError = undefined;
     qr = undefined;
     qrImage = undefined;
+    // The other distro's settings and logs must not stay on screen as this one's.
+    settings.forget();
+    logs.forget();
     writeAppConfig({ ...readAppConfig(), distro: d, crrPath: undefined });
     // An explicit boot: the user chose this distro, so starting it is expected.
     const boot = await realRunInDistro(d)(['true']);
@@ -443,9 +513,32 @@ const ipcActions: IpcActions = {
     await refreshQr();
   },
   showTab: async (tab) => {
+    // Clicking a tab is the user acting: it stands in for a missed resume.
+    userActed();
     activeTab = tab;
-    updateSessionsView();
+    onVisibilityChange();
     if (tab === 'control') void refreshQr();
+  },
+  setLogService: async (service) => {
+    userActed();
+    logs.setService(service);
+  },
+  setLogsPaused: async (paused) => {
+    userActed();
+    logs.setPaused(paused);
+  },
+  // Explicit choices, like Start and Stop: these may boot WSL.
+  setSetting: async (key, value) => {
+    userActed();
+    await settings.save(key, value);
+  },
+  resetSetting: async (key) => {
+    userActed();
+    await settings.reset(key);
+  },
+  applyPending: async (kind) => {
+    userActed();
+    await settings.apply(kind);
   },
 };
 
@@ -538,10 +631,12 @@ function createWindow(): BrowserWindow {
   void win.loadFile(join(__dirname, '../renderer/index.html'));
   win.webContents.on('did-finish-load', () => {
     // A (re)loaded page starts on the Control tab, so the dashboard must not
-    // stay drawn over it.
+    // stay drawn over it, and the Logs tab is no longer the one showing.
     activeTab = 'control';
-    updateSessionsView();
+    onVisibilityChange();
     pushView();
+    sendToWindow('logs', logs.view());
+    sendToWindow('settings', settings.view());
   });
 
   registerIpc(win, ipcActions);
@@ -555,15 +650,18 @@ function createWindow(): BrowserWindow {
 
   // The window is back on screen: refresh the distro list and the phone link.
   const onShown = (): void => {
-    updateSessionsView();
+    // Restoring the window (from the taskbar too) is the user acting: it
+    // stands in for a resume Windows never sent.
+    userActed();
+    onVisibilityChange();
     void refreshDistros();
     void refreshQr();
   };
   win.on('show', onShown);
   win.on('restore', onShown);
-  // Put away: take the dashboard off screen with it.
-  win.on('hide', updateSessionsView);
-  win.on('minimize', updateSessionsView);
+  // Put away: take the dashboard off screen with it, and stop reading logs.
+  win.on('hide', onVisibilityChange);
+  win.on('minimize', onVisibilityChange);
 
   // With a tray, closing the window is "put it away", not "leave".
   win.on('close', (event) => {

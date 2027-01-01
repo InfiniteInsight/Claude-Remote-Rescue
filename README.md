@@ -188,9 +188,9 @@ rescue your sessions from a reboot.
 ### Windows tray app (optional)
 
 On Windows with WSL, [`tray/`](tray/) holds an Electron tray app that shows crr's
-state in the system tray, embeds the dashboard, and starts and stops crr in
-WSL without ever waking it. It is built separately from the Python package;
-see [tray/README.md](tray/README.md).
+state in the system tray, embeds the dashboard, shows crr's service logs, edits
+crr's settings, and starts and stops crr in WSL without ever waking it. It is
+built separately from the Python package; see [tray/README.md](tray/README.md).
 
 ### Reaching the dashboard on your tailnet
 

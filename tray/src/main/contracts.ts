@@ -1,8 +1,9 @@
 /**
  * crr's JSON contracts, as the tray app reads them.
  *
- * `service` and `qr` mirror `validate_service_payload` and `validate_qr_payload`
- * in crr/core/contracts.py exactly (exact key sets, exact contract version).
+ * `service`, `qr` and `config` mirror `validate_service_payload`,
+ * `validate_qr_payload` and `validate_config_payload` in crr/core/contracts.py
+ * exactly (exact key sets, exact contract version).
  * `status` is read loosely: only `contract`, `sessions[].state`,
  * `.running_elsewhere` and `.conflict` matter, every other key is ignored.
  *
@@ -12,6 +13,13 @@
 
 export const SERVICE_CONTRACT = 1;
 export const QR_CONTRACT = 1;
+/**
+ * The config contracts this app reads. v1 is what crr serves. v2 is the shape
+ * planned with crr's range checks (#183): v1 plus a `range` per setting,
+ * `[min, max]` for a numeric one and null otherwise. Reading both means the
+ * Settings tab keeps working across that bump; any other shape is a mismatch.
+ */
+export const CONFIG_CONTRACTS = [1, 2] as const;
 export const SESSIONS_MIN_CONTRACT = 19;
 
 /** crr's output does not match what this app reads: wrong version, shape or type. */
@@ -62,6 +70,37 @@ export interface QrInfo {
   degraded: boolean;
 }
 
+export type ConfigOrigin = 'default' | 'configured' | 'override';
+export type ConfigValueType = 'bool' | 'int' | 'float' | 'str' | 'list';
+export type ConfigApply =
+  | 'live'
+  | 'restart-web'
+  | 'restart-awake'
+  | 'reinstall'
+  | 'windows-installer'
+  | 'fixed';
+
+/** One setting. `value` and `default` have the declared `type` (a list is a list of strings). */
+export interface ConfigKey {
+  value: unknown;
+  default: unknown;
+  /** `override`: changed with `crr config set` or from the dashboard; `configured`: from config.toml. */
+  origin: ConfigOrigin;
+  type: ConfigValueType;
+  /** What makes a change take effect (crr's APPLY_RULES). */
+  apply: ConfigApply;
+  /** Contract v2 only: the inclusive `[min, max]` crr accepts, or null when there is none. */
+  range?: [number, number] | null;
+}
+
+export interface ConfigPayload {
+  contract: (typeof CONFIG_CONTRACTS)[number];
+  defaults_version: number;
+  keys: Record<string, ConfigKey>;
+  /** Some settings file could not be read, so an origin may be wrong and crr refuses writes to it. */
+  degraded: boolean;
+}
+
 export interface SessionCounts {
   total: number;
   live: number;
@@ -85,6 +124,14 @@ const QR_PAYLOAD_KEYS = [
   'degraded',
 ] as const;
 const SESSION_STATES = ['live', 'ghost', 'crashed', 'parked'] as const;
+const CONFIG_PAYLOAD_KEYS = ['contract', 'defaults_version', 'keys', 'degraded'] as const;
+const CONFIG_KEY_FIELDS = ['value', 'default', 'origin', 'type', 'apply'] as const;
+const CONFIG_KEY_FIELDS_V2 = [...CONFIG_KEY_FIELDS, 'range'] as const;
+const CONFIG_ORIGINS = ['default', 'configured', 'override'] as const;
+const CONFIG_VALUE_TYPES = ['bool', 'int', 'float', 'str', 'list'] as const;
+const CONFIG_APPLY_KINDS = [
+  'live', 'restart-web', 'restart-awake', 'reinstall', 'windows-installer', 'fixed',
+] as const;
 
 type Mapping = Record<string, unknown>;
 
@@ -239,4 +286,69 @@ export function parseSessionCounts(stdout: string): SessionCounts {
     }
   });
   return counts;
+}
+
+/** crr's `_config_value_matches`: does `v` have the setting's declared type? */
+function configValueMatches(v: unknown, type: ConfigValueType): boolean {
+  switch (type) {
+    case 'bool':
+      return typeof v === 'boolean';
+    case 'int':
+      return typeof v === 'number' && Number.isInteger(v);
+    case 'float':
+      // crr prints 1.0, which JSON reads back as 1: any finite number is a float.
+      return typeof v === 'number' && Number.isFinite(v);
+    case 'str':
+      return typeof v === 'string';
+    case 'list':
+      return Array.isArray(v) && v.every((item) => typeof item === 'string');
+  }
+}
+
+function requireConfigRange(v: unknown, what: string): void {
+  if (v === null) return;
+  const ok =
+    Array.isArray(v) &&
+    v.length === 2 &&
+    v.every((n) => typeof n === 'number' && Number.isFinite(n)) &&
+    v[0] <= v[1];
+  if (!ok) throw new ContractError(`${what} must be [min, max] or null, got ${JSON.stringify(v)}`);
+}
+
+export function parseConfig(stdout: string): ConfigPayload {
+  const payload = requireMapping(parseJson(stdout, 'config'), 'config payload');
+  requireExactKeys(payload, CONFIG_PAYLOAD_KEYS, 'config payload');
+  const contract = requireInt(payload.contract, 'config');
+  if (!(CONFIG_CONTRACTS as readonly number[]).includes(contract)) {
+    throw new ContractError(
+      `config 'contract' is ${contract}, this app reads ${CONFIG_CONTRACTS.join(' or ')}`,
+    );
+  }
+  if (typeof payload.defaults_version !== 'number' || !Number.isInteger(payload.defaults_version)) {
+    throw new ContractError(
+      `config 'defaults_version' must be int, got ${typeName(payload.defaults_version)}`,
+    );
+  }
+  requireBool(payload.degraded, "config 'degraded'");
+  const keys = requireMapping(payload.keys, "config 'keys'");
+  const fieldNames = contract === 1 ? CONFIG_KEY_FIELDS : CONFIG_KEY_FIELDS_V2;
+  for (const [name, raw] of Object.entries(keys)) {
+    const what = `config key '${name}'`;
+    const fields = requireMapping(raw, what);
+    requireExactKeys(fields, fieldNames, what);
+    requireEnum(fields.origin, CONFIG_ORIGINS, `${what} 'origin'`);
+    requireEnum(fields.type, CONFIG_VALUE_TYPES, `${what} 'type'`);
+    requireEnum(fields.apply, CONFIG_APPLY_KINDS, `${what} 'apply'`);
+    const type = fields.type as ConfigValueType;
+    for (const field of ['value', 'default'] as const) {
+      if (!configValueMatches(fields[field], type)) {
+        const expected = type === 'list' ? 'list of str' : type;
+        throw new ContractError(
+          `${what} '${field}' must be ${expected}, got ${typeName(fields[field])}`,
+        );
+      }
+    }
+    if (contract !== 1) requireConfigRange(fields.range, `${what} 'range'`);
+  }
+  return payload as unknown as ConfigPayload;
 }

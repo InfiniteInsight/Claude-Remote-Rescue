@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { summarizeError } from './summarizeError.js';
+import { FULL_ERROR_MAX, fullError, summarizeError } from './summarizeError.js';
 
 describe('summarizeError', () => {
   it('keeps the last non-empty line', () => {
@@ -25,5 +25,29 @@ describe('summarizeError', () => {
     const s = summarizeError('x'.repeat(200));
     expect(s).toHaveLength(90);
     expect(s.endsWith('…')).toBe(true);
+  });
+});
+
+describe('fullError', () => {
+  it("keeps every line of crr's message, trimmed, without blanks", () => {
+    expect(fullError('  crr config: first line \r\n\r\n second line\n')).toBe(
+      'crr config: first line\nsecond line',
+    );
+  });
+
+  it('keeps a message longer than the status line allows', () => {
+    const long = `crr service restart: NOT restarting crr-web.service — ${'x'.repeat(200)}`;
+    expect(fullError(long)).toBe(long);
+  });
+
+  it('drops NULs, and cuts a runaway message', () => {
+    expect(fullError('a\u0000b')).toBe('ab');
+    const cut = fullError('y'.repeat(FULL_ERROR_MAX + 50));
+    expect(cut).toHaveLength(FULL_ERROR_MAX);
+    expect(cut.endsWith('…')).toBe(true);
+  });
+
+  it('is empty for nothing readable', () => {
+    expect(fullError(' \n\u0000\n')).toBe('');
   });
 });

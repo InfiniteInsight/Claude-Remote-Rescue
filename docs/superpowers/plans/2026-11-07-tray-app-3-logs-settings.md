@@ -254,3 +254,44 @@ All of Part 2's Global Constraints still apply. In particular: argv-only `wsl.ex
 - [ ] **Step 2: Build.** Run `WINEPREFIX=<fresh dir> WINEDEBUG=-all xvfb-run -a npm run package:win`. Expected: `release/win-unpacked/CRR.exe`.
 - [ ] **Step 3: Whole-branch check.** Run the tray typecheck, tests and build; the Python suite with the #176 deselect; and `lint-imports`. Expected: all green.
 - [ ] **Step 4: Commit** with `docs: operator checks for the Logs and Settings tabs (#161)`.
+
+---
+
+## As built
+
+Where the build differs from the plan above, and why.
+
+- **Task 1 (range checks, #183) is not in this change.** It was done
+  separately. crr still serves config contract **v1** (no `range` field), so
+  the tray reads v1. It also reads v2 exactly as Task 1 describes it (v1 plus
+  a `range` per setting), so the Settings tab keeps working if crr makes that
+  bump; any other shape is a contract mismatch. Without a range the tab has no
+  min or max to show, and an out-of-range value is refused by crr, with crr's
+  message under the field.
+- **`reinstall` is not one thing.** crr marks the `wsl_repair_*` keys
+  `reinstall`, but they are applied by `crr wsl-repair --install`, not `crr
+  systemd --install`. The tab offers no button for those; crr's own note after
+  the save says what to run.
+- **Whole messages.** The tray's status line shortens an error to one 90
+  character line. A refusal from `config set`, `config unset` or `service
+  restart` is kept whole instead (`fullError`), because it says what to run.
+- **The reload after an explicit action is not gated.** `load()` (the tab was
+  opened) goes through the fresh never-wake gate. The reload that follows a
+  Save, Reset or apply is part of that explicit action: crr answered a moment
+  earlier, so it wakes nothing, and gating it would show a stale value under a
+  hold.
+- **A refused or failed load retries.** A Settings tab opened before the first
+  poll, or while WSL is down, loads by itself once a poll says it can (still
+  through the gate). Once loaded it never reloads on a timer.
+- **A restart button never starts a stopped service.** `systemctl restart`
+  starts a stopped unit. If the latest poll says the service is stopped, the
+  tab restarts nothing and says the service reads the new value when it
+  starts.
+- **Pending only for a real change.** Saving the value a setting already has
+  offers no restart.
+- **`freshWslGate`** is the one function that takes the fresh readings (state
+  first, then the listing, then the hold) for the phone link, the log refresh
+  and the settings load. This also gives the phone link's gate order the test
+  that #188 asked for.
+- **Task 7 Step 2 (the Windows package build) was not run** where this was
+  built: no wine. The typecheck, unit tests and esbuild bundle were.
