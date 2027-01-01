@@ -26,6 +26,17 @@ from crr.core.ports import ResumeProcess, RunningSessions
 # tty strings that mean "no controlling terminal".
 _NO_TTY = {"?", "??"}
 
+# How often ``terminate_group`` looks whether the group it signalled is gone.
+# It decides only how soon a kill that has already landed is noticed: the
+# wait itself is ``close_grace_seconds``, which is the setting a user has a
+# view on. A module constant, not a config key, like
+# ``power_hold_linux._SPAWN_POLL_SECONDS`` and ``_proc.RELEASE_WAIT_SECONDS``:
+# mechanical timing inside one adapter, with no policy to express (#42).
+# Revisit if a second poll site appears, or if the grace gets short enough
+# that a tenth of a second is a real part of it (tests/test_proc.py pins
+# that it is not).
+GROUP_EXIT_POLL_SECONDS = 0.1
+
 
 def _tty_is_real(raw: str) -> bool:
     """True if a `ps -o tty=` value denotes a real controlling terminal."""
@@ -590,7 +601,7 @@ class PsProcessController:
         while time.monotonic() < deadline:
             if not _group_alive(pgid):
                 return
-            time.sleep(0.1)
+            time.sleep(GROUP_EXIT_POLL_SECONDS)
         if _group_alive(pgid):
             try:
                 os.killpg(pgid, signal.SIGKILL)

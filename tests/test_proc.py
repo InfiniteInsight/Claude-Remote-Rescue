@@ -216,3 +216,32 @@ def test_terminate_group_does_not_escalate_when_the_group_only_zombies():
             except OSError:
                 pass
         proc.wait(timeout=3)
+
+
+# --- #42: the exit-poll granularity has a name ------------------------------
+
+def test_terminate_group_polls_at_the_named_granularity(monkeypatch):
+    # How often terminate_group looks whether the group is gone was a bare
+    # sleep(0.1). It is a named module constant now, like the other adapters'
+    # mechanical timings, so the loop and its documentation cannot drift.
+    from crr.adapters import process_probe as pp
+
+    sleeps = []
+    alive = iter([True, True, False])
+    monkeypatch.setattr(pp, "GROUP_EXIT_POLL_SECONDS", 0.037)
+    monkeypatch.setattr(pp.os, "killpg", lambda pgid, sig: None)
+    monkeypatch.setattr(pp, "_group_alive", lambda pgid: next(alive))
+    monkeypatch.setattr(pp.time, "sleep", sleeps.append)
+
+    pp.PsProcessController(2.0).terminate_group(4321, grace_seconds=5)
+    assert sleeps == [0.037, 0.037]
+
+
+def test_the_exit_poll_is_a_small_part_of_the_default_grace():
+    # The revisit condition recorded on #42: the poll only matters once it is
+    # a meaningful fraction of the grace it is bounded by. A change to either
+    # number that breaks this should be a decision, not an accident.
+    from crr.adapters import process_probe as pp
+    from crr.core import config as cfg
+
+    assert pp.GROUP_EXIT_POLL_SECONDS * 10 <= cfg.DEFAULTS["close_grace_seconds"]
