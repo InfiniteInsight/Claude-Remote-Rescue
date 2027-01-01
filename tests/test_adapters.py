@@ -21,6 +21,16 @@ from crr.adapters import process_probe, state_dir, tailscale, tmux
 from crr.adapters import process_probe as pp  # short alias used below
 
 
+@pytest.fixture(autouse=True)
+def _no_state_files_from_this_machine(monkeypatch):
+    """The process controller also reads `~/.claude/sessions` (#160). The
+    tests below fake `ps`, so a real state file whose pid matched a faked row
+    would add a real conversation to their answer. Tests of that source pass
+    their own files in.
+    """
+    monkeypatch.setattr(pp.session_state, "read_pid_files", lambda home=None: [])
+
+
 # --- state_dir resolution (pure) -----------------------------------------
 
 def test_state_dir_macos():
@@ -143,6 +153,40 @@ def test_new_session_cmd_is_word_form_after_dashdash():
         "tmux", "new-session", "-d", "-s", "crr-abc", "-c", "/home/u/p",
         "--", "claude", "--resume", "sid-1",
     ]
+
+
+@pytest.mark.parametrize("word, sent", [
+    ("plain", "plain"),
+    ("a;b", "a;b"),                 # only a FINAL semicolon is special to tmux
+    ("done;", "done\\;"),
+    (";", "\\;"),
+    ("back\\;", "back\\\\;"),         # a literal backslash-semicolon survives too
+    ("", ""),
+])
+def test_new_session_cmd_escapes_a_trailing_semicolon_in_every_word(word, sent):
+    # tmux reads a word that ENDS in ';' as the end of one command and the
+    # start of the next, even after `--` (measured on tmux 3.4: the word
+    # "hello;" arrived as "hello", and the word after it ran as a tmux
+    # command). `\;` is tmux's own escape for a literal one.
+    cmd = tmux._new_session_cmd(word, word, ["claude", word])
+    assert cmd == ["tmux", "new-session", "-d", "-s", sent, "-c", sent, "--", "claude", sent]
+
+
+def test_new_session_cmd_takes_the_format_meaning_out_of_the_name_and_folder():
+    # tmux expands FORMATS in -s and -c, and `#(command)` in a format runs
+    # the command in a shell (measured on tmux 3.4: a folder named
+    # `#(touch PWNED)` given to -c created PWNED). `##` is a literal `#`.
+    # The words after `--` are not expanded, so they are left as they are.
+    hostile = "/p/#(touch PWNED) #{session_name} ##x #S"
+    cmd = tmux._new_session_cmd("crr-#(id)", hostile, ["claude", "#(date) #{pane_pid}"])
+    assert cmd == [
+        "tmux", "new-session", "-d",
+        "-s", "crr-##(id)",
+        "-c", "/p/##(touch PWNED) ##{session_name} ####x ##S",
+        "--", "claude", "#(date) #{pane_pid}",
+    ]
+    # Both rules at once: the folder `#;` is sent as `##\;`.
+    assert tmux._new_session_cmd("n", "/p/#;", ["claude"])[6] == "/p/##\\;"
 
 
 def test_parse_sessions_drops_blank_lines():
@@ -376,6 +420,114 @@ def test_new_session_forwards_the_pane_title(tmp_path, monkeypatch):
         subprocess.run(["tmux", "kill-server"], capture_output=True)
 
 
+_ARGV_PROMPTS = [
+    'say "hi" and \'bye\'',
+    "$(touch PWNED) `touch PWNED` ${HOME} $HOME",
+    "a; touch PWNED; b",
+    "ends with a semicolon;",
+    ";",
+    "ends with backslash-semicolon\\;",
+    "ends with a backslash\\",
+    "line one\nline two\r\n\tindented",
+    "#{pane_pid} #(touch PWNED) #S %1 %%",
+    "&& touch PWNED || true | tee PWNED > PWNED < /dev/null &",
+    "  padded  ",
+    "naïve 日本語 🙂",
+    "x" * 8000,
+]
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None or os.name == "nt",
+                    reason="needs tmux and a POSIX sh")
+@pytest.mark.parametrize("wrapped", [True, False], ids=["exit-hook", "bare"])
+def test_a_first_prompt_reaches_claude_as_exactly_one_unchanged_argument(
+        tmp_path, monkeypatch, wrapped):
+    # The whole path a dashboard prompt takes, with a real tmux and a real
+    # sh: new_session.launch_argv -> reviver.exit_hook_argv -> RealTmux. The
+    # stand-in `claude` writes the argv it received; nothing here starts the
+    # real one.
+    from crr.core import new_session, reviver
+
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path / "tmux"))
+    (tmp_path / "tmux").mkdir()
+    monkeypatch.delenv("TMUX", raising=False)
+    bindir, out, work = tmp_path / "bin", tmp_path / "out", tmp_path / "work"
+    for d in (bindir, out, work):
+        d.mkdir()
+    standin = bindir / "claude"
+    standin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        f"out = {str(out)!r}\n"
+        "name = sys.argv[2] + '.json'\n"
+        "with open(os.path.join(out, name + '.tmp'), 'w') as fh:\n"
+        "    json.dump(sys.argv[1:], fh)\n"
+        "os.replace(os.path.join(out, name + '.tmp'), os.path.join(out, name))\n"
+        "time.sleep(30)\n")
+    standin.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    t = tmux.RealTmux(timeout_seconds=10)
+    try:
+        for i, prompt in enumerate(_ARGV_PROMPTS):
+            sid = f"00000000-0000-4000-8000-{i:012d}"
+            argv = new_session.launch_argv(sid, str(work), remote_control=True,
+                                           prompt=new_session.clean_prompt(prompt, max_bytes=8000))
+            if wrapped:
+                argv = reviver.exit_hook_argv(argv, "/nonexistent/crr")
+            t.new_detached_session(f"crr-{sid}", str(work), argv)
+        import json as _json
+        for i, prompt in enumerate(_ARGV_PROMPTS):
+            sid = f"00000000-0000-4000-8000-{i:012d}"
+            got = out / f"{sid}.json"
+            deadline = time.monotonic() + 10
+            while not got.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert got.exists(), f"claude never started for prompt {i}: {prompt[:40]!r}"
+            assert _json.loads(got.read_text()) == [
+                "--session-id", sid, "--remote-control", "work", prompt]
+        # Nothing in any prompt was run by a shell or by tmux.
+        assert list(work.iterdir()) == []
+        assert t.list_sessions() == {
+            f"crr-00000000-0000-4000-8000-{i:012d}" for i in range(len(_ARGV_PROMPTS))}
+    finally:
+        subprocess.run(["tmux", "kill-server"], capture_output=True)
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None or os.name == "nt",
+                    reason="needs tmux and a POSIX sh")
+@pytest.mark.parametrize("folder", [
+    "odd;",                                       # unescaped: "unknown command", no session
+    "#(touch PWNED)",                             # unescaped: tmux RAN the command
+    "#(touch PWNED) %d #{session_name} ##z #S;",
+    "plain",
+])
+def test_a_hostile_folder_name_is_only_ever_a_folder(tmp_path, monkeypatch, folder):
+    # A folder name is data somebody else may have chosen (a directory inside
+    # a cloned repository, a folder made from the dashboard). tmux must start
+    # the session IN it, and run nothing because of it.
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path / "tmux"))
+    (tmp_path / "tmux").mkdir()
+    monkeypatch.delenv("TMUX", raising=False)
+    base = tmp_path / "base"
+    target = base / folder
+    target.mkdir(parents=True)
+    monkeypatch.chdir(base)        # where a `#(touch PWNED)` job would have run
+    out = tmp_path / "cwd.txt"
+    t = tmux.RealTmux(timeout_seconds=10)
+    try:
+        t.new_detached_session("crr-odd", str(target),
+                               ["sh", "-c", 'pwd > "$1"; sleep 30', "sh", str(out)])
+        deadline = time.monotonic() + 5
+        while not (out.exists() and out.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert out.read_text().strip() == str(target)
+        time.sleep(0.3)            # a format job is asynchronous
+        assert sorted(p.name for p in base.iterdir()) == [folder]
+        assert list(target.iterdir()) == []
+    finally:
+        subprocess.run(["tmux", "kill-server"], capture_output=True)
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not installed")
 def test_realtmux_creates_word_form_detached_session(tmp_path, monkeypatch):
     # Isolate from the user's tmux by pointing the server at a scratch dir.
@@ -546,7 +698,10 @@ def test_parse_ps_rows_with_args_column():
 
 
 def test_ps_snapshot_argv_includes_args():
-    assert pp._ps_snapshot_argv() == ["ps", "-A", "-o", "pid=,ppid=,pgid=,args="]
+    # -ww: unlimited width. Without it ps cuts each line at the screen width
+    # it assumes, and the claude argv0 or the --resume sid can be past the
+    # cut (#179). Both procps and the BSD/macOS ps take the doubled flag.
+    assert pp._ps_snapshot_argv() == ["ps", "-A", "-ww", "-o", "pid=,ppid=,pgid=,args="]
 
 
 def test_child_groups_returns_the_claude_group_not_the_shell_group():
@@ -850,6 +1005,166 @@ def test_resume_session_ids_degrades_to_empty_on_probe_failure(monkeypatch):
 
     monkeypatch.setattr(pp.subprocess, "run", boom)
     assert pp.PsProcessController(2.0).resume_session_ids() == set()
+
+
+# --- running_sessions: the state files as a second source (#160) ----------
+#
+# `ps` argv cannot see a plain `claude`, a `--continue`, or a conversation
+# switched with an in-session `/resume`. Claude Code's own state file can, but
+# it outlives its process, so each file counts only while its pid is still
+# the process that wrote it.
+
+from crr.adapters.session_state import PidFile  # noqa: E402
+from crr.core.ports import RunningSessions  # noqa: E402
+
+
+def _controller(monkeypatch, stdout, files, starts=None, returncode=0):
+    monkeypatch.setattr(pp.subprocess, "run",
+                        lambda *a, **k: _Result(returncode, stdout=stdout))
+    return pp.PsProcessController(
+        2.0, pid_files=lambda: list(files),
+        proc_start=lambda pid: (starts or {}).get(pid))
+
+
+@pytest.mark.parametrize("args", ["", " --continue", " -c", " --resume",
+                                  " --remote-control proj"])
+def test_a_conversation_not_named_on_the_command_line_is_seen(monkeypatch, args):
+    c = _controller(monkeypatch, f"500 100 500 claude{args}\n",
+                    [PidFile(500, _SID, None)])
+    assert c.running_sessions() == RunningSessions(
+        named=frozenset(), stated=frozenset({_SID}))
+    assert c.resume_session_ids() == {_SID}
+
+
+def test_an_in_session_resume_is_seen_beside_what_the_command_line_says(monkeypatch):
+    # Started on one conversation, switched to another with /resume. The file
+    # carries where it is now. The command line still says where it began,
+    # and that claim is left standing: nothing here proves it has lapsed.
+    c = _controller(monkeypatch, f"500 100 500 claude --resume {_OTHER_SID}\n",
+                    [PidFile(500, _SID, "84")], starts={500: "84"})
+    got = c.running_sessions()
+    assert got.named == {_OTHER_SID} and got.stated == {_SID}
+    assert got.sids == {_SID, _OTHER_SID}
+
+
+def test_a_state_file_left_by_a_dead_process_holds_nothing(monkeypatch):
+    c = _controller(monkeypatch, "100 1 100 -fish\n", [PidFile(500, _SID, "84")])
+    assert c.running_sessions().sids == frozenset()
+
+
+def test_a_recycled_pid_does_not_speak_for_the_stale_file(monkeypatch):
+    # Even one that is claude: it started at another time, so it is not the
+    # process that wrote this file.
+    c = _controller(monkeypatch, "500 100 500 claude mcp serve\n",
+                    [PidFile(500, _SID, "84")], starts={500: "90211"})
+    assert c.running_sessions().sids == frozenset()
+
+
+def test_a_recycled_pid_that_is_not_claude_is_not_running(monkeypatch):
+    c = _controller(monkeypatch, "500 100 500 sleep 3000\n",
+                    [PidFile(500, _SID, None)])
+    assert c.running_sessions().sids == frozenset()
+
+
+def test_a_matching_start_confirms_a_claude_the_command_check_misses(monkeypatch):
+    c = _controller(monkeypatch, "500 100 500 node /opt/claude/cli.js\n",
+                    [PidFile(500, _SID, "84")], starts={500: "84"})
+    assert c.running_sessions().stated == {_SID}
+
+
+def test_without_a_start_to_compare_the_command_check_decides(monkeypatch):
+    # macOS has no /proc, and an older Claude Code records no procStart.
+    c = _controller(monkeypatch, "500 100 500 /usr/local/bin/claude\n",
+                    [PidFile(500, _SID, "84")], starts={})
+    assert c.running_sessions().stated == {_SID}
+    c = _controller(monkeypatch, "500 100 500 /usr/local/bin/claude\n",
+                    [PidFile(500, _SID, None)], starts={500: "84"})
+    assert c.running_sessions().stated == {_SID}
+
+
+def test_the_live_start_is_read_only_for_a_pid_that_could_use_it(monkeypatch):
+    # One /proc read per candidate, not one per state file: most files are
+    # dead, and a file with no procStart has nothing to compare against.
+    asked = []
+    monkeypatch.setattr(pp.subprocess, "run", lambda *a, **k: _Result(
+        0, stdout="500 100 500 claude\n600 100 600 claude\n"))
+    c = pp.PsProcessController(
+        2.0,
+        pid_files=lambda: [PidFile(500, _SID, "84"), PidFile(600, _OTHER_SID, None),
+                           PidFile(700, _OTHER_SID, "12")],
+        proc_start=lambda pid: asked.append(pid) or "84")
+    c.running_sessions()
+    assert asked == [500]
+
+
+def test_an_unreadable_process_table_claims_nothing_from_the_files(monkeypatch):
+    # "Could not look" is not "running", and not "dead" either: the set is
+    # empty, as it always was, and the sweep revives as before.
+    c = _controller(monkeypatch, "", [PidFile(500, _SID, None)], returncode=1)
+    assert c.running_sessions() == RunningSessions(frozenset(), frozenset())
+
+    def boom(*a, **k):
+        raise OSError("no ps")
+
+    monkeypatch.setattr(pp.subprocess, "run", boom)
+    assert c.running_sessions() == RunningSessions(frozenset(), frozenset())
+
+
+def test_running_sessions_is_one_ps_call(monkeypatch):
+    calls = []
+
+    def fake_run(*a, **k):
+        calls.append(1)
+        return _Result(0, stdout="500 100 500 claude\n")
+
+    monkeypatch.setattr(pp.subprocess, "run", fake_run)
+    pp.PsProcessController(2.0, pid_files=lambda: [PidFile(500, _SID, None)],
+                           proc_start=lambda pid: None).running_sessions()
+    assert calls == [1]
+
+
+def test_the_state_files_are_read_from_this_users_home_by_default(monkeypatch, tmp_path):
+    # The wiring every `PsProcessController(timeout)` in crr.cli relies on.
+    from crr.adapters import session_state
+    from conftest import set_home
+    monkeypatch.undo()                       # drop this module's empty default
+    set_home(monkeypatch, tmp_path)
+    d = tmp_path / ".claude" / "sessions"
+    d.mkdir(parents=True)
+    (d / "500.json").write_text(
+        '{"pid": 500, "sessionId": "%s"}' % _SID, encoding="utf-8")
+    assert session_state.read_pid_files() == [PidFile(500, _SID, None)]
+    monkeypatch.setattr(pp.subprocess, "run",
+                        lambda *a, **k: _Result(0, stdout="500 100 500 claude\n"))
+    assert pp.PsProcessController(2.0).running_sessions().stated == {_SID}
+
+
+def test_take_over_cannot_find_a_conversation_only_a_state_file_names(monkeypatch):
+    # Deliberate. Take over KILLS what it finds, and the file's word for which
+    # conversation a process is on has not earned that. `named` is the set
+    # Take over can act on; `stated` alone is detection only.
+    c = _controller(monkeypatch, "500 100 500 claude\n", [PidFile(500, _SID, "84")],
+                    starts={500: "84"})
+    assert _SID in c.running_sessions().stated
+    assert c.find_resume_process(_SID) is None
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs Linux /proc")
+def test_the_live_start_of_a_real_process_is_stable_and_its_own():
+    mine = pp._proc_start_ticks(os.getpid())
+    assert mine and mine.isdigit()
+    assert pp._proc_start_ticks(os.getpid()) == mine
+    with open("/proc/self/stat", encoding="ascii") as fh:
+        assert fh.read().rsplit(")", 1)[1].split()[19] == mine
+
+
+def test_the_live_start_of_a_pid_that_is_not_there_is_unknown():
+    assert pp._proc_start_ticks(2 ** 31 - 2) is None
+
+
+def test_the_process_controller_still_satisfies_its_port():
+    from crr.core.ports import ProcessController
+    assert isinstance(pp.PsProcessController(2.0), ProcessController)
 
 
 # --- session_pid: who is actually running in a parked session (#58) -------

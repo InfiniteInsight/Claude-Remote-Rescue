@@ -35,7 +35,15 @@ from typing import Any, Iterable, Mapping
 #    Also adds revived_at + host_deaths: uncounted host deaths get their own
 #    cap, cleared once a revival stays up (a revival that itself kills the
 #    VM must not be revived forever).
-JOURNAL_SCHEMA_VERSION = 4
+# v5 adds origin — how this entry came to exist, where crr itself knows:
+#    "new-session" for a session crr STARTED (the dashboard's New session,
+#    `crr new`), null for every other entry (registered by a shim, adopted,
+#    or written before v5 and upgraded). It is what `new_session_max_live`
+#    counts, so that limit never has to guess which sessions were started
+#    this way from a name or a flag. Entries stamped v1-v4 stay valid as
+#    they are; `journal.upgrade_entry` gives them origin null, which is the
+#    honest value: nothing recorded how they began. See JOURNAL_ORIGINS.
+JOURNAL_SCHEMA_VERSION = 5
 # v3 adds `tmux_session` (nullable per-session field; `detmux` op — 57195a5).
 #    Restored 2026-08-08 (#38): this line was DELETED by a later edit rather
 #    than superseded, which is how a ledger silently loses its own history.
@@ -85,7 +93,22 @@ JOURNAL_SCHEMA_VERSION = 4
 # has no way to tell this card from one the watchdog is about to revive.
 # `can_take_over` (#158) says Take over would act on it: true only with
 # `running_elsewhere`, and false when a sibling card is a copy crr itself runs.
-SESSIONS_CONTRACT_VERSION = 19
+# v20 adds `auth_reauth_state` to the PAYLOAD (#94): where the dashboard
+# reauth stands. `reauth_timeout_seconds` closes an abandoned sign-in, and a
+# v19 payload only withdrew the URL, which a reauth modal left open could not
+# tell from "no URL yet": it kept its link and code box, and Submit answered
+# "No reauth in progress". See REAUTH_STATES.
+# v21 adds `keep_awake` to the PAYLOAD: whether crr is holding the machine
+# awake, what it holds, and why or why not — the dashboard badge the
+# power-block plan deferred. `crr power` and `crr doctor` were the only
+# places a hold could be seen, and neither is on a phone. See
+# KEEP_AWAKE_STATES.
+# v22 adds `claude_version` to the CARD: the Claude Code version the
+# session's running claude reports in its own per-process state file, or
+# null when there is no matched running process or no readable version
+# (tray design 2026-11-05, "Dashboard additions"). See
+# readable_claude_version.
+SESSIONS_CONTRACT_VERSION = 22
 # v2 adds the plain-English `summary` list (restored 2026-08-08, #38 — this
 #    entry was deleted rather than superseded when v3 landed)
 # v3 adds `params` — the generating caps/lookback/timeout
@@ -132,10 +155,52 @@ SETTINGS_CONTRACT_VERSION = 1
 # which is how #49 widened them from {ok, message} to {ok, message, degraded}
 # with no version to bump and no validator to update.
 ACTION_CONTRACT_VERSION = 1
+# v1: what a picker endpoint that MAKES a folder returns (`POST /api/mkdir`,
+# `POST /api/clone`): `{contract, ok, message, path}`. `path` is the folder
+# this request created, so the picker can go straight into it without
+# working the path out itself (a clone's default name comes from its URL);
+# it is null exactly when `ok` is false. Not the action envelope: that has
+# no `path`, and its `degraded` has no meaning here.
+FOLDER_RESULT_CONTRACT_VERSION = 1
 # The launcher's machines panel (#N — Launcher/Machines Panel). Lists the
 # tailnet peers running crr, each row's reachability, and which one is this
 # machine. Brand new: no prior unversioned shape to backfill.
 MACHINES_CONTRACT_VERSION = 1
+# The "New session" folder picker's directory listing (`GET /api/dirs`).
+# v1: brand new, no prior shape. `truncated` and the nullable `trusted` are
+# part of the contract because both are "the server could not give you the
+# whole truth" answers a consumer must be able to see: a capped listing is
+# not the whole directory, and an unknown trust state is not "trusted".
+# v2 adds what the picker's extras need, so the page asks nothing else:
+#    `pinned` (the user's pinned folders, each `{path, exists}` with a
+#    tri-state `exists`: a folder that has gone stays listed so it can be
+#    unpinned, and "could not tell" is not "gone"), `pinned_degraded` (the
+#    pin store exists but could not be read, so an empty `pinned` is not "no
+#    pins"), `limits` (`prompt_max_bytes`, `max_live`, and `live`: how many
+#    sessions started here are running, null when tmux could not say) and
+#    `prompt` (whether a first prompt would be accepted now; see
+#    DIRS_PROMPT_STATES). A v1 consumer would show a picker with no pins and
+#    no idea that a prompt needs the login.
+# v3 adds `clone`: whether `POST /api/clone` is on offer right now and, if
+#    not, why (DIRS_CLONE_STATES), so the picker shows a clone control only
+#    when it would work and otherwise says what is missing. A v2 consumer
+#    would offer nothing, which is safe; the bump is because the key set is
+#    exact.
+DIRS_CONTRACT_VERSION = 3
+# The Terminal view's pane read (`GET /api/pane`).
+# v1: brand new, no prior shape. `state` keeps "tmux could not say"
+# (`unknown`) apart from "confirmed ended" (`gone`), `truncated` says the
+# text was capped, and `input` says whether this dashboard may type at all,
+# so a page can explain a refusal before the user meets it.
+PANE_CONTRACT_VERSION = 1
+# The Chat view's conversation page (`GET /api/chat`).
+# v1: brand new, no prior shape. `state` keeps "no transcript" (confirmed)
+# apart from "could not read it" (`unknown`); `reset` says the cursor the
+# client sent no longer fits the transcript and the page is a fresh tail;
+# `more` says the page stopped at its cap; each message says `truncated`
+# when its text was cut. `pane` and `input` are the Terminal view's own
+# answers, carried here so the composer needs no second request.
+CHAT_CONTRACT_VERSION = 1
 # The Settings modal's tunnel-provider row (spec 2026-09-08, tunnel slice 2).
 # Brand new: no prior unversioned shape to backfill.
 # v2 adds override_tunnel_name/override_hostname (UX rework 2026-09-09): the
@@ -148,7 +213,12 @@ TUNNEL_PAYLOAD_CONTRACT_VERSION = 2
 # v1: brand new, no prior shape. `degraded` is part of the contract because a
 # store crr could not read means some `origin` may be wrong, and a consumer
 # that cannot see that would present a guess as the truth.
-CONFIG_CONTRACT_VERSION = 1
+# v2 (#183): each key gains `range`. A numeric key's is {min, max, zero_ok}:
+# a value is legal when min <= value <= max, or when it is 0 and zero_ok.
+# Every other key's is null. crr enforces the same ranges in config.toml, the
+# overlay and `crr config set`, so the tray can refuse a bad value before it
+# sends one. `value` and `default` must sit inside the range they travel with.
+CONFIG_CONTRACT_VERSION = 2
 # `crr service status --json` (#161) — what the Windows tray's Control tab and
 # its icon read: which of crr's three systemd user units are installed,
 # enabled and running, and where the dashboard answers.
@@ -172,6 +242,16 @@ SERVICE_CONTRACT_VERSION = 1
 # port, so a URL beside `dashboard_reachable: true` no longer rides on another
 # app's serve handler; with none, `url` is null and `hint` says how to set up.)
 QR_CONTRACT_VERSION = 1
+# `crr tray poll --json` (#161) — what the Windows tray app reads every couple
+# of seconds: the tab requests it has just claimed, and how long to wait
+# before it asks again.
+# v1: brand new, no prior shape. Each request carries its own `distro` and
+# Windows Terminal `profile`, so the app opens the tab where crr asked rather
+# than where its own picker points; `cwd` is null, never "", when crr named
+# no directory; `poll_interval_seconds` is crr's tray_poll_interval_seconds,
+# served so the app's polling and crr's idea of a fresh heartbeat (a multiple
+# of it) cannot drift apart.
+TRAY_POLL_CONTRACT_VERSION = 1
 
 # --------------------------------------------------------------------------
 # The three dashboard-managed STORES (#36). These matter more than the
@@ -184,11 +264,25 @@ QR_CONTRACT_VERSION = 1
 # --------------------------------------------------------------------------
 EXCLUSIONS_STORE_VERSION = 1
 SETTINGS_STORE_VERSION = 1
-TAB_HEALTH_STORE_VERSION = 1
+# tab_health.json: which launcher tier last opened a tab.
+# v1: `{"v", "tier", "detail", "ts", "boot_id"}`, tier one of wt / aumid /
+# console / none.
+# v2 (#161): `tier` may also be "tray" (the Windows tray app opened the tab),
+# and the record gains `tray`: why the tray app, asked first, did not open it
+# ("" when it did, or when it was not running). A v1 record is still read,
+# its `tray` taken as "".
+TAB_HEALTH_STORE_VERSION = 2
 KICKS_STORE_VERSION = 1
 # v1: dashboard login — optional passphrase auth gate (spec 2026-08-26; see
 # crr.core.dashboard_auth). Brand new store: no prior unversioned shape.
 DASHBOARD_AUTH_STORE_VERSION = 1
+# v1: pinned_folders.json — the New session picker's pinned folders,
+# `{"v", "dirs": [absolute paths, in the order they were pinned]}` (see
+# crr.core.pins). Read back by whichever crr is installed later, so a file
+# this build does not understand is refused whole (the picker shows no pins
+# and says the store is unreadable) and is never overwritten. Brand new: no
+# prior unversioned shape.
+PINS_STORE_VERSION = 1
 # v1: config_overrides.json (#161) — the crr-owned overlay of settings
 # changes, layered over the user's hand-owned config.toml (which crr never
 # writes). Brand new: no prior unversioned shape.
@@ -206,6 +300,39 @@ HOLDER_HOLD_MODES = ("pause", "stop", "until-reboot")
 # is installed then, so a shape this build does not know is refused whole
 # and the revival runs on the unit's PATH alone. Brand new: no prior shape.
 INTERACTIVE_PATH_STORE_VERSION = 1
+# v1: revive_task_path.json (#191) — the PATH revived sessions run with on
+# a host whose watchdog is a Windows Scheduled Task (WSL without systemd),
+# `{"v", "path": [absolute dirs], "installed_at": iso}`. Written by
+# `crr schtasks --install`: the task has no unit file to carry a PATH and
+# its command line cannot (schtasks caps /TR at 261 characters). Read back
+# by every revival there, so a shape this build does not know is refused
+# whole and the revival runs on its caller's PATH, as a task installed
+# before #191 does. Brand new: no prior shape.
+REVIVE_TASK_PATH_STORE_VERSION = 1
+# v1: tray_queue.json (#161) — the tab requests crr hands to the Windows tray
+# app, `{"v", "requests": [request]}`. A request is `{"id", "argv", "cwd",
+# "title", "distro", "profile", "created_at", "state", "claimed_at",
+# "result"}`; `state` walks pending -> claimed -> done, or pending ->
+# withdrawn, and never any other way (that is what keeps one tab from
+# opening twice). `result` is `{"ok", "detail", "at"}` with `ok` TRI-STATE:
+# true (the tab opened), false (it certainly did not), null (the app could
+# not tell). Times are epoch seconds. Unlike the older stores an unstamped
+# file is refused too: there is no legacy shape. Brand new.
+TRAY_QUEUE_STORE_VERSION = 1
+# v1: tray_heartbeat.json (#161) — the tray app's last `crr tray poll`,
+# `{"v", "app_version", "pid", "at"}` (`pid` is the app's Windows pid, `at`
+# epoch seconds). crr hands tabs to the app only while this is fresh. Brand
+# new: no prior shape; anything else reads as "no tray app".
+TRAY_HEARTBEAT_STORE_VERSION = 1
+# v1: session_ends/<session id>.json (#170) — a conversation's end that the
+# person chose, as Claude Code's SessionEnd hook reported it to `crr hook
+# session-end`: `{"v", "session_id", "reason", "ended_at"}` (`reason` is
+# Claude Code's own word for it, `ended_at` epoch seconds on this host's
+# clock). One file per conversation, newest end wins. Read back by the
+# watchdog of whichever crr is installed then (crr.core.session_end), so a
+# file this build does not understand is no claim of an end, and the
+# conversation revives. Brand new: no prior shape.
+SESSION_END_STORE_VERSION = 1
 
 
 def store_version_ok(raw: Any, current: int) -> bool:
@@ -228,11 +355,27 @@ def store_version_ok(raw: Any, current: int) -> bool:
         return False
     return version <= current
 
+
+def exact_version(value: Any, expected: int) -> bool:
+    """Is ``value`` the integer ``expected`` itself?
+
+    The one strict comparison for a store that reads exactly one version (no
+    legacy shape, nothing older accepted). A bare ``value != expected`` is
+    not it: in Python ``True == 1`` and ``1.0 == 1``, so a JSON ``true`` or
+    ``1.0`` passed for version 1 where the tray app's reader of the same
+    file refuses ``true``. Two readers of one file must agree.
+    """
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and value == expected)
+
 # --------------------------------------------------------------------------
 # Enumerations shared across contracts (single source of truth).
 # --------------------------------------------------------------------------
 
 HOSTS = ("tab", "tmux", "ssh")
+# Journal `origin` (v5): the ways crr can KNOW an entry began. Null, not a
+# member, is "no record": a shim registration, an adoption, a pre-v5 entry.
+JOURNAL_ORIGINS = ("new-session",)
 SHELLS = ("zsh", "bash", "fish")
 SID_SOURCES = ("injected", "guessed", "verified")
 # "parked" (spec 2026-08-09, Phase 0) is a DISPLAY state only — a session
@@ -316,6 +459,50 @@ AUTH_STATES = ("valid", "expiring", "expired", "unknown")
 #                        with `auth_state == "unknown"`.
 AUTH_SOURCES = ("credentials_file", "cli_probe", "none")
 
+# Where the dashboard reauth (`claude auth login` in a tmux pane) stands
+# (v20, #94):
+#   "none"      - no sign-in is running, and the last one did not time out:
+#                 none was started, it finished, or `crr web` was restarted.
+#   "active"    - a sign-in is waiting for its code. The only state
+#                 `auth_reauth_url` may accompany.
+#   "timed_out" - the last sign-in saw no activity for
+#                 `reauth_timeout_seconds` and crr closed it. Stays until a
+#                 new one starts or a login succeeds, so every device with
+#                 that sign-in on screen gets to see it, not only the one
+#                 whose poll ran the timeout.
+REAUTH_STATES = ("none", "active", "timed_out")
+
+# Whether crr is holding this machine awake (v21), as `crr power` reports it
+# from the keep-awake loop's own state file:
+#   "holding"     - something is held; `held` names it, and `missing` names
+#                   what was asked for and not obtained (a partial hold must
+#                   not read as a complete one).
+#   "not_holding" - a POSITIVE claim: nothing is held, and `reason` says why.
+#   "unknown"     - the report cannot be trusted (unreadable, stale, its
+#                   writer gone), or this payload's producer never looked.
+#                   Never folded into "not_holding": a hold may be active.
+# What crr accepts as a Claude Code version (v22): it comes from a file
+# another program writes, and goes onto a card. A leading digit, then only
+# characters a version string uses, and short enough for a card row — a
+# semver with a prerelease and build tag fits with room to spare. Anything
+# else is "no readable version" (null), never a cleaned-up guess.
+CLAUDE_VERSION_RE = re.compile(r"[0-9][0-9A-Za-z.+-]{0,31}")
+
+
+def readable_claude_version(value: Any) -> str | None:
+    """``value`` if it is a version string crr will show, else None.
+
+    The one rule for both ends: the adapter that reads the state file and
+    the validator that checks the card.
+    """
+    if isinstance(value, str) and CLAUDE_VERSION_RE.fullmatch(value):
+        return value
+    return None
+
+
+KEEP_AWAKE_STATES = ("holding", "not_holding", "unknown")
+KEEP_AWAKE_KEYS = ("state", "held", "missing", "reason")
+
 # --------------------------------------------------------------------------
 # Canonical key lists.
 # --------------------------------------------------------------------------
@@ -335,7 +522,8 @@ _JOURNAL_KEYS_V12 = (
     "updated",
 )
 _JOURNAL_KEYS_V3 = _JOURNAL_KEYS_V12 + ("revived_tx_mtime",)
-JOURNAL_KEYS = _JOURNAL_KEYS_V3 + ("revived_boot", "revived_at", "host_deaths")
+_JOURNAL_KEYS_V4 = _JOURNAL_KEYS_V3 + ("revived_boot", "revived_at", "host_deaths")
+JOURNAL_KEYS = _JOURNAL_KEYS_V4 + ("origin",)
 _JOURNAL_CLAUDE_KEYS_V1 = ("session_id", "sid_source", "started")
 JOURNAL_CLAUDE_KEYS = ("session_id", "sid_source", "started", "skip_permissions")
 
@@ -385,11 +573,16 @@ SESSION_CARD_KEYS = (
     # would tell the reader to kill something on no evidence.
     "conflict",
     "skip_permissions",
+    # (v22) The Claude Code version this session's running process
+    # reports, or None: nothing matched is running, or the file carried no
+    # version crr can read. Never "" and never a guess.
+    "claude_version",
 )
 SESSIONS_PAYLOAD_KEYS = (
     "contract", "sessions",
     "auth_state", "auth_expires_in_seconds", "auth_reauth_url",
-    "auth_source",
+    "auth_source", "auth_reauth_state",
+    "keep_awake",
 )
 
 DIAGNOSTICS_PAYLOAD_KEYS = (
@@ -513,21 +706,26 @@ def _require_enum(value: Any, allowed: Iterable[str], what: str) -> None:
 # --------------------------------------------------------------------------
 
 def validate_journal_entry(entry: Any) -> None:
-    """Raise ContractError unless ``entry`` is a valid journal entry (v1 or v2)."""
+    """Raise ContractError unless ``entry`` is a valid journal entry (any
+    version from 1 to the current one, each with its own key set)."""
     entry = _require_mapping(entry, "journal entry")
     # 'v' selects the key set, so it is checked before the exact-keys pass.
     _require_type(entry.get("v"), int, "journal 'v'")
-    if entry["v"] not in (1, 2, 3, JOURNAL_SCHEMA_VERSION):
+    if entry["v"] not in (1, 2, 3, 4, JOURNAL_SCHEMA_VERSION):
         raise ContractError(
             f"journal 'v' is {entry['v']}, this build understands 1..{JOURNAL_SCHEMA_VERSION}"
         )
-    if entry["v"] >= 4:
+    if entry["v"] >= 5:
         keys = JOURNAL_KEYS
+    elif entry["v"] == 4:
+        keys = _JOURNAL_KEYS_V4
     elif entry["v"] == 3:
         keys = _JOURNAL_KEYS_V3
     else:
         keys = _JOURNAL_KEYS_V12
     _require_exact_keys(entry, keys, "journal entry")
+    if entry["v"] >= 5 and entry["origin"] is not None:
+        _require_enum(entry["origin"], JOURNAL_ORIGINS, "journal 'origin'")
     if entry["v"] >= 4:
         for key in ("revived_boot", "revived_at"):
             if entry[key] is not None:
@@ -634,6 +832,11 @@ def validate_session_card(card: Any) -> None:
         )
     _require_type(card["skip_permissions"], bool, "session 'skip_permissions'")
     _require_type(card["revive_strikes"], int, "session 'revive_strikes'")
+    version = card["claude_version"]
+    if version is not None and readable_claude_version(version) != version:
+        raise ContractError(
+            f"session 'claude_version' must be a version string or null, got {version!r}"
+        )
 
 
 def validate_sessions_payload(payload: Any) -> None:
@@ -661,10 +864,42 @@ def validate_sessions_payload(payload: Any) -> None:
             payload["auth_expires_in_seconds"], int,
             "/api/sessions 'auth_expires_in_seconds'",
         )
+    # v20: where the dashboard reauth stands.
+    _require_enum(payload["auth_reauth_state"], REAUTH_STATES,
+                  "/api/sessions 'auth_reauth_state'")
     if payload["auth_reauth_url"] is not None:
         _require_type(
             payload["auth_reauth_url"], str,
             "/api/sessions 'auth_reauth_url'",
+        )
+        if payload["auth_reauth_state"] != "active":
+            raise ContractError(
+                "/api/sessions 'auth_reauth_url' without an active reauth: "
+                "the link's sign-in is not running"
+            )
+    validate_keep_awake(payload["keep_awake"])
+
+
+def validate_keep_awake(view: Any) -> None:
+    """Raise ContractError unless ``view`` is a valid ``keep_awake`` (v21)."""
+    what = "/api/sessions 'keep_awake'"
+    view = _require_mapping(view, what)
+    _require_exact_keys(view, KEEP_AWAKE_KEYS, what)
+    _require_enum(view["state"], KEEP_AWAKE_STATES, f"{what} 'state'")
+    for key in ("held", "missing"):
+        # A list, not any iterable: a bare "sleep" would render as s, l, e, e, p.
+        _require_type(view[key], list, f"{what} '{key}'")
+        for item in view[key]:
+            _require_type(item, str, f"{what} '{key}' item")
+    _require_type(view["reason"], str, f"{what} 'reason'")
+    if not view["reason"]:
+        raise ContractError(f"{what} 'reason' is empty: the reason is the message")
+    holding = view["state"] == "holding"
+    if holding and not view["held"]:
+        raise ContractError(f"{what} is 'holding' with nothing held")
+    if not holding and (view["held"] or view["missing"]):
+        raise ContractError(
+            f"{what} is {view['state']!r} but lists something held or missing"
         )
 
 
@@ -771,8 +1006,41 @@ EXCLUSIONS_PAYLOAD_KEYS = (
 )
 SETTINGS_PAYLOAD_KEYS = ("contract", "autokick", "resolved", "config_default", "degraded")
 ACTION_RESULT_KEYS = ("contract", "ok", "message", "degraded")
+FOLDER_RESULT_KEYS = ("contract", "ok", "message", "path")
 MACHINE_ROW_KEYS = ("name", "url", "online", "is_self", "os")
 MACHINES_PAYLOAD_KEYS = ("contract", "machines")
+DIRS_PAYLOAD_KEYS = (
+    "contract", "path", "parent", "home", "entries", "hidden", "truncated",
+    "trusted", "suggested", "pinned", "pinned_degraded", "limits", "prompt",
+    "clone",
+)
+DIR_ENTRY_KEYS = ("name", "path")
+PANE_PAYLOAD_KEYS = (
+    "contract", "pid", "session_id", "tmux_session", "state", "detail",
+    "text", "truncated", "cols", "rows",
+    "input", "input_detail", "input_max_chars", "keys",
+)
+CHAT_PAYLOAD_KEYS = (
+    "contract", "pid", "session_id", "state", "detail", "messages",
+    "cursor", "earlier", "more", "reset",
+    "pane", "pane_detail", "input", "input_detail", "input_max_chars",
+)
+CHAT_MESSAGE_KEYS = ("role", "text", "timestamp", "tool", "truncated")
+CHAT_STATES = ("ok", "no-transcript", "gone", "unknown")
+CHAT_ROLES = ("user", "assistant", "tool")
+PANE_STATES = ("ok", "not-in-tmux", "gone", "unknown")
+PANE_INPUT_STATES = ("allowed", "login-required", "disabled")
+DIR_PIN_KEYS = ("path", "exists")
+DIRS_LIMIT_KEYS = ("prompt_max_bytes", "max_live", "live")
+# Whether `POST /api/new-session` would accept a first prompt right now.
+# "login-required": the dashboard login is not on (no passphrase set, or
+# login pending or switched off), so a prompt would be refused; the picker
+# shows why instead of a box that fails on submit.
+DIRS_PROMPT_STATES = ("available", "login-required")
+# Whether `POST /api/clone` would be attempted right now. "login-required"
+# as above; "no-git": there is no `git` where the dashboard runs; "off":
+# `new_session_clone = false` (the endpoint answers 503).
+DIRS_CLONE_STATES = ("available", "login-required", "no-git", "off")
 TUNNEL_PAYLOAD_KEYS = (
     "contract", "provider", "origin", "override", "config_default",
     "cloudflare_tunnel_name", "cloudflare_hostname",
@@ -794,8 +1062,19 @@ QR_PAYLOAD_KEYS = (
     "degraded",
 )
 
+TRAY_REQUEST_STATES = ("pending", "claimed", "withdrawn", "done")
+# What the app is served (`crr tray poll --json`) ...
+TRAY_POLL_REQUEST_KEYS = ("id", "argv", "cwd", "title", "created_at", "distro", "profile")
+# ... and what crr keeps beside it in tray_queue.json.
+TRAY_REQUEST_KEYS = TRAY_POLL_REQUEST_KEYS + ("state", "claimed_at", "result")
+TRAY_RESULT_KEYS = ("ok", "detail", "at")
+TRAY_QUEUE_KEYS = ("v", "requests")
+TRAY_HEARTBEAT_KEYS = ("v", "app_version", "pid", "at")
+TRAY_POLL_PAYLOAD_KEYS = ("contract", "poll_interval_seconds", "requests")
+
 CONFIG_PAYLOAD_KEYS = ("contract", "defaults_version", "keys", "degraded")
-CONFIG_KEY_FIELDS = ("value", "default", "origin", "type", "apply")
+CONFIG_KEY_FIELDS = ("value", "default", "origin", "type", "apply", "range")
+CONFIG_RANGE_FIELDS = ("min", "max", "zero_ok")
 # Where a value came from: the crr-owned overlay or a dashboard store
 # (override), the user's config.toml (configured), or the built-in (default).
 CONFIG_ORIGINS = ("default", "configured", "override")
@@ -921,6 +1200,23 @@ def validate_action_result(payload: Any) -> None:
     _require_type(payload["message"], str, "action result 'message'")
 
 
+def validate_folder_result(payload: Any) -> None:
+    """The result of /api/mkdir and /api/clone. `path` and `ok` cannot
+    disagree: a success names the folder it made, and a refusal names
+    none, so a client can never walk into a folder that was not created."""
+    payload = _require_mapping(payload, "folder result")
+    _require_exact_keys(payload, FOLDER_RESULT_KEYS, "folder result")
+    _require_contract(payload, FOLDER_RESULT_CONTRACT_VERSION, "folder result")
+    _require_type(payload["ok"], bool, "folder result 'ok'")
+    _require_type(payload["message"], str, "folder result 'message'")
+    if payload["ok"]:
+        _require_type(payload["path"], str, "folder result 'path'")
+        if not payload["path"].startswith("/"):
+            raise ContractError("folder result 'path' must be an absolute path")
+    elif payload["path"] is not None:
+        raise ContractError("folder result 'path' must be null when 'ok' is false")
+
+
 def validate_settings_payload(payload: Any) -> None:
     """`autokick` is NULLABLE on purpose: None means "never set, falls back
     to config", which is a different state from an explicit False. `degraded`
@@ -982,11 +1278,37 @@ def _config_value_type_name(value: Any, type_name: str) -> str:
     return type(value).__name__
 
 
+def _validate_config_range(fields: Mapping[str, Any], what: str) -> None:
+    """A numeric key declares a well-formed ``range`` that holds its own
+    ``value`` and ``default``; any other key declares none."""
+    type_name, rng = fields["type"], fields["range"]
+    if type_name not in ("int", "float"):
+        if rng is not None:
+            raise ContractError(f"{what} 'range' must be null for a {type_name} setting")
+        return
+    rng = _require_mapping(rng, f"{what} 'range'")
+    _require_exact_keys(rng, CONFIG_RANGE_FIELDS, f"{what} 'range'")
+    _require_type(rng["zero_ok"], bool, f"{what} 'range' 'zero_ok'")
+    for bound in ("min", "max"):
+        if not _config_value_matches(rng[bound], type_name):
+            raise ContractError(
+                f"{what} 'range' '{bound}' must be {type_name}, "
+                f"got {_config_value_type_name(rng[bound], type_name)}")
+    if not 0 < rng["min"] <= rng["max"]:
+        raise ContractError(
+            f"{what} 'range' must have 0 < min <= max, "
+            f"got min {rng['min']!r} and max {rng['max']!r}")
+    for field in ("value", "default"):
+        number = fields[field]
+        if not (rng["min"] <= number <= rng["max"] or (rng["zero_ok"] and number == 0)):
+            raise ContractError(f"{what} '{field}' {number!r} is outside its range")
+
+
 def validate_config_payload(payload: Any) -> None:
     """Raise ContractError unless ``payload`` is a valid `crr config
     --effective --json` body. Each key's ``value`` and ``default`` must have
     the key's declared ``type``, so a consumer can render the row from the
-    payload alone."""
+    payload alone; a numeric key's must also sit inside its ``range``."""
     payload = _require_mapping(payload, "config payload")
     _require_exact_keys(payload, CONFIG_PAYLOAD_KEYS, "config payload")
     _require_contract(payload, CONFIG_CONTRACT_VERSION, "config")
@@ -1006,6 +1328,7 @@ def validate_config_payload(payload: Any) -> None:
                 raise ContractError(
                     f"{what} '{field}' must be {expected}, "
                     f"got {_config_value_type_name(fields[field], fields['type'])}")
+        _validate_config_range(fields, what)
 
 
 def validate_service_payload(payload: Any) -> None:
@@ -1062,6 +1385,144 @@ def validate_machines_payload(payload: Any) -> None:
         _require_exact_keys(row, MACHINE_ROW_KEYS, "/api/machines row")
 
 
+def validate_dirs_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid /api/dirs body."""
+    payload = _require_mapping(payload, "/api/dirs payload")
+    _require_exact_keys(payload, DIRS_PAYLOAD_KEYS, "/api/dirs payload")
+    _require_contract(payload, DIRS_CONTRACT_VERSION, "/api/dirs")
+    _require_type(payload["path"], str, "/api/dirs 'path'")
+    if payload["parent"] is not None:
+        _require_type(payload["parent"], str, "/api/dirs 'parent'")
+    _require_type(payload["home"], str, "/api/dirs 'home'")
+    _require_type(payload["hidden"], bool, "/api/dirs 'hidden'")
+    _require_type(payload["truncated"], bool, "/api/dirs 'truncated'")
+    if payload["trusted"] is not None:
+        _require_type(payload["trusted"], bool, "/api/dirs 'trusted'")
+    _require_type(payload["entries"], list, "/api/dirs 'entries'")
+    for row in payload["entries"]:
+        row = _require_mapping(row, "/api/dirs entry")
+        _require_exact_keys(row, DIR_ENTRY_KEYS, "/api/dirs entry")
+        _require_type(row["name"], str, "/api/dirs entry 'name'")
+        _require_type(row["path"], str, "/api/dirs entry 'path'")
+    _require_type(payload["suggested"], list, "/api/dirs 'suggested'")
+    for item in payload["suggested"]:
+        _require_type(item, str, "/api/dirs 'suggested' item")
+    _require_type(payload["pinned"], list, "/api/dirs 'pinned'")
+    for row in payload["pinned"]:
+        row = _require_mapping(row, "/api/dirs pinned folder")
+        _require_exact_keys(row, DIR_PIN_KEYS, "/api/dirs pinned folder")
+        _require_type(row["path"], str, "/api/dirs pinned folder 'path'")
+        if row["exists"] is not None:
+            _require_type(row["exists"], bool, "/api/dirs pinned folder 'exists'")
+    _require_type(payload["pinned_degraded"], bool, "/api/dirs 'pinned_degraded'")
+    limits = _require_mapping(payload["limits"], "/api/dirs 'limits'")
+    _require_exact_keys(limits, DIRS_LIMIT_KEYS, "/api/dirs 'limits'")
+    _require_type(limits["prompt_max_bytes"], int, "/api/dirs 'limits.prompt_max_bytes'")
+    if limits["prompt_max_bytes"] < 1:
+        raise ContractError("/api/dirs 'limits.prompt_max_bytes' must be >= 1")
+    _require_type(limits["max_live"], int, "/api/dirs 'limits.max_live'")
+    if limits["max_live"] < 0:
+        raise ContractError("/api/dirs 'limits.max_live' must be >= 0")
+    if limits["live"] is not None:
+        _require_type(limits["live"], int, "/api/dirs 'limits.live'")
+        if limits["live"] < 0:
+            raise ContractError("/api/dirs 'limits.live' must be >= 0")
+    _require_enum(payload["prompt"], DIRS_PROMPT_STATES, "/api/dirs 'prompt'")
+    _require_enum(payload["clone"], DIRS_CLONE_STATES, "/api/dirs 'clone'")
+
+
+def _require_pid(value: Any, what: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ContractError(f"{what} must be a positive integer, got {value!r}")
+
+
+def _require_input_fields(payload: Mapping[str, Any], what: str) -> None:
+    """The typing-policy fields the pane and chat payloads share."""
+    _require_enum(payload["input"], PANE_INPUT_STATES, f"{what} 'input'")
+    _require_type(payload["input_detail"], str, f"{what} 'input_detail'")
+    # A refusal always says why; an allowed input has nothing to explain.
+    if (payload["input"] == "allowed") != (payload["input_detail"] == ""):
+        raise ContractError(f"{what} 'input_detail' must be empty exactly when input is allowed")
+    _require_pid(payload["input_max_chars"], f"{what} 'input_max_chars'")
+
+
+def validate_pane_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid /api/pane body."""
+    what = "/api/pane"
+    payload = _require_mapping(payload, f"{what} payload")
+    _require_exact_keys(payload, PANE_PAYLOAD_KEYS, f"{what} payload")
+    _require_contract(payload, PANE_CONTRACT_VERSION, what)
+    _require_pid(payload["pid"], f"{what} 'pid'")
+    for key in ("session_id", "tmux_session"):
+        if payload[key] is not None:
+            _require_type(payload[key], str, f"{what} '{key}'")
+    _require_enum(payload["state"], PANE_STATES, f"{what} 'state'")
+    _require_type(payload["detail"], str, f"{what} 'detail'")
+    _require_type(payload["text"], str, f"{what} 'text'")
+    _require_type(payload["truncated"], bool, f"{what} 'truncated'")
+    for key in ("cols", "rows"):
+        if payload[key] is not None:
+            _require_pid(payload[key], f"{what} '{key}'")
+    if payload["state"] != "ok":
+        # Only a confirmed-live pane has text, and every other state says why.
+        if payload["text"] or payload["truncated"]:
+            raise ContractError(f"{what} carries pane text in state {payload['state']!r}")
+        if not payload["detail"]:
+            raise ContractError(f"{what} state {payload['state']!r} needs a 'detail'")
+    _require_input_fields(payload, what)
+    _require_type(payload["keys"], list, f"{what} 'keys'")
+    for key in payload["keys"]:
+        _require_type(key, str, f"{what} 'keys' item")
+
+
+_CHAT_CURSOR_RE = re.compile(r"[0-9]{1,15}\.[0-9a-f]{16}")
+
+
+def validate_chat_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid /api/chat body."""
+    what = "/api/chat"
+    payload = _require_mapping(payload, f"{what} payload")
+    _require_exact_keys(payload, CHAT_PAYLOAD_KEYS, f"{what} payload")
+    _require_contract(payload, CHAT_CONTRACT_VERSION, what)
+    _require_pid(payload["pid"], f"{what} 'pid'")
+    if payload["session_id"] is not None:
+        _require_type(payload["session_id"], str, f"{what} 'session_id'")
+    _require_enum(payload["state"], CHAT_STATES, f"{what} 'state'")
+    _require_type(payload["detail"], str, f"{what} 'detail'")
+    _require_type(payload["messages"], list, f"{what} 'messages'")
+    for message in payload["messages"]:
+        message = _require_mapping(message, f"{what} message")
+        _require_exact_keys(message, CHAT_MESSAGE_KEYS, f"{what} message")
+        _require_enum(message["role"], CHAT_ROLES, f"{what} message 'role'")
+        for key in ("text", "timestamp", "tool"):
+            _require_type(message[key], str, f"{what} message '{key}'")
+        _require_type(message["truncated"], bool, f"{what} message 'truncated'")
+        # A tool marker names its tool; nothing else carries one.
+        if (message["role"] == "tool") != bool(message["tool"]):
+            raise ContractError(f"{what} message 'tool' must be set exactly for role 'tool'")
+    for key in ("cursor", "earlier"):
+        value = payload[key]
+        if value is not None and not (
+                isinstance(value, str) and _CHAT_CURSOR_RE.fullmatch(value)):
+            raise ContractError(f"{what} '{key}' must be a cursor or null, got {value!r}")
+    _require_type(payload["more"], bool, f"{what} 'more'")
+    _require_type(payload["reset"], bool, f"{what} 'reset'")
+    if payload["state"] != "ok":
+        # Only a transcript that was read has messages, and every other
+        # state says why.
+        if payload["messages"] or payload["more"] or payload["earlier"] is not None:
+            raise ContractError(f"{what} carries messages in state {payload['state']!r}")
+        if not payload["detail"]:
+            raise ContractError(f"{what} state {payload['state']!r} needs a 'detail'")
+    if payload["state"] == "unknown" and payload["reset"]:
+        raise ContractError(f"{what} must not reset the client on an unknown state")
+    _require_enum(payload["pane"], PANE_STATES, f"{what} 'pane'")
+    _require_type(payload["pane_detail"], str, f"{what} 'pane_detail'")
+    if (payload["pane"] == "ok") != (payload["pane_detail"] == ""):
+        raise ContractError(f"{what} 'pane_detail' must be empty exactly when pane is ok")
+    _require_input_fields(payload, what)
+
+
 # --------------------------------------------------------------------------
 # Holder hold flag (Windows side, see HOLDER_HOLD_STORE_VERSION).
 # --------------------------------------------------------------------------
@@ -1069,7 +1530,7 @@ def validate_machines_payload(payload: Any) -> None:
 def validate_holder_hold(record: Any) -> None:
     """Raise ContractError unless ``record`` is a valid v1 hold flag."""
     record = _require_mapping(record, "holder hold")
-    if record.get("v") != HOLDER_HOLD_STORE_VERSION:
+    if not exact_version(record.get("v"), HOLDER_HOLD_STORE_VERSION):
         raise ContractError(f"holder hold 'v' must be {HOLDER_HOLD_STORE_VERSION}")
     _require_enum(record.get("mode"), HOLDER_HOLD_MODES, "holder hold 'mode'")
     extra = {"pause": ("until",), "stop": (), "until-reboot": ("boot",)}[record["mode"]]
@@ -1078,3 +1539,156 @@ def validate_holder_hold(record: Any) -> None:
         _require_type(record[key], int, f"holder hold '{key}'")
         if isinstance(record[key], bool):
             raise ContractError(f"holder hold '{key}' must be int, got bool")
+
+
+# --------------------------------------------------------------------------
+# A recorded deliberate end (see SESSION_END_STORE_VERSION).
+# --------------------------------------------------------------------------
+
+def validate_session_end_record(record: Any) -> None:
+    """Raise ContractError unless ``record`` is a session-end record this
+    build can read. Which reasons count as deliberate is not decided here:
+    ``crr.core.session_end`` does that, when it writes and again when it
+    reads."""
+    record = _require_mapping(record, "session end")
+    _require_exact_keys(record, ("v", "session_id", "reason", "ended_at"), "session end")
+    version = record["v"]
+    if isinstance(version, bool) or not isinstance(version, int) \
+            or not 1 <= version <= SESSION_END_STORE_VERSION:
+        raise ContractError(
+            f"session end 'v' must be 1..{SESSION_END_STORE_VERSION}, got {version!r}")
+    if not valid_session_id(record["session_id"]):
+        raise ContractError("session end 'session_id' is not a session id")
+    if not isinstance(record["reason"], str) or not record["reason"]:
+        raise ContractError("session end 'reason' must be a non-empty string")
+    at = record["ended_at"]
+    if isinstance(at, bool) or not isinstance(at, (int, float)) \
+            or not math.isfinite(at) or at <= 0:
+        raise ContractError("session end 'ended_at' must be a positive, finite number")
+
+
+# --------------------------------------------------------------------------
+# Tab handoff to the Windows tray app (#161): the request queue, the app's
+# heartbeat, and the `crr tray poll --json` payload.
+# --------------------------------------------------------------------------
+
+_TRAY_REQUEST_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+# The app's own version string, as it reports it; bounded so a heartbeat
+# cannot grow the state dir.
+TRAY_APP_VERSION_MAX = 64
+
+
+def valid_tray_request_id(request_id: Any) -> bool:
+    """Is this a tray request id (32 lowercase hex digits)? `crr tray done
+    --id` checks it before looking anything up."""
+    return isinstance(request_id, str) and _TRAY_REQUEST_ID_RE.match(request_id) is not None
+
+
+def _require_epoch(value: Any, what: str) -> None:
+    """A time in epoch seconds: a finite int or float, never a bool."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractError(f"{what} must be a number, got {type(value).__name__}")
+    if not math.isfinite(value):
+        raise ContractError(f"{what} must be finite, got {value!r}")
+
+
+def _validate_tray_request_fields(request: Mapping[str, Any], what: str) -> None:
+    """The seven fields a stored request and a served one share."""
+    if not valid_tray_request_id(request["id"]):
+        raise ContractError(f"{what} 'id' must be 32 lowercase hex digits, got {request['id']!r}")
+    argv = request["argv"]
+    _require_type(argv, list, f"{what} 'argv'")
+    if not argv:
+        raise ContractError(f"{what} 'argv' must not be empty")
+    for arg in argv:
+        _require_type(arg, str, f"{what} 'argv' item")
+        if "\x00" in arg:
+            raise ContractError(f"{what} 'argv' item contains a NUL")
+    if argv[0] == "":
+        raise ContractError(f"{what} 'argv' must name a program")
+    _require_type(request["cwd"], (str, type(None)), f"{what} 'cwd'")
+    if request["cwd"] == "":
+        raise ContractError(f"{what} 'cwd' must be null, not empty, when there is none")
+    for field in ("title", "distro", "profile"):
+        _require_type(request[field], str, f"{what} '{field}'")
+    if request["distro"] == "":
+        raise ContractError(f"{what} 'distro' must name a distro")
+    _require_epoch(request["created_at"], f"{what} 'created_at'")
+
+
+def validate_tray_request(request: Any) -> None:
+    """Raise ContractError unless ``request`` is a valid stored tray request.
+
+    The state and its two companions are checked together, so a record can
+    never say two things at once: only a claimed or done request has a
+    ``claimed_at``, and only a done one has a ``result``.
+    """
+    request = _require_mapping(request, "tray request")
+    _require_exact_keys(request, TRAY_REQUEST_KEYS, "tray request")
+    _validate_tray_request_fields(request, "tray request")
+    state = request["state"]
+    _require_enum(state, TRAY_REQUEST_STATES, "tray request 'state'")
+    if state in ("claimed", "done"):
+        _require_epoch(request["claimed_at"], "tray request 'claimed_at'")
+    elif request["claimed_at"] is not None:
+        raise ContractError(f"tray request 'claimed_at' must be null while {state}")
+    if state != "done":
+        if request["result"] is not None:
+            raise ContractError(f"tray request 'result' must be null while {state}")
+        return
+    result = _require_mapping(request["result"], "tray request 'result'")
+    _require_exact_keys(result, TRAY_RESULT_KEYS, "tray request 'result'")
+    if result["ok"] is not None:
+        _require_type(result["ok"], bool, "tray request 'result' 'ok'")
+    _require_type(result["detail"], str, "tray request 'result' 'detail'")
+    _require_epoch(result["at"], "tray request 'result' 'at'")
+
+
+def validate_tray_queue(document: Any) -> None:
+    """Raise ContractError unless ``document`` is a valid tray_queue.json."""
+    document = _require_mapping(document, "tray queue")
+    _require_exact_keys(document, TRAY_QUEUE_KEYS, "tray queue")
+    if not exact_version(document["v"], TRAY_QUEUE_STORE_VERSION):
+        raise ContractError(
+            f"tray queue 'v' is {document['v']!r}, this build reads {TRAY_QUEUE_STORE_VERSION}")
+    _require_type(document["requests"], list, "tray queue 'requests'")
+    seen: set[str] = set()
+    for request in document["requests"]:
+        validate_tray_request(request)
+        if request["id"] in seen:
+            raise ContractError(f"tray queue holds id {request['id']} twice")
+        seen.add(request["id"])
+
+
+def validate_tray_heartbeat(document: Any) -> None:
+    """Raise ContractError unless ``document`` is a valid tray_heartbeat.json."""
+    document = _require_mapping(document, "tray heartbeat")
+    _require_exact_keys(document, TRAY_HEARTBEAT_KEYS, "tray heartbeat")
+    if not exact_version(document["v"], TRAY_HEARTBEAT_STORE_VERSION):
+        raise ContractError(
+            f"tray heartbeat 'v' is {document['v']!r}, "
+            f"this build reads {TRAY_HEARTBEAT_STORE_VERSION}")
+    _require_type(document["app_version"], str, "tray heartbeat 'app_version'")
+    if not 0 < len(document["app_version"]) <= TRAY_APP_VERSION_MAX:
+        raise ContractError(
+            f"tray heartbeat 'app_version' must be 1 to {TRAY_APP_VERSION_MAX} characters")
+    _require_type(document["pid"], int, "tray heartbeat 'pid'")
+    if document["pid"] <= 0:
+        raise ContractError("tray heartbeat 'pid' must be positive")
+    _require_epoch(document["at"], "tray heartbeat 'at'")
+
+
+def validate_tray_poll_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid `crr tray poll --json` body."""
+    payload = _require_mapping(payload, "tray poll payload")
+    _require_exact_keys(payload, TRAY_POLL_PAYLOAD_KEYS, "tray poll payload")
+    _require_contract(payload, TRAY_POLL_CONTRACT_VERSION, "tray poll")
+    interval = payload["poll_interval_seconds"]
+    _require_epoch(interval, "tray poll 'poll_interval_seconds'")
+    if interval <= 0:
+        raise ContractError("tray poll 'poll_interval_seconds' must be above 0")
+    _require_type(payload["requests"], list, "tray poll 'requests'")
+    for request in payload["requests"]:
+        request = _require_mapping(request, "tray poll request")
+        _require_exact_keys(request, TRAY_POLL_REQUEST_KEYS, "tray poll request")
+        _validate_tray_request_fields(request, "tray poll request")

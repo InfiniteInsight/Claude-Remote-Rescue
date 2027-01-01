@@ -107,6 +107,13 @@ allowlist above is what keeps strangers off it in the first place.
 - **argv lists, never shell strings**: every external command crr runs is an
   argv list. No user- or journal-derived value is ever interpolated into a
   shell command line.
+- **Nothing in a folder name is an instruction to tmux**: an argv list keeps
+  a value away from the shell, but tmux has parsing rules of its own. It
+  expands formats in a session's name and start directory (`#(command)` in
+  a format runs a command), and it ends a command at any word that ends in
+  `;`. crr escapes both (`#` as `##`, a final `;` as `\;`) wherever it
+  builds a `tmux new-session` command, so a folder called `#(curl ...)`
+  inside a repository you cloned is only ever a folder.
 - **DOM via `textContent` only**: untrusted fields (cwd, last-prompt,
   session ids) are written to the page with `textContent`, never `innerHTML`,
   so a crafted transcript line cannot inject script.
@@ -119,14 +126,338 @@ allowlist above is what keeps strangers off it in the first place.
   state, so a reboot-recycled pid can never cause an unrelated process to be
   signalled.
 
+## New session: what the folder picker adds
+
+The **+ New session** button (and `crr new`) is the one place the dashboard
+does more than act on sessions it already tracks. Inside the boundary above
+it adds the capabilities below, each limited to what the user running the
+dashboard service can already do in a shell:
+
+- **Listing directory names.** `GET /api/dirs?path=<absolute path>` returns
+  the names of the sub-directories of one folder. It returns no files, no
+  file contents, no sizes and no symlink targets, and a folder the service
+  user cannot read answers a plain `403` with no operating-system detail.
+  It is not confined to your home directory, because projects live in other
+  places (`/srv`, `/mnt/c/...`).
+- **Starting `claude` in a chosen folder.** `POST /api/new-session` takes
+  `cwd` and, optionally, `prompt`, and no other field. The command line is
+  fixed by crr (`claude --session-id <uuid> --remote-control <name>`, as an
+  argv list); the request cannot add flags or choose a program. The
+  Remote Control name is derived from the folder's last path component.
+  crr never passes a permission-skipping flag here.
+- **Giving that `claude` its first message.** `prompt` (and
+  `crr new DIR --prompt TEXT`) becomes the last argument of that command
+  line, so the session starts with it. What keeps it a message and nothing
+  else:
+  - **It needs the dashboard login.** A prompt is typing into a session.
+    The route accepts one only on a request the enabled login accepted
+    (a passphrase is set, login is on, and the request carries a valid
+    session cookie). With the login pending or switched off it answers
+    `403` and starts nothing; a start without a prompt is unaffected.
+    `crr new --prompt` in a shell on the host is not gated: you are
+    already that user.
+  - **It is one argument, never shell text.** It goes to tmux as one word
+    of an argv list and to `claude` through `"$@"`. Tests run a real tmux
+    and a stand-in `claude` and check that quotes, `$(...)`, backticks,
+    `;`, new lines, `#(...)` and 8000 bytes arrive as exactly one
+    unchanged argument and that nothing else runs.
+  - **It cannot be an option.** `claude [options] [prompt]` would read
+    `--dangerously-skip-permissions` or `--resume <id>` as a flag, so a
+    prompt whose first non-blank character is `-` is refused. crr does not
+    rely on `--` here, because it has not been verified against the real
+    `claude`.
+  - **It is bounded and plain.** At most `new_session_prompt_max_bytes`
+    (8000) bytes of UTF-8; control characters other than tab and new line
+    are refused, and so is text that is not valid UTF-8.
+  - **crr keeps no copy.** The prompt is not written to the journal, to a
+    log line or into the reply. It is still a command-line argument: other
+    local users can read it in the process list (`ps`) while that `claude`
+    runs, and Claude Code stores it in the conversation's transcript like
+    any message. Do not put a secret in it.
+
+- **A limit on how many.** Each start is a `claude` process, so one request
+  after another could exhaust the host. crr refuses a start while
+  `new_session_max_live` (8) sessions it started are still running, from
+  the dashboard and from `crr new` alike. It counts journal entries that
+  carry the mark crr wrote when it started them (`origin: "new-session"`)
+  and whose tmux session tmux itself lists as live; it never guesses from a
+  name. If tmux cannot say what is running, the start is refused. Sessions
+  you started in a terminal, adopted or revived are not counted and are
+  never refused by this. `0` removes the limit.
+- **Creating one folder.** `POST /api/mkdir` takes exactly `parent` and
+  `name` and makes that one directory, as a plain `mkdir` by the service
+  user (mode from its umask).
+  - `parent` must be an absolute path that is already a directory the
+    service user can enter. Nothing above the new folder is ever created,
+    and a parent crr cannot confirm is a refusal.
+  - `name` must be a single path component: no `/`, no NUL, not `.` or
+    `..`, at most 255 bytes, no control characters, no leading or trailing
+    space, and not starting with `-`. So the new folder can only be
+    directly inside `parent`; `..` and `a/b` are refused before the
+    filesystem is touched.
+  - Anything already at that path (a folder, a file, a symlink, even a
+    dangling one) is a refusal. Nothing is overwritten and no link is
+    followed.
+  - The reply says whether it worked, never the operating system's error
+    text.
+
+  Like the listing, it is not confined to your home directory, and it does
+  not need the dashboard login: with the login switched off, anyone who can
+  reach the dashboard can create empty folders wherever the service user
+  can write.
+- **Remembering pinned folders.** `POST /api/pins` takes exactly `op`
+  (`pin` or `unpin`) and `path`, one folder per request, and keeps an
+  ordered list of absolute paths in `pinned_folders.json` in crr's state
+  directory. `GET /api/dirs` returns the list as `pinned`.
+  - The only file it writes is that one, in crr's own state directory. A
+    pin is a remembered path: pinning creates, opens and changes nothing
+    at the path itself.
+  - `pin` refuses anything that is not an absolute path to a directory the
+    service user can enter, and stops at `new_session_pin_cap` (20) pins,
+    so the file cannot be grown without limit.
+  - A pinned folder that has since been deleted stays in the list, marked
+    as missing, until you unpin it. What the list reveals is therefore
+    whether each pinned path is a directory, which the listing above
+    already answers for any path.
+  - A file crr cannot read (damaged, or written by a later version) is
+    reported as unreadable and is never overwritten.
+- **Cloning a repository.** `POST /api/clone` takes `parent`, `url` and,
+  optionally, `name`, and runs one `git clone` of `url` into a new folder
+  inside `parent`. This is the only picker endpoint that makes the host
+  fetch from an address the request chooses, so it is the most restricted:
+  - **It needs the dashboard login to be on.** A request is accepted only
+    if it arrived with a valid session for a set passphrase. With the
+    login pending ("set a passphrase" not yet answered) or switched off,
+    the answer is `403` and nothing runs; the check is made on the request
+    and again on the stored login state. `new_session_clone = false`
+    removes the endpoint on its own (`503`).
+  - **Only three kinds of address are accepted:** `https://host/path`,
+    `ssh://[user@]host/path` and `user@host:path`, matched character by
+    character and passed on unchanged. Everything else is refused before
+    any process starts. That includes `ext::...` and any other
+    `transport::` form (which would run a program), `file://` and local
+    paths (which would read this machine's disk), `http://` and `git://`
+    (not encrypted), anything beginning with `-`, a host or user beginning
+    with `-` (an `ssh` option), a username or password inside the address
+    (git would store it in the clone), `%`, `?`, `#`, quotes, spaces, line
+    breaks, NUL and any non-ASCII character.
+  - **git is told the same thing twice more.** The command is an argv
+    list, never a shell line, with `--` before the address so nothing in
+    it can be an option. git's own protocol policy is pinned to https and
+    ssh (`protocol.allow=never` with only those two switched on, `ext` and
+    `file` named explicitly, and `GIT_ALLOW_PROTOCOL=https:ssh`, which
+    outranks any setting the service inherited), so a server cannot
+    redirect the clone to another transport either.
+  - **Only the repository asked for.** Submodules are not fetched
+    (`--no-recurse-submodules`). There is no field for a branch, a depth
+    or any other git option.
+  - **It cannot ask anyone anything.** stdin is closed, the process has no
+    terminal, `GIT_TERMINAL_PROMPT=0`, and askpass programs are switched
+    off, so a repository that needs a password, or an ssh host key that
+    is not yet known, fails at once instead of waiting or opening a dialog
+    on the host. Credentials the service user already has (an ssh agent,
+    a git credential helper) are used as they would be in a shell.
+  - **The destination is a new folder or nothing.** `name` follows the
+    new-folder rules above (default: the repository's own name), `parent`
+    must be an existing directory, and the folder is created first with a
+    plain `mkdir`, so a clone never lands in or over anything that exists.
+  - **Bounded.** One clone runs at a time. After
+    `new_session_clone_timeout_seconds` (90) git and everything it started
+    are killed. If a clone does not finish, the folder it created is
+    removed, and only that folder, and only if it is still the one crr
+    created.
+  - **git's output is not trusted.** Nothing git prints is passed through
+    except, on failure, the last `new_session_clone_error_chars` (300)
+    characters of its error output as one line with control and invisible
+    characters removed.
+
+  What this does not limit: which host is contacted (a logged-in user can
+  make the service fetch from any https or ssh host it can reach,
+  including ones on your private network), how much disk one clone uses
+  within the time limit, and what the repository contains. git runs with
+  the service user's own git configuration, so a `url.*.insteadOf` rewrite
+  or an ssh command you have configured applies here as it does in your
+  shell; crr's protocol policy still applies to the rewritten address.
+  A clone does not run code from the repository (no hooks are copied and
+  submodules are not fetched); a defect in git itself is outside what crr
+  can promise, so keep git up to date. The new folder is an untrusted
+  folder to Claude Code like any other (see below).
+
+All of these requests go through the Host allowlist and the dashboard login
+like every other route, and each POST needs the JSON content type. Folder and
+directory names, pinned paths, repository addresses and every message these
+endpoints return (git's error line included) reach the page through
+`textContent` only. What the page itself checks (the prompt's size, Start
+switched off at the session limit, no Clone button without the login) is a
+convenience for the person using it: each rule above is enforced by the
+server whatever a page sends.
+
+**Folder trust stays with Claude Code.** A project folder can carry its own
+Claude Code settings and hooks, which is why Claude Code asks before it
+trusts a new one. crr reads the trust record read-only to warn you, and
+never writes it and never answers the prompt, so starting a session from
+your phone cannot by itself make an untrusted folder trusted. That holds
+for a repository you have just cloned from the picker: it does not inherit
+trust from the folder it was cloned into.
+
+If you do not want this surface, set `new_session = false` in
+`config.toml` and restart the dashboard: `/api/dirs` then answers `404` and
+`/api/new-session`, `/api/mkdir`, `/api/pins` and `/api/clone` answer
+`503`. To keep New session and remove only cloning, set
+`new_session_clone = false`.
+
+## Terminal and Chat: what seeing and typing into a session adds
+
+Three endpoints let the dashboard show a tmux-held session and type into
+it. Two of them read; one writes. The write is the largest capability the
+dashboard has: it puts keystrokes into a running `claude`, which can run
+commands as you. It is the one place where reaching the dashboard is **not**
+enough.
+
+- **Reading the terminal.** `GET /api/pane?pid=N` returns the text
+  currently on the session's tmux pane plus the last
+  `session_pane_scrollback_lines` (200) of scrollback, capped at
+  `session_pane_max_chars`. Whatever is on that screen is in the answer,
+  including anything a command printed.
+- **Reading the conversation.** `GET /api/chat?pid=N` returns the prompts
+  you typed, Claude's replies, and a one-line marker for each tool call
+  (the tool's name and what it was asked to do, for example the command
+  line or the file path). Tool output, file contents being written, and
+  thinking are not returned. It reads the transcript Claude Code already
+  keeps under `~/.claude/projects`.
+- **Typing.** `POST /api/pane-input` types text into the session's pane
+  and/or presses one key from a fixed list (Enter, Escape, Tab, Shift-Tab,
+  the four arrows, Backspace, Ctrl-C).
+
+The two reads go through the Host allowlist and the dashboard login like
+every other route. That means on a dashboard you opened **without** a
+login, anyone who can reach it can read your sessions' terminals and
+conversations, which is more than the last-prompt line the cards already
+show. Set `session_view = false` if that is not what you want.
+
+**Typing requires the dashboard login.** `POST /api/pane-input` is refused
+unless a passphrase is set and the request carries that login's session
+cookie. "Continue without login" does not count, and neither does a
+dashboard whose setup choice has not been made: an open dashboard can
+look, and cannot type. The check is made twice, in the request handler
+(the request must have passed the cookie check) and again against the
+login store just before typing, and it is re-read on every request, so
+disabling the login turns typing off immediately. The passphrase, not the
+tailnet, is what stands between a device on your tailnet and a shell.
+
+What else limits the typing endpoint:
+
+- **The request cannot choose where the keys go.** It names a session by
+  the pid of its card and nothing else. The tmux target is the session
+  name crr itself wrote in its journal for that pid; it must be one crr
+  created for a conversation (`crr-<session id>`), and tmux must confirm
+  it is running, matched exactly (a name that merely starts the same is
+  not a match). If tmux cannot be asked, nothing is typed. The sign-in
+  pane (`crr-reauth`) and every tmux session crr did not create are out of
+  reach. The body may also carry the session id the page believes it is
+  typing into; a mismatch refuses the request, so a view left open cannot
+  type into a different conversation that later took the same slot.
+- **Text is typed, never interpreted.** It reaches tmux on standard input
+  as a paste buffer, not as command-line arguments, so no text can be read
+  as a tmux key name (`Enter`, `C-c`), a flag or a command. Control
+  characters other than newline and tab are refused, which includes ESC
+  and every terminal escape sequence. Text longer than
+  `session_input_max_chars` (10000) is refused.
+- **Keys are an allowlist.** The request gives a name from the fixed list;
+  crr sends its own mapped tmux key. tmux's own key syntax is not
+  accepted.
+- **Same CSRF posture as every POST**: Host allowlist, JSON content type,
+  no CORS headers.
+- **A log line per input.** Each accepted input writes one line to the
+  dashboard service's log (`crr logs --service web`): the time, the pid,
+  the first eight characters of the session id, and the length of the text
+  or the name of the key. The text itself is never logged.
+
+What this does not protect against: someone who knows the passphrase, or
+who holds a device that is already signed in, can type anything into a
+session, including approving a permission prompt or asking Claude to run a
+command. Treat the passphrase as you would a shell login. crr does not
+inspect or filter what is typed.
+
+**What the page does with what it reads.** A transcript and a terminal
+can contain anything, including text written to look like markup. The
+dashboard page shows both as plain text: every message, tool marker, pane
+line and server reason is written with `textContent`, so none of it can
+become an element, a link, a script or a style in your browser. The page
+offers the message box and the keys only while the server's last answer
+allowed typing, and shows the server's reason otherwise; that is for
+clarity, not protection. The checks that protect a session are the
+server's, above, and they run on every request whatever the page shows.
+
+To turn it off: `session_input = false` removes typing and keeps the two
+reads; `session_view = false` removes all three endpoints (the reads then
+answer `404` and the input `503`). Both apply on a dashboard restart.
+
+## The SessionEnd hook: one entry in a file that is yours (opt-in)
+
+Everything else crr writes is in its own state directory. `crr hooks
+--install` is the one exception (#170): it adds one entry to Claude Code's
+user settings file, `~/.claude/settings.json` (or
+`$CLAUDE_CONFIG_DIR/settings.json`), and it does so **only when you run that
+command**. Nothing else in crr writes that file, and nothing installs the
+hook implicitly: not the bootstrap, not the service installers, not the
+dashboard, which has no endpoint for it.
+
+What the entry is: a `SessionEnd` command hook, so Claude Code runs
+`<absolute path to crr> hook session-end --installed-by=crr-hooks/1` each time
+a session ends, as you, with the environment Claude Code has. The path is
+resolved and quoted at install time (the deployed copy when there is one),
+never looked up on `PATH` when the hook runs.
+
+How the file is handled:
+
+- It is rewritten only if it is strict JSON holding one object, with no key
+  given twice and no `NaN`/`Infinity`, and with `hooks` and
+  `hooks.SessionEnd` shaped as Claude Code documents. Anything else is
+  refused and left byte for byte as it was.
+- Only crr's own entry changes. It is recognised by the end of its command
+  (`hook session-end --installed-by=crr-hooks/<n>`); `--uninstall` removes
+  every handler ending that way and nothing that does not. Other tools'
+  hooks on the same event, and every other key, are carried over.
+- The entry is printed before anything is written. The write is atomic
+  (temp file, fsync, rename), keeps the file's permission bits (a settings
+  file can hold secrets in `env`), follows a symlink to the real file
+  instead of replacing the link, and is refused for a read-only file or one
+  that changed after crr read it. The first write keeps the original as
+  `settings.json.crr-backup`, with the same permissions, and never
+  overwrites it.
+
+What the hook command does with its input: it reads one JSON object on
+stdin, requires `hook_event_name` to be `SessionEnd`, a session id that is a
+UUID, and a reason from the documented list, and for `prompt_input_exit`
+writes one small file, `session_ends/<session id>.json`, in crr's state
+directory. It runs nothing, opens no network connection, prints nothing on
+stdout and exits 0 on any input. Anything it refuses is named (never
+echoed) in `session_end_hook.log` there, capped at
+`session_end_log_max_bytes`.
+
+What that adds to the boundary: any process running as you can already
+write crr's state directory, so it can already make crr close or reopen a
+session. A forged hook input can do one thing, which is make the watchdog
+leave one crashed conversation closed; it stays in Discoverable and can be
+adopted back. The hook cannot start, resume or type into anything.
+
+To turn it off: `crr hooks --uninstall`.
+
 ## What crr does *not* do
+
+- It does not write any file outside its own state directory and the
+  service definitions you install, with one exception you have to ask for:
+  the `SessionEnd` hook entry above.
 
 - It does not open any inbound port beyond the loopback dashboard.
 - It does not phone home, and has **zero runtime dependencies** (stdlib-only
   server, dependency-free shell shims) — the supply-chain surface is the
   Python standard library.
-- It does not read or transmit your conversation content anywhere; the
-  last-prompt line is rendered locally into your own dashboard only.
+- It does not send your conversation content to any third party. It does
+  serve it to whoever can use your own dashboard: the last-prompt line on
+  each card, and (unless `session_view = false`) a session's conversation
+  and terminal text, as described above.
 
 ## Reporting a vulnerability
 

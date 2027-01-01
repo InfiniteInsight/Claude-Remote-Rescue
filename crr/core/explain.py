@@ -120,13 +120,19 @@ def host_event_rank(line: str) -> int | None:
     return None
 
 
-def summarize(host_events: Sequence[str], prev_boot_errors: Sequence[str]) -> list[str]:
+def summarize(host_events: Sequence[str], prev_boot_errors: Sequence[str],
+              *, window_minutes: int | None = None) -> list[str]:
     """Return the matching plain-English death summaries, most severe first.
 
     Scans both the host-death events and the previous-boot error lines (an OOM
     can surface in either). Always returns at least one sentence: the explicit
     "looks clean" verdict when nothing matches. Order and uniqueness come for
     free from ``_SIGNATURES`` (declared severity-desc, distinct sentences).
+
+    ``window_minutes`` is how much of the boot's end the events were read from
+    (#176), when the source bounded its scan. It only changes how the restart
+    count is worded: starts before the window were never read, so the count
+    is the window's, not the boot's.
     """
     lines = [*host_events, *prev_boot_errors]
     # Restart markers are counted, not pattern-matched (see host_event_rank).
@@ -146,8 +152,10 @@ def summarize(host_events: Sequence[str], prev_boot_errors: Sequence[str]) -> li
     if starts > 1:
         # More than one start in the one boot being inspected is not "clean":
         # say how often the system manager started so a restart loop is visible.
+        span = (f"in the last {window_minutes} minutes of this one kernel boot"
+                if window_minutes else "within this one kernel boot")
         out.append(
-            f"The system manager (systemd) started {starts} times within this one "
-            "kernel boot. On WSL2 each distro restart does this while the VM keeps "
+            f"The system manager (systemd) started {starts} times {span}. "
+            "On WSL2 each distro restart does this while the VM keeps "
             "running, so repeated restarts do not show up as separate boots.")
     return out or [_CLEAN]

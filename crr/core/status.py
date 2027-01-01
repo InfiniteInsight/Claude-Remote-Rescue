@@ -1,4 +1,4 @@
-"""Status assembler — journal entries -> /api/sessions payload (contract v19).
+"""Status assembler — journal entries -> /api/sessions payload (contract v22).
 
 Pure core: takes already-scanned entries plus the BootIdentity and
 ProcessProbe ports, classifies each entry, and emits the versioned
@@ -26,6 +26,7 @@ from collections import Counter
 from typing import Any, Callable, Mapping, Sequence
 
 from crr.core import contracts
+from crr.core import power
 from crr.core import reachability as _reachability
 from crr.core import settings as _settings
 from crr.core.config import DEFAULTS
@@ -157,9 +158,14 @@ def assemble_sessions(
     # live_tmux_sessions; core does no I/O.
     attached_tmux_sessions: set[str] | None = None,
     reachability_by_sid: Mapping[str, tuple[str, str]] | None = None,
-    # (#159) Session ids a live claude names on its command line, resolved
-    # ONCE per poll by the caller. None means the caller didn't ask.
+    # (#159) Session ids a live claude is running, resolved ONCE per poll by
+    # the caller. None means the caller didn't ask.
     running_sids: set[str] | None = None,
+    # (#160) The ones among them Take over could stop: those a command line
+    # names. A conversation seen only in Claude Code's state file is running
+    # and is not in here. None means the caller didn't say, and every running
+    # conversation is then taken as stoppable, as before this existed.
+    stoppable_sids: set[str] | None = None,
     # (#48) pid -> claude process groups it owns, from the composition
     # root's single per-poll snapshot. None means the probe was not run or
     # could not answer: no conflict is claimed on absent evidence.
@@ -175,6 +181,9 @@ def assemble_sessions(
     auth_expires_in_seconds: int | None = None,
     auth_reauth_url: str | None = None,
     auth_source: str = "none",
+    auth_reauth_state: str = "none",
+    keep_awake: Mapping[str, Any] | None = None,
+    claude_versions: Mapping[int, str] | None = None,
 ) -> dict[str, Any]:
     """Build the /api/sessions payload for ``entries``.
 
@@ -236,9 +245,25 @@ def assemble_sessions(
     only it can populate ``auth_expires_in_seconds`` or justify an
     ``"expiring"`` warning. A ``"cli_probe"`` answer is a bare
     signed-in-or-not, and the page must not dress it up as a countdown.
+
+    ``auth_reauth_state`` (v20) is where the dashboard's own reauth flow
+    stands (``contracts.REAUTH_STATES``). Only ``crr web`` runs one, so
+    every other caller keeps the default.
+
+    ``claude_versions`` (v22) maps a journaled pid to the Claude Code
+    version its running claude reports (the caller reads Claude Code's state
+    files and matches them to live processes). Keyed by pid, not session id:
+    two entries can journal one id, and only the one running it has a
+    version. No entry is "could not tell" and the card says null.
+
+    ``keep_awake`` (v21) is whether crr holds the machine awake
+    (``power.keep_awake_view``). Reading that takes the keep-awake loop's
+    state file, so a caller that passes nothing gets the honest "unknown",
+    never "not holding".
     """
     autokick_session_overrides = autokick_session_overrides or {}
     reachability_by_sid = reachability_by_sid or {}
+    claude_versions = claude_versions or {}
     sessions = [e for e in entries if e.get("claude") is not None]
     sid_counts = Counter(e["claude"]["session_id"] for e in sessions)
 
@@ -324,8 +349,8 @@ def assemble_sessions(
                 "adopted": adopted,
                 # (#159) The sweep's own test, so the card can't disagree with
                 # what the watchdog does: crashed, crr's tmux session isn't
-                # up, and a process names this conversation. Unknown tmux
-                # state claims nothing, and the sweep skips that pass too.
+                # up, and a live claude is running this conversation. Unknown
+                # tmux state claims nothing, and the sweep skips that pass too.
                 "running_elsewhere": bool(
                     state == CRASHED
                     and running_sids
@@ -336,14 +361,21 @@ def assemble_sessions(
                 "can_take_over": False,  # needs every card's state, set below
                 "skip_permissions": entry["claude"].get("skip_permissions", False),
                 "revive_strikes": entry["revive_strikes"],
+                "claude_version": claude_versions.get(entry["pid"]),
             }
         )
 
     # (#158) Take over refuses a sid crr itself runs, so a live, ghost or parked
     # sibling withdraws the offer. The warning stands: Reopen is still a copy.
+    # (#160) And it cannot find a process whose command line names no
+    # conversation, so one known only from its state file isn't offered either.
     owned_sids = {card["session_id"] for card in cards if card["state"] != CRASHED}
     for card in cards:
-        card["can_take_over"] = card["running_elsewhere"] and card["session_id"] not in owned_sids
+        card["can_take_over"] = (
+            card["running_elsewhere"]
+            and card["session_id"] not in owned_sids
+            and (stoppable_sids is None or card["session_id"] in stoppable_sids)
+        )
     return {
         "contract": contracts.SESSIONS_CONTRACT_VERSION,
         "sessions": cards,
@@ -351,4 +383,6 @@ def assemble_sessions(
         "auth_expires_in_seconds": auth_expires_in_seconds,
         "auth_reauth_url": auth_reauth_url,
         "auth_source": auth_source,
+        "auth_reauth_state": auth_reauth_state,
+        "keep_awake": dict(keep_awake) if keep_awake is not None else power.keep_awake_unchecked(),
     }

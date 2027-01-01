@@ -5,6 +5,8 @@ testable without a platform. `withheld` exists because "crr is not holding
 anything" is useless to a user without the reason.
 """
 
+import pytest
+
 from crr.core.power import (Decision, POWER_SNAPSHOT_VERSION, Report,
                             UNREADABLE, decide, interpret, snapshot, unmet)
 
@@ -222,6 +224,17 @@ def test_interpret_rejects_a_wrong_snapshot_version():
     # from the constant so the next bump cannot re-break it.)
     data = snapshot(frozenset({"sleep"}), "crr: 1 Claude session live", 4242, 1000.0, want=frozenset({"sleep"}))
     data["v"] = POWER_SNAPSHOT_VERSION + 1
+    r = interpret(data, now=1005.0, pid_alive=True, max_age_seconds=90)
+    assert r.unknown is not None
+    assert "version" in r.unknown
+
+
+@pytest.mark.parametrize("version", [float(POWER_SNAPSHOT_VERSION), str(POWER_SNAPSHOT_VERSION), True])
+def test_interpret_rejects_a_version_that_is_not_the_integer(version):
+    # `2.0 == 2` in Python: a bare `!=` trusted a float where a version
+    # number belongs. Same strictness as every other store (`exact_version`).
+    data = snapshot(frozenset({"sleep"}), "crr: 1 Claude session live", 4242, 1000.0, want=frozenset({"sleep"}))
+    data["v"] = version
     r = interpret(data, now=1005.0, pid_alive=True, max_age_seconds=90)
     assert r.unknown is not None
     assert "version" in r.unknown
@@ -517,3 +530,53 @@ def test_interpret_strips_control_characters_from_want_items():
         assert "\n" not in item and "\x1b" not in item and "\r" not in item
     assert r.unknown is not None        # wanted something, obtained nothing
     assert "\n" not in r.unknown and "\x1b" not in r.unknown
+
+
+# --- the dashboard's keep-awake view (sessions contract v21) ---------------
+
+def test_keep_awake_view_of_a_hold_names_what_is_held_and_why():
+    from crr.core.power import keep_awake_view
+    report = Report(frozenset({"sleep"}), "crr: 2 Claude sessions live", None,
+                    want=frozenset({"sleep"}))
+    assert keep_awake_view(report, "unused", "no reason recorded") == {
+        "state": "holding", "held": ["sleep"], "missing": [],
+        "reason": "crr: 2 Claude sessions live"}
+
+
+def test_keep_awake_view_of_a_partial_hold_names_what_is_missing():
+    from crr.core.power import keep_awake_view
+    report = Report(frozenset({"shutdown"}), "r", None,
+                    want=frozenset({"sleep", "shutdown"}))
+    view = keep_awake_view(report, "unused", "no reason recorded")
+    assert view["state"] == "holding"
+    assert view["held"] == ["shutdown"] and view["missing"] == ["sleep"]
+
+
+def test_keep_awake_view_of_a_hold_with_no_recorded_reason_uses_the_fallback():
+    from crr.core.power import keep_awake_view
+    report = Report(frozenset({"sleep"}), None, None, want=frozenset({"sleep"}))
+    assert keep_awake_view(report, "unused", "no reason recorded")["reason"] == "no reason recorded"
+
+
+def test_keep_awake_view_of_nothing_held_carries_the_why_not():
+    from crr.core.power import keep_awake_view
+    report = Report(frozenset(), "no keep-awake loop has reported", None, never_reported=True)
+    assert keep_awake_view(report, "power_block is off", "no reason recorded") == {
+        "state": "not_holding", "held": [], "missing": [], "reason": "power_block is off"}
+
+
+def test_keep_awake_view_of_an_untrustworthy_report_is_unknown_never_not_holding():
+    from crr.core.power import keep_awake_view
+    report = Report(frozenset(), None, "the keep-awake loop that wrote this is gone")
+    assert keep_awake_view(report, "power_block is off", "no reason recorded") == {
+        "state": "unknown", "held": [], "missing": [],
+        "reason": "the keep-awake loop that wrote this is gone"}
+
+
+def test_the_unchecked_view_is_a_valid_unknown():
+    from crr.core import contracts, power
+    view = power.keep_awake_unchecked()
+    assert view["state"] == "unknown" and view["reason"]
+    contracts.validate_keep_awake(view)
+    view["held"].append("sleep")            # a fresh copy each time
+    assert power.keep_awake_unchecked()["held"] == []

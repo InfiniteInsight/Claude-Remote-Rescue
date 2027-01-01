@@ -1,6 +1,6 @@
 """cwd provenance for discovered sessions (#34 — audit run-3 P3).
 
-`cli._discoverable_rows` did:
+Discovery's row enrichment (now `cli._enrich_discoverable`) did:
 
     cwd = transcript_source.read_cwd(sid) or t["cwd"]
 
@@ -67,8 +67,7 @@ def test_a_transcript_that_carries_its_own_cwd_is_verified(tmp_path, monkeypatch
     # the transcript's own records carry the truth.
     _write_transcript(tmp_path, SID, "-home-u-Claude-Remote-Rescue", [_turn(str(real))])
     monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: tmp_path))
-    rows, _problems = cli._discoverable_rows(JournalStore(tmp_path))
-    row = next(r for r in rows if r["session_id"] == SID)
+    row = cli._discoverable_row(JournalStore(tmp_path), SID)
     assert row["cwd"] == str(real)
     assert row["cwd_source"] == "verified"
 
@@ -78,8 +77,7 @@ def test_a_transcript_with_no_cwd_falls_back_and_says_so(tmp_path, monkeypatch):
     # decode is all there is. It must be LABELLED, not passed off as fact.
     _write_transcript(tmp_path, SID, "-home-u-Claude-Remote-Rescue", [_turn()])
     monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: tmp_path))
-    rows, _problems = cli._discoverable_rows(JournalStore(tmp_path))
-    row = next(r for r in rows if r["session_id"] == SID)
+    row = cli._discoverable_row(JournalStore(tmp_path), SID)
     assert row["cwd"] == "/home/u/Claude/Remote/Rescue"
     assert row["cwd_source"] == "decoded"
 

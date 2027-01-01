@@ -22,6 +22,10 @@
     padding: 12px 16px; border-bottom: 1px solid #262b36;
     display: flex; align-items: baseline; gap: 12px; position: sticky; top: 0;
     background: #0f1115;
+    /* Wraps: with the login badge showing, a phone-width header has no room
+       for the buttons on one line, and an unwrapped row pushed them off the
+       right edge where they could not be tapped. */
+    flex-wrap: wrap; row-gap: 8px;
   }
   header h1 { font-size: 16px; margin: 0; font-weight: 600; }
   header .meta { color: #8a93a2; font-size: 12px; }
@@ -76,7 +80,9 @@
   }
   #key-less:hover { color: #cdd3dd; }
 
-  #controls { display: flex; gap: 16px; padding: 0 16px 8px; font-size: 12px; color: #8a93a2; align-items: center; }
+  /* Wraps: with a count on every Show option the three selects no longer
+     fit one line at phone width. */
+  #controls { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 0 16px 8px; font-size: 12px; color: #8a93a2; align-items: center; }
   #controls select {
     font: inherit; font-size: 12px; margin-left: 4px; padding: 3px 6px; border-radius: 6px;
     background: #1c222c; color: #cdd3dd; border: 1px solid #2f3745;
@@ -162,6 +168,16 @@
     margin-left: 8px; background: transparent; color: #6b7280;
     border: 1px dashed #2f3745; text-transform: none; letter-spacing: 0;
   }
+  /* Keep-awake badge (header bar, sessions v21): is crr holding this
+     machine awake. Quiet on purpose — it answers a question, it is not an
+     alarm — and it borrows the card badges' shape so the long-press
+     explanation works the same way. "unknown" is the dashed gap, never drawn
+     as "off"; a partial hold is amber, never the green of a complete one. */
+  .badge.awake-badge { margin-left: 0; text-transform: none; letter-spacing: 0; cursor: help; }
+  .awake-holding { background: #123a22; color: #46c26a; }
+  .awake-partial { background: #3a2f12; color: #e0a53b; }
+  .awake-not-holding { background: #1c222c; color: #8a93a2; }
+  .awake-unknown { background: transparent; color: #6b7280; border: 1px dashed #2f3745; }
   /* Auth expiry badge (header bar). This page is dark-only (color-scheme:
      dark, no @media(prefers-color-scheme) elsewhere), so it uses the brief's
      dark-mode palette as the single rule set rather than pairing a
@@ -170,7 +186,8 @@
   .auth-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 4px; font-size: 0.85em; }
   .auth-expiring { background: #92400e; color: #fbbf24; }
   .auth-expired { background: #991b1b; color: #fca5a5; }
-  .auth-reauth { background: #78350f; color: #fbbf24; }
+  /* Pressing it anywhere reopens the sign-in step (#95). */
+  .auth-reauth { background: #78350f; color: #fbbf24; cursor: pointer; }
   /* "Could not tell" — deliberately NOT red. It is not a confirmed
      expiry, and dressing it as one would be the mirror of the bug this
      state exists to fix (drawing it as nothing at all). Muted, present,
@@ -203,6 +220,9 @@
     display: inline-block; font-family: ui-monospace, monospace; font-size: 11px;
     color: #9fb0f5; background: #1a2030; padding: 1px 8px; border-radius: 999px;
   }
+  /* The Claude Code version a session runs: plain monospace, quieter than
+     the model chip beside it. */
+  .ccver { font-family: ui-monospace, monospace; font-size: 11px; color: #aeb6c2; }
   .prompt { margin-top: 6px; color: #cdd3dd; font-size: 13px; }
   /* claude's preceding reply: dimmer than the user's prompt, so the card
      still reads "what I asked" first at a glance. */
@@ -273,7 +293,7 @@
     background: #161a22; font-size: 12px;
   }
   #diag-panel h3 { margin: 8px 0 4px; font-size: 12px; color: #8a93a2; font-weight: 600; }
-  #diag-panel .ev, #disc-list .ev, #recall-panel .ev {
+  #diag-panel .ev, #disc-list .ev, #recall-panel .ev, #ns-list .ev {
     font-family: ui-monospace, monospace; color: #cdd3dd; margin: 3px 0; word-break: break-word;
   }
   #adddev-box {
@@ -407,6 +427,267 @@
   .dup-members { margin: 6px 0 0 16px; border-left: 2px solid #1e232c; padding-left: 10px; }
   .dup-member { display: flex; align-items: center; gap: 10px; padding: 3px 0; }
   #diag-panel .verdict { color: #f0d886; margin: 6px 0; line-height: 1.4; border-left: 3px solid #6b5d2f; padding-left: 8px; }
+  /* New session: the folder picker (crr.core.new_session). Its own ids —
+     the two older modals share #disc-box, which is why neither can be
+     restyled alone. */
+  .new-btn {
+    margin-left: auto; align-self: center; flex-shrink: 0; white-space: nowrap;
+    font: inherit; font-size: 13px; line-height: 1; padding: 6px 10px;
+    border-radius: 6px; border: 1px solid #2c5a3a; background: #14301f;
+    color: #7fe0a0; cursor: pointer;
+  }
+  .new-btn:hover { background: #1a3d28; }
+  /* The gear used to own the push-right margin; the New button sits before
+     it now and carries it, so the two stay together at the far right. */
+  .new-btn + .icon-btn { margin-left: 0; }
+  #ns-modal {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 100;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  #ns-modal.open { display: flex; }
+  #ns-box {
+    background: #12161d; border: 1px solid #2f3745; border-radius: 12px;
+    width: min(760px, 100%); max-height: min(85vh, 900px); display: flex; flex-direction: column;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+    /* On a short screen the rows around the listing can be taller than the
+       box: the box scrolls then, so Start is always reachable. */
+    overflow-y: auto; overscroll-behavior: contain;
+  }
+  #ns-box > * { flex-shrink: 0; }
+  /* The title (with Close) and the foot (with Start) stay in view while the
+     rows between them scroll. */
+  #ns-head, #ns-foot { position: sticky; z-index: 1; background: #12161d; }
+  #ns-head { top: 0; padding: 12px 16px; border-bottom: 1px solid #262b36; display: flex; gap: 10px; align-items: center; }
+  #ns-head h2 { font-size: 14px; margin: 0; font-weight: 600; flex: 1; }
+  #ns-close { font-size: 16px; line-height: 1; padding: 4px 10px; }
+  #ns-note { padding: 8px 16px 0; margin: 0; }
+  #ns-recent, #ns-pins { padding: 8px 16px 0; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  #ns-recent .tools-label, #ns-pins .tools-label { font-size: 12px; color: #6b7280; margin-right: 2px; }
+  .ns-chip {
+    font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px;
+    border: 1px solid #2f3745; background: #1c222c; color: #cdd3dd; cursor: pointer;
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  /* A pinned folder and its unpin cross stay together when the row wraps. */
+  .ns-pin-group { display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%; }
+  #ns-pins .ns-chip { border-color: #3a4a78; }
+  .ns-pin-missing { color: #8a93a2; border-style: dashed; cursor: default; text-decoration: line-through; }
+  .ns-unpin { padding: 2px 8px; border-radius: 999px; line-height: 1.2; font-size: 14px; }
+  #ns-pins-note { padding: 8px 16px 0; color: #e0a53b; font-size: 12px; line-height: 1.4; }
+  #ns-pathbar { padding: 10px 16px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #ns-path {
+    flex: 1 1 200px; min-width: 0; font: inherit; font-family: ui-monospace, monospace; font-size: 13px;
+    padding: 6px 10px; border-radius: 6px; border: 1px solid #2f3745; background: #1c222c; color: #cdd3dd;
+  }
+  #ns-pin[aria-pressed="true"] { color: #e0c46b; border-color: #5a4d2c; }
+  #ns-error { padding: 8px 16px 0; margin: 0; color: #f08b8b; font-size: 12px; overflow-wrap: anywhere; }
+  #ns-warn { padding: 8px 16px 0; margin: 0; color: #e0a53b; font-size: 12px; line-height: 1.4; }
+  #ns-list { overflow-y: auto; padding: 6px 16px; flex: 1; min-height: 120px; }
+  #ns-list .ev { font-size: 12px; color: #8a93a2; padding: 8px 4px; }
+  .ns-row {
+    display: block; width: 100%; text-align: left; font: inherit;
+    font-family: ui-monospace, monospace; font-size: 13px; padding: 9px 4px;
+    border: none; border-bottom: 1px solid #1e232c; border-radius: 0;
+    background: none; color: #cdd3dd; cursor: pointer; word-break: break-all;
+  }
+  .ns-row:last-child { border-bottom: none; }
+  .ns-row:hover { background: #171c25; }
+  .ns-row::before { content: "\25B8  "; color: #6b7280; }
+  /* New folder and Clone: two buttons that open a one-line form, so the
+     listing keeps its room on a phone until one of them is wanted. */
+  #ns-tools {
+    padding: 8px 16px 0; border-top: 1px solid #262b36; display: flex; gap: 8px;
+    align-items: center; flex-wrap: wrap;
+  }
+  #ns-tools button[aria-expanded="true"] { background: #232b37; border-color: #3a4558; }
+  #ns-clone-why { flex: 1 1 180px; min-width: 0; font-size: 12px; color: #8a93a2; line-height: 1.4; }
+  #ns-mkdir, #ns-clone { padding: 8px 16px 0; }
+  .ns-where {
+    font-size: 12px; color: #8a93a2; margin-bottom: 6px; overflow-wrap: anywhere;
+    font-family: ui-monospace, monospace;
+  }
+  .ns-formrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .ns-field {
+    flex: 1 1 160px; min-width: 0; font: inherit; font-family: ui-monospace, monospace; font-size: 13px;
+    padding: 6px 10px; border-radius: 6px; border: 1px solid #2f3745; background: #1c222c; color: #cdd3dd;
+  }
+  .ns-field:disabled { opacity: .6; }
+  #ns-clone-url { flex: 2 1 240px; }
+  #ns-mkdir-msg { margin-top: 6px; color: #f08b8b; font-size: 12px; overflow-wrap: anywhere; }
+  #ns-clone-status {
+    margin: 8px 16px 0; padding: 8px 10px; border-radius: 6px; border: 1px solid #2f3745;
+    font-size: 12px; line-height: 1.4; color: #cdd3dd; display: flex; gap: 8px; align-items: center;
+  }
+  #ns-clone-status-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  #ns-clone-status.err { color: #f08b8b; border-color: #5a2c2c; }
+  #ns-clone-status.ok { color: #7fe0a0; border-color: #2c5a3a; }
+  #ns-clone-status.busy { color: #e0a53b; border-color: #5a4d2c; }
+  /* The progress mark for a clone: it can run for a minute and a half and
+     there is nothing to count, so it only shows that the page is waiting. */
+  #ns-clone-status.busy::before {
+    content: ""; flex: none; width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid #5a4d2c; border-top-color: #e0a53b; animation: ns-spin 0.9s linear infinite;
+  }
+  @keyframes ns-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { #ns-clone-status.busy::before { animation: none; } }
+  #ns-clone-dismiss { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
+  #ns-prompt-wrap { padding: 8px 16px 0; }
+  #ns-prompt-wrap label { display: block; font-size: 12px; color: #8a93a2; margin-bottom: 4px; }
+  #ns-prompt {
+    display: block; width: 100%; box-sizing: border-box; font: inherit; font-size: 14px;
+    padding: 8px 10px; border-radius: 6px; border: 1px solid #2f3745; background: #1c222c;
+    color: #e6e6e6; resize: vertical; min-height: 44px; max-height: 30vh;
+  }
+  #ns-prompt-count { margin-top: 4px; font-size: 12px; color: #8a93a2; text-align: right; }
+  #ns-prompt-count.over { color: #f08b8b; }
+  #ns-prompt-gate {
+    padding: 8px 16px 0; color: #e0a53b; font-size: 12px; line-height: 1.4;
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  }
+  #ns-prompt-gate-text { flex: 1 1 220px; min-width: 0; }
+  #ns-limit {
+    padding: 8px 16px 0; font-size: 12px; color: #8a93a2; line-height: 1.4;
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+  #ns-limit.full { color: #e0a53b; }
+  #ns-limit-text { flex: 1 1 200px; min-width: 0; }
+  #ns-foot {
+    bottom: 0; padding: 10px 16px; margin-top: 10px; border-top: 1px solid #262b36; display: flex; gap: 10px;
+    align-items: center; flex-wrap: wrap; font-size: 12px; color: #8a93a2;
+  }
+  #ns-foot label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+  #ns-count { flex: 1; min-width: 0; }
+  #ns-start {
+    font-size: 13px; padding: 8px 14px; border: 1px solid #2c5a3a;
+    background: #14301f; color: #7fe0a0; font-weight: 600;
+  }
+  #ns-start:hover { background: #1a3d28; }
+  @media (max-width: 640px) {
+    #ns-modal { padding: 8px; }
+    #ns-box { max-height: 100%; }
+    /* Below 16px, iOS zooms the page when a field takes focus. */
+    #ns-prompt, .ns-field { font-size: 16px; }
+  }
+  /* Session view: one session's Chat and Terminal (crr.core.chat /
+     crr.core.pane). Its own ids, like the folder picker. A centred box on a
+     desktop; the whole screen on a phone, where every row counts. */
+  #sv-modal {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 100;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  #sv-modal.open { display: flex; }
+  #sv-box {
+    background: #12161d; border: 1px solid #2f3745; border-radius: 12px;
+    width: min(900px, 100%); height: min(92vh, 1000px); display: flex; flex-direction: column;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.6); overflow: hidden;
+  }
+  #sv-head { padding: 10px 16px; border-bottom: 1px solid #262b36; display: flex; gap: 10px; align-items: center; }
+  #sv-heading { flex: 1; min-width: 0; }
+  #sv-title { font-size: 14px; margin: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #sv-sub { font-family: ui-monospace, monospace; font-size: 11px; color: #8a93a2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #sv-close { font-size: 16px; line-height: 1; padding: 4px 10px; }
+  #sv-tabs { display: flex; gap: 4px; padding: 6px 16px 0; border-bottom: 1px solid #262b36; }
+  #sv-tabs button {
+    border: none; border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0;
+    background: none; font-size: 13px; padding: 8px 14px; color: #8a93a2;
+  }
+  #sv-tabs button[aria-selected="true"] { color: #e6e6e6; border-bottom-color: #9fb0f5; }
+  #sv-status { padding: 8px 16px 0; font-size: 12px; color: #8a93a2; }
+  /* overscroll-behavior: reaching the end of the conversation must not
+     start scrolling the card list behind the view. */
+  #sv-chat { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 16px; overscroll-behavior: contain; }
+  #sv-earlier { display: block; margin: 0 auto 10px; }
+  #sv-start { text-align: center; font-size: 11px; color: #6b7280; margin: 0 0 10px; }
+  #sv-chat-list { display: flex; flex-direction: column; gap: 8px; }
+  .sv-msg {
+    max-width: 88%; padding: 8px 12px; border-radius: 12px; font-size: 14px;
+    line-height: 1.45; overflow-wrap: anywhere; min-width: 0;
+  }
+  .sv-user { align-self: flex-end; background: #1b2c4a; border-bottom-right-radius: 4px; }
+  .sv-assistant { align-self: flex-start; background: #1c222c; border-bottom-left-radius: 4px; }
+  .sv-tool {
+    align-self: flex-start; max-width: 100%; padding: 3px 10px; border-radius: 6px;
+    border: 1px dashed #2f3745; color: #8a93a2;
+    font-family: ui-monospace, monospace; font-size: 12px;
+  }
+  .sv-tool-name { color: #aeb6c2; }
+  .sv-tool-what::before { content: " \00b7  "; color: #6b7280; }
+  .sv-meta { font-size: 11px; color: #6b7280; margin-bottom: 2px; }
+  .sv-user .sv-meta { color: #7f93b8; }
+  .sv-text { white-space: pre-wrap; }
+  .sv-code {
+    margin: 6px 0; padding: 8px 10px; background: #0b0d11; border-radius: 6px;
+    font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.4;
+    white-space: pre; overflow-x: auto; max-width: 100%;
+  }
+  .sv-cut { margin-top: 4px; font-size: 11px; color: #e0a53b; }
+  #sv-newer { align-self: center; margin: 6px 0 0; color: #9fb0f5; }
+  #sv-term { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #sv-term-note { padding: 6px 16px; font-size: 11px; color: #8a93a2; font-family: ui-monospace, monospace; }
+  /* Scrolls both ways: a pane is as wide as its terminal, and wrapping its
+     lines would break every box and table a TUI draws. */
+  #sv-pane {
+    flex: 1; min-height: 0; margin: 0; padding: 10px 12px; overflow: auto;
+    overscroll-behavior: contain; background: #0b0d11; color: #d5dbe5; white-space: pre;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px; line-height: 1.35;
+  }
+  /* Nothing read (a session outside tmux, or a blank screen): say so,
+     rather than show an unexplained black box. The text is the page's own. */
+  #sv-pane:empty::before { content: "No terminal text to show."; color: #6b7280; font-family: system-ui, -apple-system, sans-serif; }
+  #sv-error { padding: 8px 16px 0; color: #f08b8b; font-size: 12px; }
+  #sv-sent { padding: 8px 16px 0; color: #7fe0a0; font-size: 12px; }
+  #sv-gate {
+    padding: 10px 16px; border-top: 1px solid #262b36; color: #e0a53b; font-size: 13px;
+    line-height: 1.4; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  }
+  #sv-gate-text { flex: 1 1 220px; min-width: 0; }
+  #sv-compose { padding: 10px 16px; border-top: 1px solid #262b36; display: flex; gap: 8px; align-items: flex-end; }
+  #sv-text, #sv-line {
+    flex: 1; min-width: 0; font: inherit; font-size: 14px; padding: 8px 10px;
+    border-radius: 6px; border: 1px solid #2f3745; background: #1c222c; color: #e6e6e6;
+  }
+  #sv-text { resize: vertical; min-height: 44px; max-height: 40vh; }
+  #sv-line { font-family: ui-monospace, monospace; font-size: 13px; }
+  #sv-send { font-size: 13px; padding: 10px 16px; border: 1px solid #2c5a3a; background: #14301f; color: #7fe0a0; font-weight: 600; }
+  #sv-send:hover { background: #1a3d28; }
+  #sv-termbar { padding: 10px 16px; border-top: 1px solid #262b36; }
+  #sv-linebar { display: flex; gap: 8px; align-items: center; }
+  #sv-keys { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  #sv-keys button { padding: 8px 10px; font-family: ui-monospace, monospace; }
+  .sv-open { color: #9fb0f5; }
+  @media (max-width: 640px) {
+    #sv-modal { padding: 0; }
+    #sv-box { width: 100%; height: 100%; border: none; border-radius: 0; }
+    /* Below 16px, iOS zooms the page when a field takes focus. */
+    #sv-text, #sv-line { font-size: 16px; }
+    #sv-pane { font-size: 11px; }
+  }
+  /* Disable login: the passphrase dialog (#186). It opens from a button
+     inside Settings, so it sits one layer above the other modals. */
+  #login-disable-modal {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 110;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  #login-disable-modal.open { display: flex; }
+  #login-disable-box {
+    background: #12161d; border: 1px solid #2f3745; border-radius: 12px;
+    width: min(420px, 100%); display: flex; flex-direction: column;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+  }
+  #login-disable-head { padding: 12px 16px; border-bottom: 1px solid #262b36; display: flex; gap: 10px; align-items: center; }
+  #login-disable-head h2 { font-size: 14px; margin: 0; font-weight: 600; flex: 1; }
+  #login-disable-close { font-size: 16px; line-height: 1; padding: 4px 10px; }
+  #login-disable-note { padding: 10px 16px 0; margin: 0; }
+  #login-disable-body { padding: 10px 16px 0; }
+  #login-disable-body label { display: block; font-size: 13px; margin: 0 0 4px; color: #8a93a2; }
+  #loginDisablePass {
+    width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; padding: 6px 10px;
+    border-radius: 6px; border: 1px solid #2f3745; background: #1c222c; color: #cdd3dd;
+  }
+  #loginDisableError { margin: 8px 0 0; color: #f08b8b; font-size: 12px; }
+  #login-disable-foot { padding: 12px 16px; display: flex; gap: 10px; justify-content: flex-end; }
+  #login-disable-submit { color: #e0a53b; }
 </style>
 </head>
 <body>
@@ -417,8 +698,12 @@
        the question the whole reachability feature exists to serve. -->
   <span class="meta" id="reachableSummary"></span>
   <span id="authBadge"></span>
+  <span id="awakeBadge" class="badge awake-badge" hidden></span>
   <!-- (user feedback 2026-09-18) A persistent control, not one more item
        in the "Other views" toolbar — a bare gear glyph, top right. -->
+  <!-- Starts a conversation rather than rescuing one: pick a folder on this
+       machine, crr starts a fresh claude there (crr.core.new_session). -->
+  <button id="new-session-btn" type="button" class="new-btn" title="Start a new Claude Code session in a folder on this machine. It runs in tmux with Remote Control on, so you can drive it from the Claude app.">+ New session</button>
   <button id="admin-btn" type="button" class="icon-btn" aria-label="Settings" title="Settings: directories discovery should skip, and the dropped-Remote-Control auto-kick switch.">⚙</button>
 </header>
 <div id="key">
@@ -437,6 +722,10 @@
   <label>Show
     <select id="filter">
       <option value="all">All</option>
+      <option value="live">Live</option>
+      <option value="attached">Attached</option>
+      <option value="restored">Restored</option>
+      <option value="ghost">Ghost</option>
       <option value="crashed">Crashed</option>
       <option value="active">Not crashed</option>
       <option value="unreachable">Phone: not connected</option>
@@ -579,6 +868,133 @@
     </div>
   </div>
 </div>
+<div id="ns-modal" role="dialog" aria-modal="true" aria-label="Start a new session">
+  <div id="ns-box">
+    <div id="ns-head">
+      <h2>Start a new session</h2>
+      <button id="ns-close" type="button" title="Close">&times;</button>
+    </div>
+    <div class="note" id="ns-note">Pick a folder on this machine. crr starts a new claude there in tmux, with Remote Control on, so it appears in the Claude app.</div>
+    <div id="ns-pins" hidden></div>
+    <div id="ns-pins-note" hidden></div>
+    <div id="ns-recent" hidden></div>
+    <div id="ns-pathbar">
+      <input id="ns-path" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="/absolute/path" aria-label="Folder path">
+      <button id="ns-go" type="button" title="Open the typed path">Go</button>
+      <button id="ns-up" type="button" title="Go to the parent folder">&uarr; Up</button>
+      <button id="ns-home" type="button" title="Go to your home folder">Home</button>
+      <button id="ns-pin" type="button" aria-pressed="false" title="Pin the folder listed below, so it is one tap away on every device" disabled>&#9734; Pin</button>
+    </div>
+    <div id="ns-error" role="alert" hidden></div>
+    <div id="ns-warn" hidden></div>
+    <div id="ns-list"></div>
+    <div id="ns-tools">
+      <button id="ns-mkdir-toggle" type="button" aria-expanded="false" aria-controls="ns-mkdir" title="Create a folder inside the folder listed above">+ New folder</button>
+      <button id="ns-clone-toggle" type="button" aria-expanded="false" aria-controls="ns-clone" title="Clone a git repository into a new folder inside the folder listed above" hidden>Clone a repository</button>
+      <span id="ns-clone-why" hidden></span>
+    </div>
+    <div id="ns-mkdir" hidden>
+      <div class="ns-where" id="ns-mkdir-where"></div>
+      <div class="ns-formrow">
+        <input id="ns-mkdir-name" class="ns-field" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="New folder name" aria-label="Name of the new folder">
+        <button id="ns-mkdir-go" type="button" title="Create this folder and open it">Create</button>
+      </div>
+      <div id="ns-mkdir-msg" role="alert" hidden></div>
+    </div>
+    <div id="ns-clone" hidden>
+      <div class="ns-where" id="ns-clone-where"></div>
+      <div class="ns-formrow">
+        <input id="ns-clone-url" class="ns-field" type="text" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://host/owner/repo.git" aria-label="Address of the repository to clone">
+        <input id="ns-clone-name" class="ns-field" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Folder name (optional)" aria-label="Name for the new folder (optional: the repository's own name is used)">
+        <button id="ns-clone-go" type="button" title="Clone the repository into a new folder and open it">Clone</button>
+      </div>
+    </div>
+    <div id="ns-clone-status" role="status" hidden>
+      <span id="ns-clone-status-text"></span>
+      <button id="ns-clone-open" type="button" title="Go to the cloned folder" hidden>Open folder</button>
+      <button id="ns-clone-dismiss" type="button" title="Dismiss this message" aria-label="Dismiss" hidden>&times;</button>
+    </div>
+    <div id="ns-prompt-wrap" hidden>
+      <label for="ns-prompt">Optional first prompt</label>
+      <textarea id="ns-prompt" rows="2" autocomplete="off" autocapitalize="sentences" spellcheck="true" placeholder="What should Claude start on?" disabled></textarea>
+      <div id="ns-prompt-count" title="The limit is counted in bytes: an accented letter or an emoji takes more than one." hidden></div>
+    </div>
+    <div id="ns-prompt-gate" hidden>
+      <span id="ns-prompt-gate-text"></span>
+      <button id="ns-prompt-settings" type="button" title="Close this window and open Settings, where the dashboard login is set">Open Settings</button>
+    </div>
+    <div id="ns-limit" hidden>
+      <span id="ns-limit-text" title="Sessions started from this dashboard or with crr new that are running now, against the limit (new_session_max_live)"></span>
+      <button id="ns-limit-check" type="button" title="Ask again how many sessions are running" hidden>Check again</button>
+    </div>
+    <div id="ns-foot">
+      <label title="Also list folders whose name starts with a dot"><input type="checkbox" id="ns-hidden"> Show hidden</label>
+      <span id="ns-count"></span>
+      <button id="ns-start" type="button" title="Start a new claude in the folder shown in the path box">Start session here</button>
+    </div>
+  </div>
+</div>
+<div id="sv-modal" role="dialog" aria-modal="true" aria-labelledby="sv-title">
+  <div id="sv-box">
+    <div id="sv-head">
+      <div id="sv-heading">
+        <h2 id="sv-title">Session</h2>
+        <div id="sv-sub"></div>
+      </div>
+      <button id="sv-close" type="button" title="Close" aria-label="Close">&times;</button>
+    </div>
+    <div id="sv-tabs" role="tablist" aria-label="Session views">
+      <button id="sv-tab-chat" type="button" role="tab" aria-selected="true" aria-controls="sv-chat" title="The conversation, from the session's transcript">Chat</button>
+      <button id="sv-tab-term" type="button" role="tab" aria-selected="false" aria-controls="sv-term" title="What is on the session's terminal right now">Terminal</button>
+    </div>
+    <div id="sv-status" role="status" hidden></div>
+    <div id="sv-chat" role="tabpanel" aria-labelledby="sv-tab-chat">
+      <button id="sv-earlier" type="button" title="Load the messages before these" hidden>Load earlier</button>
+      <div id="sv-start" hidden>Start of the conversation</div>
+      <div id="sv-chat-list"></div>
+    </div>
+    <div id="sv-term" role="tabpanel" aria-labelledby="sv-tab-term" hidden>
+      <div id="sv-term-note" hidden></div>
+      <pre id="sv-pane" tabindex="0" aria-label="Terminal text"></pre>
+    </div>
+    <button id="sv-newer" type="button" title="Jump to the newest message" hidden>New messages &darr;</button>
+    <div id="sv-error" role="alert" hidden></div>
+    <div id="sv-sent" hidden></div>
+    <div id="sv-gate" hidden>
+      <span id="sv-gate-text"></span>
+      <button id="sv-gate-settings" type="button" title="Close this view and open Settings, where the dashboard login is set" hidden>Open Settings</button>
+    </div>
+    <div id="sv-compose" hidden>
+      <textarea id="sv-text" rows="2" autocomplete="off" autocapitalize="sentences" spellcheck="true" placeholder="Message this session" aria-label="Message" disabled></textarea>
+      <button id="sv-send" type="button" title="Type the message into the session and press Enter (Ctrl+Enter)" disabled>Send</button>
+    </div>
+    <div id="sv-termbar" hidden>
+      <div id="sv-linebar">
+        <input id="sv-line" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Type here (no Enter)" aria-label="Text to type into the terminal, without pressing Enter" disabled>
+        <button id="sv-type" type="button" title="Type this text into the terminal, exactly as written. It does not press Enter: use the Enter key below." disabled>Type</button>
+      </div>
+      <div id="sv-keys" role="group" aria-label="Keys to press in the terminal"></div>
+    </div>
+  </div>
+</div>
+<div id="login-disable-modal" role="dialog" aria-modal="true" aria-label="Disable dashboard login">
+  <div id="login-disable-box">
+    <div id="login-disable-head">
+      <h2>Disable dashboard login</h2>
+      <button id="login-disable-close" type="button" title="Close">&times;</button>
+    </div>
+    <div class="note" id="login-disable-note">With login off, anyone who can reach this dashboard can use it without a passphrase. Enter the current passphrase to confirm.</div>
+    <div id="login-disable-body">
+      <label for="loginDisablePass">Current passphrase</label>
+      <input type="password" id="loginDisablePass" autocomplete="current-password">
+      <p id="loginDisableError" role="alert" hidden></p>
+    </div>
+    <div id="login-disable-foot">
+      <button id="login-disable-cancel" type="button">Cancel</button>
+      <button id="login-disable-submit" type="button">Disable login</button>
+    </div>
+  </div>
+</div>
 <div id="reauthModal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.5); z-index:100; align-items:center; justify-content:center;">
   <div style="background:#12161d; border:1px solid #2f3745; border-radius:8px; padding:20px; max-width:400px; width:90%; box-shadow:0 20px 60px rgba(0,0,0,0.6); color:#e6e6e6;">
     <h3 style="margin:0 0 12px;">Re-authenticate Claude Code</h3>
@@ -589,6 +1005,7 @@
       <input id="reauthCodeInput" type="text" style="width:100%; padding:6px; margin:8px 0; box-sizing:border-box; background:#1c222c; color:#cdd3dd; border:1px solid #2f3745; border-radius:6px;" />
       <button id="reauthSubmitBtn" onclick="submitReauthCode()">Submit code</button>
     </div>
+    <button id="reauthRestartBtn" onclick="startReauth()" hidden>Start again</button>
     <button onclick="cancelReauth()" style="margin-top:8px;">Cancel</button>
   </div>
 </div>
@@ -609,6 +1026,10 @@ var RELOAD_DELAY_MS = @RELOAD_DELAY_MS@;
 var DIAG_ERR_CAP = @DIAG_ERR_CAP@;
 var FILTER_DEBOUNCE_MS = @FILTER_DEBOUNCE_MS@;
 var REAUTH_SUCCESS_MS = @REAUTH_SUCCESS_MS@;
+// The Chat and Terminal views: whether this machine serves them at all
+// (session_view), and how often an open view reads again.
+var SESSION_VIEW = @SESSION_VIEW@;
+var SESSION_VIEW_POLL_MS = @SESSION_VIEW_POLL_MS@;
 
 function el(tag, cls) { var e = document.createElement(tag); if (cls) e.className = cls; return e; }
 
@@ -636,6 +1057,7 @@ var BUTTON_HELP = {
   "Untrack": "Hand this session back to you: attach its tmux session in a visible tab, archive it, and stop tracking it.",
   "Un-tmux": "Kill the tmux wrapper and relaunch `claude --resume` directly in a visible tab, with no tmux underneath.",
   "Search": "Search THIS session's transcript for earlier conversation, using the text in the search box above.",
+  "Chat": "Open this session: read its conversation and its terminal, and (with the dashboard login on) type into it.",
   "Retrack": "Put this recently-untracked session back under crr's management.",
   "Adopt": "Track this conversation as recoverable. It does NOT attach to a running process — if the session is still alive elsewhere, crr leaves it alone while it can see that process, and Reopen would start a second copy.",
   "Take over": "Stop the live claude for this conversation first (only at a safe turn boundary), then keep it under crr — so no second copy runs.",
@@ -723,15 +1145,54 @@ var FLASH_MS = @FLASH_MS@;
 // abandons a session to the archive when its strikes reach this.
 var STRIKE_MAX = @ZOMBIE_STRIKES@;
 
-function passesFilter(s) {
-  if (searchMatchSids && !searchMatchSids[s.session_id]) return false;
-  if (filterKey === "crashed") return s.state === "crashed";
-  if (filterKey === "active") return s.state !== "crashed";
+// The state a card SHOWS, which is what the Show filter offers: the
+// contract's "parked" reads "attached" when a tmux client has it open (#32)
+// and "restored" when nobody does. One rule for the badge and the filter.
+function cardState(s) {
+  if (s.state === "parked") return (s.attached ? "attached" : "restored");
+  return s.state;
+}
+
+// Does card `s` belong under Show option `key`. live / attached / restored /
+// ghost / crashed are the five card states and split the list exactly, so
+// their counts add up to All; "active" and "unreachable" cut across them.
+function filterMatches(key, s) {
+  if (key === "all") return true;
+  if (key === "active") return s.state !== "crashed";
   // Deliberately NOT `!== "reachable"`: `unknown` means crr could not
   // establish the link, and sweeping it in here would present a failure to
   // read as a failure to connect — the claim this whole design refuses.
-  if (filterKey === "unreachable") return s.remote_control === "unreachable";
-  return true;  // "all"
+  if (key === "unreachable") return s.remote_control === "unreachable";
+  return cardState(s) === key;
+}
+
+function passesFilter(s) {
+  if (searchMatchSids && !searchMatchSids[s.session_id]) return false;
+  return filterMatches(filterKey, s);
+}
+
+// Each Show option says how many cards it would show: "Crashed (3)".
+// Counted inside the search scope, like the list itself, so a count is what
+// picking that option gives you.
+function renderFilterCounts() {
+  var scoped = lastSessions.filter(function (s) {
+    return !searchMatchSids || searchMatchSids[s.session_id];
+  });
+  var opts = document.getElementById("filter").options;
+  for (var i = 0; i < opts.length; i++) {
+    var opt = opts[i];
+    var label = opt.getAttribute("data-label");
+    if (label === null) {
+      label = opt.textContent;
+      opt.setAttribute("data-label", label);
+    }
+    var n = 0;
+    for (var j = 0; j < scoped.length; j++) {
+      if (filterMatches(opt.value, scoped[j])) n += 1;
+    }
+    var text = label + " (" + n + ")";
+    if (opt.textContent !== text) opt.textContent = text;
+  }
 }
 
 // Scroll to a card and flash it. Used when a search result is clicked: the
@@ -915,9 +1376,7 @@ function renderCard(s, uncertain, groupColor, latest) {
   // shows at a glance which ones are already back.
   var parkedAttached = s.state === "parked" && s.attached;
   var badge = el("span", "badge " + (parkedAttached ? "attached" : s.state));
-  badge.textContent = s.state === "parked"
-    ? (s.attached ? "attached" : "restored")
-    : s.state;
+  badge.textContent = cardState(s);
   badge.setAttribute("data-help", STATE_HELP[parkedAttached ? "attached" : s.state] || "");
   top.appendChild(badge);
   // (#31) A worktree checkout is a side branch, not the main thread — tag it
@@ -1055,6 +1514,19 @@ function renderCard(s, uncertain, groupColor, latest) {
     modelRow.appendChild(model);
     card.appendChild(modelRow);
   }
+  // (sessions v22) The Claude Code version this session's RUNNING process
+  // reports. Null when nothing matched is running or the version could not
+  // be read, and then there is no row: a blank is not a claim. From a file
+  // another program writes — untrusted -> textContent.
+  if (s.claude_version) {
+    var verRow = el("div", "time");
+    verRow.appendChild(fieldLabel("version"));
+    var ver = el("span", "ccver");
+    ver.textContent = s.claude_version;
+    ver.title = "the Claude Code version this session's running process reports";
+    verRow.appendChild(ver);
+    card.appendChild(verRow);
+  }
   // Chronological: claude's preceding reply, then the user's latest prompt.
   // The reply is TAIL-truncated (its payoff is the conclusion) while the
   // prompt is head-capped — see transcript.clean_display_tail.
@@ -1100,6 +1572,7 @@ function renderCard(s, uncertain, groupColor, latest) {
       if (run) { run(b); } else { action(op, s.pid, b); }
     });
     actions.appendChild(b);
+    return b;
   }
   // [#48] Two live claudes on this conversation, both writing to one
   // transcript and both reachable from the phone. The user has to pick one
@@ -1122,9 +1595,9 @@ function renderCard(s, uncertain, groupColor, latest) {
     // (#158) A journaled session never appears in Discoverable, so the card
     // is the only place left to stop the other copy.
     if (s.can_take_over) {
-      addBtn("Take over", "takeover", true, true, function (b) {
+      sidBusyMark(addBtn("Take over", "takeover", true, true, function (b) {
         sidAction("takeover", s.session_id, b);
-      });
+      }), "takeover", s.session_id);
     }
     // (#159) Reopen starts a second copy here, so it takes a confirm.
     if (s.running_elsewhere) {
@@ -1141,6 +1614,12 @@ function renderCard(s, uncertain, groupColor, latest) {
     if (s.tmux_session) {
       addBtn("Un-tmux", "untmux", true, true);
     }
+  }
+  // The Chat and Terminal views of this session. Every state gets it: a
+  // crashed session still has a conversation to read. Not drawn at all when
+  // the machine has the views turned off (session_view = false).
+  if (SESSION_VIEW) {
+    actions.appendChild(viewBtnFor(s));
   }
   // Read-only transcript search scoped to THIS session (GET /api/recall, not
   // an action) — available in every state, uses the shared search box's text.
@@ -1208,6 +1687,17 @@ function searchBtnFor(s) {
   b.textContent = "Search";
   b.title = BUTTON_HELP["Search"];
   b.addEventListener("click", function () { runRecall(s.session_id); });
+  return b;
+}
+// Opens the session view. `data-sv-pid` is how the view finds this button
+// again to hand focus back: cards are rebuilt on every poll, so the element
+// that was clicked is gone by the time the view closes.
+function viewBtnFor(s) {
+  var b = el("button", "sv-open");
+  b.textContent = "Chat";
+  b.title = BUTTON_HELP["Chat"];
+  b.setAttribute("data-sv-pid", String(s.pid));
+  b.addEventListener("click", function () { openSessionView(s); });
   return b;
 }
 function noticeKind(j) { return j.ok ? (j.degraded ? "warn" : "ok") : "error"; }
@@ -1404,6 +1894,23 @@ function renderAuthBadge(data) {
   var url = data.auth_reauth_url;
   var source = data.auth_source;
 
+  // One <span> serves every state below, so what the reauth-in-progress
+  // state puts on it (#95) is taken off before anything is drawn: left in
+  // place, a press on "Login expired" would reopen a finished sign-in.
+  badge.onclick = null;
+  badge.removeAttribute('title');
+
+  // (#94) Follow the sign-in itself, not only its URL. One this page saw
+  // running that is no longer "active" has ended: by a login (the branch
+  // below says so), by reauth_timeout_seconds, or with a restarted crr web.
+  var rs = data.auth_reauth_state;
+  if (rs === 'active') {
+    reauthLive = true;
+  } else if (reauthLive) {
+    reauthLive = false;
+    if (state !== 'valid' && state !== 'expiring') reauthEnded(rs === 'timed_out');
+  }
+
   // `unknown` used to be handled HERE, alongside `valid` — same blank
   // badge, same early return. That is the bug: on any host that keeps no
   // credentials file (macOS login Keychain, a relocated
@@ -1416,7 +1923,6 @@ function renderAuthBadge(data) {
   if (state === 'valid') {
     badge.textContent = '';
     badge.className = '';
-    badge.removeAttribute('title');
     // Auto-close reauth modal if auth just became valid
     var modal = document.getElementById('reauthModal');
     if (modal && modal.style.display === 'flex') {
@@ -1428,15 +1934,20 @@ function renderAuthBadge(data) {
 
   if (url) {
     badge.className = 'auth-badge auth-reauth';
-    badge.textContent = 'Reauth in progress…';
+    // (#95) The way back to the sign-in step. A reload in the middle of a
+    // reauth, a tap on Cancel, or a reauth started from another device all
+    // leave the modal closed while claude is still waiting for its code.
+    // The button is there to be seen and to be reachable by keyboard; it
+    // has no handler of its own, its click bubbles to the badge.
+    badge.textContent = '';
+    badge.appendChild(document.createTextNode('Reauth in progress… '));
+    badge.appendChild(authBadgeButton('Continue'));
+    badge.title = 'A sign-in is waiting for its code. Press to show the link and the code box again.';
+    badge.onclick = function () { reopenReauth(url); };
     // Populate modal with URL from poll (non-blocking flow)
     var modal = document.getElementById('reauthModal');
     if (modal && modal.style.display === 'flex') {
-      document.getElementById('reauthStatus').textContent = 'Open this link to sign in:';
-      var a = document.getElementById('reauthUrl');
-      a.textContent = url;
-      a.setAttribute('href', url);
-      document.getElementById('reauthCodeSection').style.display = 'block';
+      showReauthStep(url);
     }
     return;
   }
@@ -1478,12 +1989,110 @@ function renderAuthBadge(data) {
   }
 }
 
-function reauthButton() {
+// Keep-awake badge (header, sessions v21): what `crr power` prints, where a
+// phone can see it. Three states, never two: "unknown" is not drawn as
+// "off", because a hold may be active behind a report crr cannot trust.
+var AWAKE_LABEL = { holding: "awake: on", not_holding: "awake: off", unknown: "awake: ?" };
+
+// The sentence behind the badge. `reason`, `held` and `missing` are the
+// server's, and the reason crossed a state file: text only, never markup.
+function awakeHelp(k) {
+  var reason = k.reason || "no reason given";
+  if (k.state === "holding") {
+    var t = "crr is keeping this machine awake: blocking " + k.held.join(" and ") +
+      " (" + reason + ").";
+    if (k.missing.length) {
+      t += " NOT blocking " + k.missing.join(" and ") +
+        ", which was asked for and not obtained.";
+    }
+    // "sleep" is automatic sleep only; the lid is never in scope.
+    if (k.held.indexOf("sleep") !== -1) t += " Closing the lid can still put it to sleep.";
+    return t + " Stop the hold with: crr power --release";
+  }
+  if (k.state === "not_holding") {
+    return "crr is not keeping this machine awake: " + reason +
+      ". It can go to sleep on its own while sessions are running. `crr power` says more.";
+  }
+  return "crr cannot tell whether it is keeping this machine awake: " + reason +
+    ". That is not a claim that nothing is held. `crr power` and `crr doctor` say more.";
+}
+
+function renderAwakeBadge(data) {
+  var badge = document.getElementById("awakeBadge");
+  if (!badge) return;
+  var k = data.keep_awake;
+  if (!k || !AWAKE_LABEL[k.state]) {
+    // A server that does not send the field yet. Nothing, not "off".
+    badge.hidden = true;
+    return;
+  }
+  var partial = k.state === "holding" && k.missing.length > 0;
+  badge.className = "badge awake-badge awake-" +
+    (partial ? "partial" : k.state.replace("_", "-"));
+  badge.textContent = partial ? "awake: partial" : AWAKE_LABEL[k.state];
+  var help = awakeHelp(k);
+  badge.setAttribute("data-help", help);
+  badge.title = help;
+  badge.hidden = false;
+}
+
+function authBadgeButton(label) {
   var btn = document.createElement('button');
-  btn.textContent = 'Reauth';
-  btn.onclick = startReauth;
+  btn.type = 'button';
+  btn.textContent = label;
   btn.style.cssText = 'margin-left:6px; padding:2px 8px; border-radius:3px; border:1px solid currentColor; background:transparent; color:inherit; cursor:pointer;';
   return btn;
+}
+
+function reauthButton() {
+  var btn = authBadgeButton('Reauth');
+  btn.onclick = startReauth;
+  return btn;
+}
+
+// The sign-in step of the reauth modal: the link to open and the box for
+// the code it hands back. The URL was read off a terminal pane, so it is
+// written as text and as an href, never as markup.
+function showReauthStep(url) {
+  document.getElementById('reauthRestartBtn').hidden = true;
+  document.getElementById('reauthStatus').textContent = 'Open this link to sign in:';
+  var a = document.getElementById('reauthUrl');
+  a.textContent = url;
+  a.setAttribute('href', url);
+  document.getElementById('reauthCodeSection').style.display = 'block';
+}
+
+// (#95) Bring the sign-in step back for a reauth that is already running.
+// Nothing is posted: this only shows what the server is still waiting on.
+function reopenReauth(url) {
+  showReauthStep(url);
+  // A code that was already sent leaves Submit disabled. Whoever comes back
+  // here on purpose may need to send another (a mistyped code).
+  document.getElementById('reauthSubmitBtn').disabled = false;
+  document.getElementById('reauthModal').style.display = 'flex';
+  document.getElementById('reauthCodeInput').focus();
+}
+
+// (#94) Whether the server has reported the current sign-in as running.
+// Set by a poll, cleared by startReauth: a "timed_out" still being served
+// for an EARLIER sign-in must not end one that was only just started.
+var reauthLive = false;
+
+// The sign-in this modal is showing ended without a login. Its link and
+// code box would only lead to "No reauth in progress", so they go, and the
+// way forward is offered instead. A closed modal is left alone: the badge
+// is back to "Login expired" with its Reauth button.
+function reauthEnded(timedOut) {
+  var modal = document.getElementById('reauthModal');
+  if (!modal || modal.style.display !== 'flex') return;
+  document.getElementById('reauthStatus').textContent = timedOut
+    ? 'This sign-in timed out waiting for its code, and was closed. Start again to get a new link.'
+    : 'This sign-in is no longer running on the host. Start again to get a new link.';
+  var a = document.getElementById('reauthUrl');
+  a.textContent = '';
+  a.removeAttribute('href');
+  document.getElementById('reauthCodeSection').style.display = 'none';
+  document.getElementById('reauthRestartBtn').hidden = false;
 }
 
 function formatDuration(seconds) {
@@ -1498,6 +2107,11 @@ function formatDuration(seconds) {
 function startReauth() {
   var modal = document.getElementById('reauthModal');
   modal.style.display = 'flex';
+  reauthLive = false;
+  document.getElementById('reauthRestartBtn').hidden = true;
+  // A code sent to the sign-in before this one left Submit disabled.
+  document.getElementById('reauthSubmitBtn').disabled = false;
+  document.getElementById('reauthCodeInput').value = '';
   document.getElementById('reauthStatus').textContent = 'Starting auth flow…';
   document.getElementById('reauthCodeSection').style.display = 'none';
   document.getElementById('reauthUrl').textContent = '';
@@ -1638,20 +2252,97 @@ function submitChangePassphrase() {
   });
 }
 
+// --- Disable login: the passphrase dialog (#186) ---------------------------
+// This used to ask with window.prompt. Electron does not implement that
+// call: it returns null and shows nothing, so in the tray app, which embeds
+// this page with no preload, Disable login silently did nothing. The dialog
+// is part of the page, so it behaves the same in a browser, on the phone
+// and in the tray. The passphrase is a masked field now, and a failure is
+// reported in the dialog rather than in an alert box over it.
+var loginDisableState = { busy: false, opener: null };
+
+function loginDisableError(text) {
+  var err = document.getElementById("loginDisableError");
+  err.textContent = text;   // the server's message: text, never markup
+  err.hidden = !text;
+}
+
 function disableLogin() {
-  var pp = prompt('Enter current passphrase to disable login:');
-  if (!pp) return;
+  loginDisableState.opener = document.activeElement;
+  loginDisableError("");
+  var input = document.getElementById("loginDisablePass");
+  input.value = "";
+  document.getElementById("login-disable-modal").classList.add("open");
+  input.focus();
+}
+
+function closeDisableLogin() {
+  var modal = document.getElementById("login-disable-modal");
+  if (!modal.classList.contains("open")) return;
+  modal.classList.remove("open");
+  // Never leave the passphrase sitting in a hidden field.
+  document.getElementById("loginDisablePass").value = "";
+  loginDisableError("");
+  // Hand focus back to where it came from. The login section is redrawn on
+  // every poll, so the button that opened this may already be gone.
+  var opener = loginDisableState.opener;
+  loginDisableState.opener = null;
+  if (opener && document.contains(opener) && opener.focus) { opener.focus(); }
+}
+
+function submitDisableLogin() {
+  if (loginDisableState.busy) return;
+  var input = document.getElementById("loginDisablePass");
+  var pp = input.value;
+  if (!pp) {
+    loginDisableError("Enter the current passphrase.");
+    input.focus();
+    return;
+  }
+  var btn = document.getElementById("login-disable-submit");
+  loginDisableState.busy = true;
+  btn.disabled = true;
+  loginDisableError("");
   fetch('/api/dashboard-auth', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({op: 'disable', current: pp})
   }).then(function(r) { return r.json(); }).then(function(d) {
-    if (d.ok) pollSessions();
-    else alert(d.message || 'Failed');
+    if (d.ok) {
+      closeDisableLogin();
+      pollSessions();
+    } else {
+      loginDisableError(d.message || 'Failed');
+      input.focus();
+      input.select();
+    }
   }).catch(function() {
-    alert('Failed');
+    loginDisableError('Failed');
+  }).finally(function() {
+    loginDisableState.busy = false;
+    btn.disabled = false;
   });
 }
+
+document.getElementById("login-disable-close").addEventListener("click", closeDisableLogin);
+document.getElementById("login-disable-cancel").addEventListener("click", closeDisableLogin);
+document.getElementById("login-disable-submit").addEventListener("click", submitDisableLogin);
+document.getElementById("login-disable-modal").addEventListener("click", function (e) {
+  if (e.target === this) { closeDisableLogin(); }   // click the backdrop to dismiss
+});
+document.getElementById("loginDisablePass").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") { e.preventDefault(); submitDisableLogin(); }
+});
+// Escape closes this dialog only. It runs in the capture phase and stops the
+// event, because the Settings modal underneath closes on a bubble-phase
+// Escape listener on document: without this one keypress would close both.
+document.addEventListener("keydown", function (e) {
+  if (e.key !== "Escape") return;
+  if (!document.getElementById("login-disable-modal").classList.contains("open")) return;
+  e.stopPropagation();
+  closeDisableLogin();
+}, true);
+
 
 function logoutDashboard() {
   fetch('/api/logout', {
@@ -1664,8 +2355,12 @@ function logoutDashboard() {
 function render(payload) {
   if (payload) lastSessions = (payload.sessions) || [];
   if (payload) renderAuthBadge(payload);
+  if (payload) renderAwakeBadge(payload);
   if (payload) renderLoginSection(payload);
+  // A view whose session ended looks for the conversation under a new pid.
+  if (payload) svSessionsUpdated();
   var total = lastSessions;
+  renderFilterCounts();
   var visible = total.filter(passesFilter);
   var list = document.getElementById("sessions");
   list.textContent = "";
@@ -1911,8 +2606,34 @@ function renderMachines(data) {
 // success also refreshes the sessions poll (a retrack/adopt changes what
 // /api/sessions returns) and invokes onDone (a forced re-fetch of the
 // panel the button lives in).
-function sidAction(op, sid, btn, onDone) {
+// (#164) Sid-keyed ops still in flight, as "op:sid". Take over waits up to
+// close_grace_seconds for the other copy to stop, and a poll rebuilds every
+// card meanwhile: without this the rebuilt button came back enabled and
+// idle-looking, inviting a second request for a kill already under way.
+var sidBusy = {};
+// Ops slow enough to need saying so. The rest answer at once, and a flash of
+// "working" before every toggle would be noise.
+var SID_WORKING = {
+  takeover: {
+    label: "Taking over\u2026",
+    notice: "Take over \u2014 stopping the other copy\u2026 (this can take a few seconds)"
+  }
+};
+
+function sidBusyMark(btn, op, sid) {
+  if (!sidBusy[op + ":" + sid]) return btn;
   btn.disabled = true;
+  if (SID_WORKING[op]) btn.textContent = SID_WORKING[op].label;
+  return btn;
+}
+
+function sidAction(op, sid, btn, onDone) {
+  var key = op + ":" + sid;
+  if (sidBusy[key]) return;
+  sidBusy[key] = true;
+  var label = btn.textContent;
+  sidBusyMark(btn, op, sid);
+  if (SID_WORKING[op]) showNotice(SID_WORKING[op].notice, "warn", { sticky: true });
   fetch("/api/sid-action", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1927,7 +2648,14 @@ function sidAction(op, sid, btn, onDone) {
       }
     })
     .catch(function () { showNotice("request failed", "error"); })
-    .finally(function () { btn.disabled = false; });
+    .finally(function () {
+      delete sidBusy[key];
+      btn.disabled = false;
+      btn.textContent = label;
+      // A poll may have replaced `btn` while this waited; redraw the cards
+      // so its stand-in is released too, refusal or not.
+      if (SID_WORKING[op]) render(null);
+    });
 }
 
 // Shared row for both lazy sid-keyed lists: sid8 + cwd + relative age +
@@ -2001,6 +2729,7 @@ function renderSidRow(r, ageIso, actions, onDone) {
       if (a.confirm) { sidConfirmArmed = null; btn.textContent = a.label; }
       sidAction(a.op, r.session_id, btn, onDone);
     });
+    sidBusyMark(btn, a.op, r.session_id);
     actionsDiv.appendChild(btn);
   });
   row.appendChild(actionsDiv);
@@ -2610,30 +3339,1342 @@ document.getElementById("key-less").addEventListener("click", function () {
 });
 
 // Wiring for the long-press detector above: delegated on #sessions so it
-// survives every poll's card rebuild. The #key legend above keeps its own
-// tap gesture, untouched — this is deliberately separate.
-var sessionsEl = document.getElementById("sessions");
-sessionsEl.addEventListener("touchstart", function (e) {
-  var t = e.touches[0];
-  lpBegin(e.target, t.clientX, t.clientY);
-}, { passive: true });
-sessionsEl.addEventListener("touchmove", function (e) {
-  var t = e.touches[0];
-  lpMove(t.clientX, t.clientY);
-}, { passive: true });
-sessionsEl.addEventListener("touchend", lpCancel);
-sessionsEl.addEventListener("touchcancel", lpCancel);
-// Desktop click-and-hold, for parity — hover title already covers desktop
-// (each badge keeps its own title= where it has one), so this is a
-// nice-to-have there, not the primary path.
-sessionsEl.addEventListener("mousedown", function (e) { if (e.button !== 0) return; lpBegin(e.target, e.clientX, e.clientY); });
-sessionsEl.addEventListener("mousemove", function (e) { lpMove(e.clientX, e.clientY); });
-sessionsEl.addEventListener("mouseup", lpCancel);
-sessionsEl.addEventListener("mouseleave", lpCancel);
+// survives every poll's card rebuild, and on the header's keep-awake badge,
+// which is one element for the life of the page. The #key legend above keeps
+// its own tap gesture, untouched — this is deliberately separate.
+function lpWire(root) {
+  root.addEventListener("touchstart", function (e) {
+    var t = e.touches[0];
+    lpBegin(e.target, t.clientX, t.clientY);
+  }, { passive: true });
+  root.addEventListener("touchmove", function (e) {
+    var t = e.touches[0];
+    lpMove(t.clientX, t.clientY);
+  }, { passive: true });
+  root.addEventListener("touchend", lpCancel);
+  root.addEventListener("touchcancel", lpCancel);
+  // Desktop click-and-hold, for parity — hover title already covers desktop
+  // (each badge keeps its own title= where it has one), so this is a
+  // nice-to-have there, not the primary path.
+  root.addEventListener("mousedown", function (e) { if (e.button !== 0) return; lpBegin(e.target, e.clientX, e.clientY); });
+  root.addEventListener("mousemove", function (e) { lpMove(e.clientX, e.clientY); });
+  root.addEventListener("mouseup", lpCancel);
+  root.addEventListener("mouseleave", lpCancel);
+}
+lpWire(document.getElementById("sessions"));
+lpWire(document.getElementById("awakeBadge"));
 
 document.getElementById("filter").addEventListener("change", function () { filterKey = this.value; render(null); });
 document.getElementById("sort").addEventListener("change", function () { sortKey = this.value; render(null); });
 document.getElementById("group").addEventListener("change", function () { groupKey = this.value; render(null); });
+
+// --- Session view: Chat and Terminal ---------------------------------------
+// One session, read two ways. Chat is its conversation, paged out of the
+// transcript by cursor (GET /api/chat); Terminal is the text on its tmux
+// pane (GET /api/pane). Typing is POST /api/pane-input, and the page offers
+// it only while the last answer it was given says both that the pane is
+// `ok` and that `input` is `allowed`. The server checks both again on every
+// send, so this gate is what the user sees, not what protects the session.
+//
+// Everything drawn here is untrusted: transcript text, pane text, tool
+// names, and the server's own reasons. textContent in every branch. Nothing
+// in this section turns data into markup, a link target or a style.
+//
+// Reads happen only while the view is open and the tab is showing, one at a
+// time, SESSION_VIEW_POLL_MS after the last answer. They are the view's own:
+// the /api/sessions poll neither waits on them nor carries them.
+var SV_ROLE_CLASS = { user: "sv-user", assistant: "sv-assistant", tool: "sv-tool" };
+var SV_ROLE_LABEL = { user: "you", assistant: "claude" };
+// How far above the end still counts as "reading the bottom", in px: a
+// half-scrolled last line or a rounded sub-pixel must not unpin the reader.
+var SV_BOTTOM_SLACK_PX = 24;
+
+var svState = {
+  open: false,
+  gen: 0,          // bumped on open, close and a move to another pid: an answer from before is dropped
+  req: 0,          // numbers the poll reads: only the newest one schedules the next
+  timer: null,
+  pid: null,       // the journal entry being read
+  openerPid: null, // the card it was opened from (where focus goes back)
+  sid: null,       // the conversation the view was opened on; sent with every input
+  tab: "chat",
+  tabChosen: false,
+  cursor: null,    // /api/chat: where the next forward read continues
+  earlier: null,   // /api/chat: where the next backward read continues; null = none
+  chatLoaded: false,
+  gate: null,      // { pane, paneDetail, input, inputDetail } from the last answer
+  halt: null,      // "ended" | "off" | "refused": no more reads
+  haltText: "",
+  gone: {},        // pids that answered `gone`; never followed again
+  sending: false,
+  sendSeq: 0,      // numbers the sends: only the newest one clears `sending`
+  paneText: null,
+  keysSig: null,
+  // Is the reader at the end of each scroller? Kept from their own scrolling
+  // (the scroll listeners below), so it is still right after the layout
+  // under a scroller changes and its last lines slide out of view.
+  chatPin: true,
+  panePin: true
+};
+
+function svEl(id) { return document.getElementById(id); }
+function svAtBottom(box) {
+  return box.scrollHeight - box.scrollTop - box.clientHeight <= SV_BOTTOM_SLACK_PX;
+}
+function svToBottom(box) { box.scrollTop = box.scrollHeight; }
+// Put a reader who was at the end back at the end. Called after anything
+// that adds text or changes the rows under the scrollers (a reason, an
+// error, the composer appearing): each of those moves where "the end" is.
+function svPin() {
+  if (svState.chatPin) svToBottom(svEl("sv-chat"));
+  if (svState.panePin) svToBottom(svEl("sv-pane"));
+}
+function svShow(id, text) {
+  var e = svEl(id);
+  e.textContent = text || "";
+  e.hidden = !text;
+  svPin();
+}
+function svStatus(text) { svShow("sv-status", text); }
+function svError(text) { svShow("sv-error", text); }
+
+// May the page offer typing right now? Only on an answer that said so.
+function svCan() {
+  var g = svState.gate;
+  return svState.open && !svState.halt && !!g && g.pane === "ok" && g.input === "allowed";
+}
+
+// The composer, the input line and the keys: shown and enabled only when
+// typing is allowed; otherwise the reason takes their place.
+function svRenderGate() {
+  var g = svState.gate;
+  var can = svCan();
+  var why = "";
+  if (svState.halt) {
+    why = svState.haltText;
+  } else if (g && g.pane !== "ok") {
+    why = g.paneDetail || "This session's terminal cannot be used right now.";
+  } else if (g && g.input !== "allowed") {
+    why = g.inputDetail || "Typing into sessions is not available.";
+  }
+  svEl("sv-gate-text").textContent = why;
+  svEl("sv-gate").hidden = !why;
+  // The login is the one reason the user can fix from this page.
+  svEl("sv-gate-settings").hidden =
+    !(!svState.halt && g && g.pane === "ok" && g.input === "login-required");
+  svEl("sv-compose").hidden = !can || svState.tab !== "chat";
+  svEl("sv-termbar").hidden = !can || svState.tab !== "term";
+  svEl("sv-text").disabled = !can;
+  svEl("sv-line").disabled = !can;
+  // While a send is out the buttons wait; the fields stay usable, so a
+  // phone keyboard is not dismissed under the user's thumbs.
+  var wait = !can || svState.sending;
+  svEl("sv-send").disabled = wait;
+  svEl("sv-type").disabled = wait;
+  var keys = svEl("sv-keys").getElementsByTagName("button");
+  for (var i = 0; i < keys.length; i++) { keys[i].disabled = wait; }
+  svPin();
+}
+
+function svSetGate(paneState, paneDetail, input, inputDetail) {
+  svState.gate = { pane: paneState, paneDetail: paneDetail, input: input, inputDetail: inputDetail };
+  svRenderGate();
+}
+
+// Stop reading, and say why where the composer would be.
+function svHalt(kind, text) {
+  svState.halt = kind;
+  svState.haltText = text;
+  clearTimeout(svState.timer);
+  svState.timer = null;
+  svRenderGate();
+}
+
+function svHeading(s) {
+  svEl("sv-title").textContent = s.title || s.slug || s.cwd || "Session";
+  svEl("sv-sub").textContent =
+    "pid " + s.pid + " \u00b7 sid " + (s.sid8 || "") + (s.cwd ? " \u00b7 " + s.cwd : "");
+}
+
+// --- following a conversation whose entry went away -------------------------
+// `gone` means this pid no longer has a pane (or an entry at all). The
+// conversation may live on under another pid — a revive starts a new claude —
+// so look for its session id in the sessions the page already holds. A pid
+// that answered `gone` is never tried again, so this cannot go in circles.
+function svResolve() {
+  var best = null;
+  lastSessions.forEach(function (s) {
+    if (s.session_id !== svState.sid || svState.gone[s.pid]) return;
+    if (!best || (s.tmux_session && !best.tmux_session)) best = s;
+  });
+  return best;
+}
+
+function svFollow(s) {
+  svState.gen++;
+  svState.pid = s.pid;
+  svState.halt = null;
+  svState.haltText = "";
+  svState.gate = null;
+  svState.paneText = null;
+  svHeading(s);
+  svRenderGate();
+  svPoll();
+}
+
+function svGone(detail) {
+  svState.gone[svState.pid] = true;
+  var next = svResolve();
+  if (next) { svFollow(next); return; }
+  // Reopen is only advice while the conversation still has a card.
+  var hasCard = lastSessions.some(function (s) { return s.session_id === svState.sid; });
+  svHalt("ended", "This session has ended" + (detail ? " (" + detail + ")." : ".") +
+                  (hasCard ? " Reopen it from its card to carry on." : ""));
+}
+
+// Called with every /api/sessions payload: an ended view picks its
+// conversation up again when a new entry for it appears.
+function svSessionsUpdated() {
+  if (!svState.open || svState.halt !== "ended") return;
+  var next = svResolve();
+  if (next) svFollow(next);
+}
+
+// True when the answer is about a different conversation than the one this
+// view was opened on (the pid was reused). Nothing from it is shown.
+function svMoved(sessionId) {
+  if (!sessionId || !svState.sid) return false;
+  if (String(sessionId).toLowerCase() === String(svState.sid).toLowerCase()) return false;
+  svGone("session " + svState.pid + " now holds a different conversation");
+  return true;
+}
+
+// --- reading ----------------------------------------------------------------
+// One of the view's two GETs. Resolves to the payload, or to null when the
+// answer was dealt with here: signed out, switched off, refused, failed.
+function svGet(url, gen) {
+  return fetch(url, { headers: { "Accept": "application/json" } }).then(function (r) {
+    // Signed out (the login was enabled, or the cookie expired): the same
+    // answer the sessions poll gives — reload, which serves the login page.
+    if (r.status === 401) { location.reload(); return null; }
+    if (r.ok) return r.json();
+    return r.text().then(function (text) {
+      if (gen !== svState.gen) return null;
+      if (r.status === 404) {
+        // No such endpoint: the views are off on this machine.
+        svHalt("off", "The Chat and Terminal views are turned off on this machine " +
+                      "(session_view = false in crr's config).");
+      } else if (r.status === 400 || r.status === 403) {
+        // An answer, not a blip: asking again would get the same one.
+        svHalt("refused", "The dashboard refused this view: " + (text || ("error " + r.status)));
+      } else {
+        svStatus("The dashboard answered with an error (" + r.status + "). Trying again.");
+      }
+      return null;
+    });
+  }, function () {
+    if (gen === svState.gen) svStatus("Could not reach the dashboard. Trying again.");
+    return null;
+  });
+}
+
+function svTime(iso) {
+  if (!iso) return "";
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+// A message's text, as text. Newlines are kept (CSS pre-wrap). A ``` fence
+// becomes a <pre> so code keeps its columns; the fence lines themselves are
+// dropped. This is line splitting, not markdown: every node is made with
+// createElement and filled with textContent.
+function svFillText(parent, text) {
+  var buf = [], inFence = false;
+  function flush() {
+    while (!inFence && buf.length && !buf[0].trim()) buf.shift();
+    while (!inFence && buf.length && !buf[buf.length - 1].trim()) buf.pop();
+    if (buf.length) {
+      var node = el(inFence ? "pre" : "div", inFence ? "sv-code" : "sv-text");
+      node.textContent = buf.join("\n");
+      parent.appendChild(node);
+    }
+    buf = [];
+  }
+  String(text).split("\n").forEach(function (line) {
+    if (/^\s*```/.test(line)) { flush(); inFence = !inFence; return; }
+    buf.push(line);
+  });
+  flush();   // a fence left open still shows its lines, as code
+}
+
+function svMessage(m) {
+  var role = Object.prototype.hasOwnProperty.call(SV_ROLE_CLASS, m.role) ? m.role : "assistant";
+  var node = el("div", "sv-msg " + SV_ROLE_CLASS[role]);
+  var when = svTime(m.timestamp);
+  if (role === "tool") {
+    // A tool call is a one-line marker: its name and what it was asked.
+    var name = el("span", "sv-tool-name");
+    name.textContent = m.tool || "tool";
+    node.appendChild(name);
+    if (m.text) {
+      var what = el("span", "sv-tool-what");
+      what.textContent = m.text;
+      node.appendChild(what);
+    }
+  } else {
+    var meta = el("div", "sv-meta");
+    meta.textContent = SV_ROLE_LABEL[role] + (when ? " \u00b7 " + when : "");
+    node.appendChild(meta);
+    svFillText(node, m.text);
+  }
+  if (m.truncated) {
+    var cut = el("div", "sv-cut");
+    cut.textContent = "(cut here: the rest of this message is in the session itself)";
+    node.appendChild(cut);
+  }
+  if (when) node.title = when;
+  return node;
+}
+
+// One /api/chat answer. `kind` is "newer" (the poll, and the first read) or
+// "before" (Load earlier); `sent` is the cursor that read was made with.
+// Returns true when the server has more waiting and wants to be asked again
+// at once.
+function svApplyChat(p, kind, sent) {
+  if (svMoved(p.session_id)) return false;
+  var list = svEl("sv-chat-list"), box = svEl("sv-chat");
+  var first = !svState.chatLoaded;
+  var messages = p.messages || [];
+  if (kind === "before" && !(p.state === "ok" && p.reset)) {
+    // Load earlier. It only ever adds to the top: an answer that could not
+    // give an older page says why and leaves what is shown alone. (Whether
+    // the session can still be typed into is the poll's business.)
+    if (p.state !== "ok") { svStatus(p.detail); return false; }
+    var height = box.scrollHeight;
+    var frag = document.createDocumentFragment();
+    messages.forEach(function (m) { frag.appendChild(svMessage(m)); });
+    list.insertBefore(frag, list.firstChild);
+    box.scrollTop += box.scrollHeight - height;   // the reader's place is kept
+    // `cursor` is null on an older page: the forward one is left as it is.
+    svState.earlier = p.earlier;                  // null here = the start was reached
+    svEl("sv-earlier").hidden = !svState.earlier;
+    svEl("sv-start").hidden = !!svState.earlier || !list.firstChild;
+    return false;
+  }
+  // The newest page: a first read, or the server's answer to a cursor it
+  // could not use (`reset`), which replaces whatever is shown.
+  var tail = p.state === "ok" && (p.reset || sent === null);
+  if (p.reset || tail) {
+    // Drop what is shown: it is replaced, or no longer this conversation.
+    list.textContent = "";
+    svState.cursor = null;
+    svState.earlier = null;
+  }
+  if (p.state === "ok") {
+    messages.forEach(function (m) { list.appendChild(svMessage(m)); });
+    if (p.cursor) svState.cursor = p.cursor;
+    // `earlier` is null on a forward page and means nothing there: it is
+    // kept from the page that carries it.
+    if (tail) svState.earlier = p.earlier;
+    svState.chatLoaded = true;
+  }
+  svEl("sv-earlier").hidden = !svState.earlier;
+  svEl("sv-start").hidden = !(svState.chatLoaded && !svState.earlier && !!list.firstChild);
+  if (p.state !== "ok") {
+    svStatus(p.detail);
+  } else {
+    svStatus(list.firstChild ? "" : "No messages in this conversation yet.");
+  }
+  if (tail) {
+    svState.chatPin = true;       // a fresh page is read from its end
+    svEl("sv-newer").hidden = true;
+  } else if (messages.length && !svState.chatPin) {
+    // The conversation is followed only for a reader who is at its end;
+    // one who scrolled up is left there and told.
+    svEl("sv-newer").hidden = false;
+  }
+  svSetGate(p.pane, p.pane_detail, p.input, p.input_detail);   // ends with svPin()
+
+  if (p.state === "gone") { svGone(p.detail); return false; }
+  if (p.pane === "gone") { svGone(p.pane_detail); return false; }
+  // A session with no conversation yet (a new one, waiting at a prompt) has
+  // only its terminal to show — unless the user already picked a tab.
+  if (first && !svState.tabChosen && p.state === "no-transcript" && p.pane === "ok") {
+    svSelectTab("term", false);
+    svStatus("No conversation yet. Showing the terminal.");
+    return false;
+  }
+  // Ask again at once only if this read moved forward: a server that says
+  // `more` without advancing must not turn the poll into a busy loop.
+  return p.state === "ok" && p.more === true && svState.cursor !== sent;
+}
+
+function svLoadChat(kind) {
+  var gen = svState.gen;
+  var sent = kind === "before" ? svState.earlier : svState.cursor;
+  var url = "/api/chat?pid=" + encodeURIComponent(svState.pid);
+  if (sent) url += (kind === "before" ? "&before=" : "&after=") + encodeURIComponent(sent);
+  return svGet(url, gen).then(function (p) {
+    if (!p || gen !== svState.gen) return false;
+    // Two reads from the same place must not both land: the second would
+    // show the same messages twice.
+    if (sent !== (kind === "before" ? svState.earlier : svState.cursor)) return false;
+    return svApplyChat(p, kind, sent);
+  });
+}
+
+// The key row is whatever the server says the keys are, in its order. The
+// page keeps no list of its own; an unchanged list leaves the buttons (and
+// the focus on one of them) alone.
+function svRenderKeys(keys) {
+  var sig = JSON.stringify(keys);
+  if (sig === svState.keysSig) return;
+  svState.keysSig = sig;
+  var row = svEl("sv-keys");
+  row.textContent = "";
+  keys.forEach(function (name) {
+    if (typeof name !== "string") return;
+    var b = el("button", "sv-key");
+    b.type = "button";
+    b.textContent = name;
+    b.title = "Press " + name + " in the terminal";
+    b.addEventListener("click", function () { svSend({ key: name }, null); });
+    row.appendChild(b);
+  });
+}
+
+function svApplyPane(p) {
+  if (svMoved(p.session_id)) return false;
+  var pre = svEl("sv-pane");
+  // Only an `ok` read replaces the text. "Could not tell" is not "empty":
+  // what was last read stays on screen and the reason is shown below it.
+  if (p.state === "ok" && p.text !== svState.paneText) {
+    if (svState.paneText === null) svState.panePin = true;   // first read: its end
+    pre.textContent = p.text;
+    svState.paneText = p.text;
+  }
+  var notes = [];
+  if (p.cols && p.rows) notes.push(p.cols + "\u00d7" + p.rows);
+  if (p.truncated) notes.push("newest lines only: older output is not shown");
+  if (p.state !== "ok" && svState.paneText !== null) notes.push("not refreshed");
+  svShow("sv-term-note", notes.join(" \u00b7 "));
+  svRenderKeys(Array.isArray(p.keys) ? p.keys : []);
+  svSetGate(p.state, p.detail, p.input, p.input_detail);   // ends with svPin()
+  if (p.state === "gone") svGone(p.detail);
+  return false;
+}
+
+function svLoadPane() {
+  var gen = svState.gen;
+  return svGet("/api/pane?pid=" + encodeURIComponent(svState.pid), gen).then(function (p) {
+    if (!p || gen !== svState.gen) return false;
+    return svApplyPane(p);
+  });
+}
+
+// --- the poll ---------------------------------------------------------------
+function svIdle() { return !svState.open || !!svState.halt || document.hidden; }
+
+function svSchedule() {
+  clearTimeout(svState.timer);
+  svState.timer = null;
+  if (svIdle()) return;
+  svState.timer = setTimeout(svPoll, SESSION_VIEW_POLL_MS);
+}
+
+// Read the tab that is showing, then schedule the next read — after the
+// answer, so a slow server is never sent a second request on top of the
+// first by the timer. Also called directly for "read now" (a tab switch, a
+// send, the browser tab showing again): that read takes over the schedule.
+function svPoll() {
+  clearTimeout(svState.timer);
+  svState.timer = null;
+  if (svIdle()) return;
+  var req = ++svState.req;
+  var read = svState.tab === "term" ? svLoadPane() : svLoadChat("newer");
+  read.then(function (again) { return again; }, function () {
+    svStatus("The dashboard's answer could not be read. Trying again.");
+    return false;
+  }).then(function (again) {
+    if (req !== svState.req) return;   // a newer read took over the schedule
+    if (again === true) { svPoll(); } else { svSchedule(); }
+  });
+}
+
+// --- typing -----------------------------------------------------------------
+// What to say for an answer that was not "sent". 409 and 403 carry the
+// server's own reason in the action envelope; 400 and 415 are plain text.
+function svSendProblem(status, message) {
+  if (status === 409 || status === 403) return message || "Not sent.";
+  if (status === 503) {
+    return "Not sent: typing is unavailable because the Chat and Terminal views are " +
+           "turned off on this machine (session_view = false in crr's config).";
+  }
+  if (status === 400 || status === 415) return "Not sent: " + (message || "the request was refused");
+  return "Not sent (error " + status + ")" + (message ? ": " + message : ".");
+}
+
+// POST /api/pane-input. `body` is {text}, {key} or both; the pid and the
+// session id the view was opened on are added here, always. The sid is a
+// check, not a target: the server refuses if the pid now holds another
+// conversation.
+function svSend(body, onOk) {
+  if (!svCan() || svState.sending) return;
+  var gen = svState.gen;
+  var mine = ++svState.sendSeq;
+  var payload = { pid: svState.pid };
+  if (body.text !== undefined) payload.text = body.text;
+  if (body.key !== undefined) payload.key = body.key;
+  payload.sid = svState.sid;
+  svState.sending = true;
+  svError("");
+  svShow("sv-sent", "");
+  svRenderGate();
+  fetch("/api/pane-input", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  })
+    .then(function (r) {
+      if (r.status === 401) { location.reload(); return null; }
+      return r.text().then(function (text) {
+        var j = null;
+        try { j = JSON.parse(text); } catch (e) { j = null; }
+        var message = j && typeof j.message === "string" ? j.message : (j ? "" : text);
+        return { status: r.status, ok: r.status === 200 && !!(j && j.ok), message: message };
+      });
+    })
+    .then(function (res) {
+      if (!res || gen !== svState.gen) return;
+      if (res.ok) {
+        if (onOk) onOk();
+        svShow("sv-sent", "Sent: " + (res.message || "ok"));
+      } else {
+        svError(svSendProblem(res.status, res.message));
+      }
+    }, function () {
+      if (gen === svState.gen) svError("Not sent: the request failed. Check the connection and try again.");
+    })
+    .then(function () {
+      // The view may have closed, or moved to the conversation's new pid,
+      // while this was out: the answer is not shown then, but the buttons
+      // must not be left waiting on it.
+      if (mine !== svState.sendSeq) return;
+      svState.sending = false;
+      if (!svState.open) return;
+      svRenderGate();
+      // Read again at once: to show what was typed, or, after a refusal, to
+      // learn what changed (the login went off, the session ended).
+      svPoll();
+    });
+}
+
+// The composer's Send is the message, then Enter, in ONE request. The
+// server types the text (a multi-line message as a single paste, so a
+// newline in it is not a submit), waits its configured beat, then presses
+// the key. Text sent alone would sit in the session's input line, unsent.
+function svSendMessage() {
+  var box = svEl("sv-text");
+  var text = box.value;
+  if (!text.trim()) { if (svCan()) box.focus(); return; }
+  svSend({ text: text, key: "Enter" }, function () {
+    box.value = "";
+    svState.chatPin = true;     // having just spoken, the reader wants the reply
+    svEl("sv-newer").hidden = true;
+  });
+}
+
+// The terminal's input line types exactly what is in it and presses
+// nothing: what answers a prompt is sometimes one letter and no Enter.
+function svTypeLine() {
+  var line = svEl("sv-line");
+  if (!line.value) { if (svCan()) line.focus(); return; }
+  svSend({ text: line.value }, function () { line.value = ""; });
+}
+
+// --- opening, tabs, closing ---------------------------------------------------
+function svSelectTab(tab, byUser) {
+  svState.tab = tab;
+  if (byUser) svState.tabChosen = true;
+  var chat = tab === "chat";
+  svEl("sv-tab-chat").setAttribute("aria-selected", chat ? "true" : "false");
+  svEl("sv-tab-term").setAttribute("aria-selected", chat ? "false" : "true");
+  svEl("sv-chat").hidden = !chat;
+  svEl("sv-term").hidden = chat;
+  if (!chat) svEl("sv-newer").hidden = true;
+  if (!svState.halt) svStatus("");
+  svRenderGate();
+  svPoll();
+}
+
+function openSessionView(s) {
+  // A draft belongs to the conversation it was written for.
+  if (svState.sid !== s.session_id) {
+    svEl("sv-text").value = "";
+    svEl("sv-line").value = "";
+  }
+  svState.gen++;
+  svState.open = true;
+  svState.pid = s.pid;
+  svState.openerPid = s.pid;
+  svState.sid = s.session_id;
+  svState.tabChosen = false;
+  svState.cursor = null;
+  svState.earlier = null;
+  svState.chatLoaded = false;
+  svState.gate = null;
+  svState.halt = null;
+  svState.haltText = "";
+  svState.gone = {};
+  svState.sending = false;
+  svState.sendSeq++;           // a send from the last time it was open is forgotten
+  svState.paneText = null;
+  svState.keysSig = null;
+  svState.chatPin = true;
+  svState.panePin = true;
+  svHeading(s);
+  svEl("sv-chat-list").textContent = "";
+  svEl("sv-pane").textContent = "";
+  svEl("sv-keys").textContent = "";
+  svEl("sv-earlier").hidden = true;
+  svEl("sv-start").hidden = true;
+  svEl("sv-newer").hidden = true;
+  svShow("sv-term-note", "");
+  svShow("sv-sent", "");
+  svError("");
+  svEl("sv-modal").classList.add("open");
+  svSelectTab("chat", false);   // reads the conversation
+  svStatus("Loading\u2026");
+  svEl("sv-tab-chat").focus();
+}
+
+// The card button for a pid, as the page has it NOW.
+function svCardButton(pid) {
+  var buttons = document.getElementById("sessions").getElementsByTagName("button");
+  for (var i = 0; i < buttons.length; i++) {
+    if (buttons[i].getAttribute("data-sv-pid") === String(pid)) return buttons[i];
+  }
+  return null;
+}
+
+function closeSessionView() {
+  if (!svState.open) return;
+  svState.open = false;
+  svState.gen++;               // an answer still on its way changes nothing
+  clearTimeout(svState.timer);
+  svState.timer = null;
+  svEl("sv-modal").classList.remove("open");
+  var back = svCardButton(svState.pid) || svCardButton(svState.openerPid);
+  if (back) back.focus();
+}
+
+svEl("sv-close").addEventListener("click", closeSessionView);
+svEl("sv-modal").addEventListener("click", function (e) {
+  if (e.target === this) { closeSessionView(); }   // click the backdrop to dismiss
+});
+// Escape closes this view only: capture phase, and the event stops here.
+document.addEventListener("keydown", function (e) {
+  if (e.key !== "Escape" || !svState.open) return;
+  e.stopPropagation();
+  closeSessionView();
+}, true);
+svEl("sv-tab-chat").addEventListener("click", function () { svSelectTab("chat", true); });
+svEl("sv-tab-term").addEventListener("click", function () { svSelectTab("term", true); });
+// Left/Right move between the two tabs, as a tab list does.
+svEl("sv-tabs").addEventListener("keydown", function (e) {
+  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+  var next = svState.tab === "chat" ? "term" : "chat";
+  svSelectTab(next, true);
+  svEl(next === "chat" ? "sv-tab-chat" : "sv-tab-term").focus();
+});
+// An ended session can still be read back: its conversation is on disk.
+svEl("sv-earlier").addEventListener("click", function () {
+  var btn = this;
+  if (!svState.open || !svState.earlier) return;
+  if (svState.halt && svState.halt !== "ended") return;
+  btn.disabled = true;
+  svLoadChat("before").then(function () { btn.disabled = false; },
+                            function () { btn.disabled = false; });
+});
+svEl("sv-newer").addEventListener("click", function () {
+  svState.chatPin = true;
+  svPin();
+  this.hidden = true;
+});
+// Where the reader is, from their own scrolling. A hidden panel reports
+// nothing useful (no size), so its answer is kept from when it was showing.
+svEl("sv-chat").addEventListener("scroll", function () {
+  if (svState.tab !== "chat") return;
+  svState.chatPin = svAtBottom(this);
+  if (svState.chatPin) svEl("sv-newer").hidden = true;
+});
+svEl("sv-pane").addEventListener("scroll", function () {
+  if (svState.tab !== "term") return;
+  svState.panePin = svAtBottom(this);
+});
+svEl("sv-send").addEventListener("click", svSendMessage);
+// Enter is a new line in a message; Ctrl+Enter (or Cmd+Enter) sends it.
+svEl("sv-text").addEventListener("keydown", function (e) {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); svSendMessage(); }
+});
+svEl("sv-type").addEventListener("click", svTypeLine);
+svEl("sv-line").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") { e.preventDefault(); svTypeLine(); }
+});
+svEl("sv-gate-settings").addEventListener("click", function () {
+  closeSessionView();
+  document.getElementById("admin-btn").click();   // opens Settings as the gear does
+});
+// A hidden tab reads nothing; a tab shown again reads at once.
+document.addEventListener("visibilitychange", function () {
+  if (!svState.open) return;
+  if (document.hidden) {
+    clearTimeout(svState.timer);
+    svState.timer = null;
+  } else {
+    svPoll();
+  }
+});
+
+// --- New session: the folder picker ---------------------------------------
+// GET /api/dirs lists one folder's subfolders (never files); POST
+// /api/new-session starts a fresh claude in the chosen one. Around the
+// listing sit the extras the same answer describes: a first prompt, how
+// many sessions are running against the limit, New folder (POST
+// /api/mkdir), Clone (POST /api/clone) and pinned folders (POST /api/pins).
+// Folder names, paths, repository addresses and every message the server
+// sends back (git's own error text among them, part of which a remote
+// server chose) are untrusted text -> textContent only, exactly like
+// cwd/last_prompt on a card.
+// `seq` numbers the listing requests. A reply is used only if nothing newer
+// has happened since it was sent: a later tap, a keystroke in the path box, or
+// Start. Without it a slow listing (a phone on a weak link) could land after
+// the user typed a path and put the OLD folder back in the box — and Start
+// would then open a session somewhere they did not choose.
+// `xseq` does the same for the facts that do not belong to one folder (the
+// pins, the limits, what is on offer): the newest answer wins, and they can
+// be asked again (nsRefresh) without touching the path box or the listing.
+// Nothing is offered on the strength of no answer: until a listing says a
+// prompt or a clone would be accepted, `prompt` and `clone` are null.
+var nsState = {
+  path: "", parent: null, home: "", trusted: null, hidden: false, busy: false, seq: 0,
+  xseq: 0, prompt: null, clone: null, promptMax: null, maxLive: 0, live: null,
+  pinned: [], pinnedDegraded: false, pinBusy: false, mkdirBusy: false,
+  cloning: false, cloneOpen: null, tool: null, atLimit: false, promptOver: false
+};
+// From this share of the prompt's byte limit on, the picker shows how many
+// bytes are left. Below it the count would only be noise.
+var NS_PROMPT_NEAR = 0.8;
+
+function nsEl(id) { return document.getElementById(id); }
+
+function nsError(text) {
+  var e = document.getElementById("ns-error");
+  e.textContent = text || "";
+  e.hidden = !text;
+}
+
+// The last two path components: enough to tell two "src" folders apart on a
+// chip without spending a phone's whole width on one path.
+function nsShort(path) {
+  var parts = path.split("/").filter(function (x) { return x; });
+  return parts.length ? parts.slice(-2).join("/") : "/";
+}
+
+// One of the picker's POSTs. Resolves to null when signed out (the page
+// reloads, which serves the login page: the same answer the sessions poll
+// gives), else to what the server said. `ok` needs both a 200 and the
+// body's own ok; `message` is the envelope's, or the plain text of an
+// answer that was not JSON (a 400, a 503).
+function nsPost(url, body) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  }).then(function (r) {
+    if (r.status === 401) { location.reload(); return null; }
+    return r.text().then(function (text) {
+      var j = null;
+      try { j = JSON.parse(text); } catch (e) { j = null; }
+      if (!j || typeof j !== "object") j = null;
+      return {
+        status: r.status,
+        ok: r.status === 200 && !!(j && j.ok),
+        message: j ? (typeof j.message === "string" ? j.message : "") : (text || ("error " + r.status)),
+        path: j && typeof j.path === "string" ? j.path : null,
+        degraded: !!(j && j.degraded)
+      };
+    });
+  });
+}
+
+function nsTrustNote() {
+  var warn = document.getElementById("ns-warn");
+  var typed = document.getElementById("ns-path").value.trim();
+  // The answer is for the listed folder only; say nothing about a path that
+  // has been typed but not opened yet.
+  var show = nsState.trusted === false && typed === nsState.path;
+  warn.hidden = !show;
+  warn.textContent = show
+    ? "Claude Code has not been trusted in this folder. A git repository needs its own trust, even inside a folder you already trusted. A new session here stops at its folder-trust prompt, which has to be answered on this machine (crr shows the tmux command) before you can use it from your phone."
+    : "";
+}
+
+// --- first prompt -----------------------------------------------------------
+// The size limit is in UTF-8 bytes, because that is what the server counts
+// (and what tmux and the kernel count): an accented letter is two, an emoji
+// four. String length would let a prompt through that the server refuses.
+function nsBytes(text) { return new TextEncoder().encode(text).length; }
+
+// The prompt to send: exactly what was typed (the server never trims it, so
+// neither does the page), or null for none. Blank text is no prompt, and
+// nothing is sent unless the last listing said a prompt would be accepted.
+function nsPromptText() {
+  if (nsState.prompt !== "available") return null;
+  var text = nsEl("ns-prompt").value;
+  return text.trim() ? text : null;
+}
+
+function nsPromptCount() {
+  var count = nsEl("ns-prompt-count");
+  var text = nsPromptText();
+  var max = nsState.promptMax;
+  var show = "", over = false;
+  if (text !== null && max) {
+    var used = nsBytes(text);
+    if (used > max) {
+      over = true;
+      show = (used - max) + " bytes over the limit of " + max + ". Shorten the prompt to start.";
+    } else if (used >= max * NS_PROMPT_NEAR) {
+      show = (max - used) + " of " + max + " bytes left";
+    }
+  }
+  count.textContent = show;
+  count.hidden = !show;
+  count.className = over ? "over" : "";
+  nsState.promptOver = over;
+  nsGate();
+}
+
+function nsRenderPrompt() {
+  var can = nsState.prompt === "available";
+  var gate = nsState.prompt === "login-required";
+  nsEl("ns-prompt-wrap").hidden = !can;
+  nsEl("ns-prompt").disabled = !can;
+  // The login is the one reason the user can fix from this page: the same
+  // words and the same button the Chat view uses for typing into a session.
+  nsEl("ns-prompt-gate").hidden = !gate;
+  nsEl("ns-prompt-gate-text").textContent = gate
+    ? "A first prompt needs the dashboard login. Open Settings, set a passphrase under Dashboard Login, and sign in. You can still start the session without a prompt."
+    : "";
+  nsPromptCount();
+}
+
+// --- session limit ----------------------------------------------------------
+function nsRenderLimit() {
+  var max = nsState.maxLive, live = nsState.live;
+  var text = "", full = false;
+  if (max > 0) {
+    if (live === null) {
+      // Unknown is not zero, and it is not "full" either: the server decides.
+      text = "Sessions started here: could not count how many are running (the limit is " + max + ").";
+    } else if (live >= max) {
+      full = true;
+      text = live + " of " + max + " sessions started here are running: the limit (new_session_max_live) is reached. Close one to start another.";
+    } else {
+      text = live + " of " + max + " running";
+    }
+  }
+  var box = nsEl("ns-limit");
+  nsEl("ns-limit-text").textContent = text;
+  box.hidden = !text;
+  box.className = full ? "full" : "";
+  // The count is as old as the listing. At the limit, where it blocks
+  // Start, it can be asked again.
+  nsEl("ns-limit-check").hidden = !full;
+  nsState.atLimit = full;
+  nsGate();
+}
+
+// Start is off while a start is out, at the session limit, and for a prompt
+// over its size limit; the reason is on screen beside what caused it.
+function nsGate() {
+  var btn = nsEl("ns-start");
+  var why = nsState.atLimit ? "The limit on running sessions is reached."
+    : nsState.promptOver ? "The first prompt is over its size limit."
+    : "";
+  btn.disabled = nsState.busy || !!why;
+  btn.title = why || "Start a new claude in the folder shown in the path box";
+}
+
+// --- pinned folders ---------------------------------------------------------
+function nsIsPinned(path) {
+  return nsState.pinned.some(function (p) { return p.path === path; });
+}
+
+function nsRenderPins() {
+  var row = nsEl("ns-pins");
+  row.textContent = "";
+  var pins = nsState.pinned;
+  row.hidden = !pins.length;
+  if (pins.length) {
+    var label = el("span", "tools-label");
+    label.textContent = "Pinned";
+    row.appendChild(label);
+  }
+  pins.forEach(function (pin) {
+    var group = el("span", "ns-pin-group");
+    var chip;
+    if (pin.exists === false) {
+      // Gone from the disk: listed so it can be unpinned, not a way in.
+      chip = el("span", "ns-chip ns-pin-missing");
+      chip.textContent = nsShort(pin.path) + " (missing)";
+      chip.title = pin.path + " is no longer a folder on this machine.";
+    } else {
+      chip = el("button", "ns-chip");
+      chip.type = "button";
+      // null = the host could not check it. That is not "missing".
+      chip.textContent = nsShort(pin.path) + (pin.exists === true ? "" : " (not checked)");
+      chip.title = pin.exists === true ? pin.path
+        : pin.path + ": crr could not check whether this folder is still there.";
+      chip.addEventListener("click", function () { nsLoad(pin.path); });
+    }
+    group.appendChild(chip);
+    if (pin.exists !== true) {
+      // A folder that cannot be opened cannot be unpinned from inside it.
+      var x = el("button", "ns-unpin");
+      x.type = "button";
+      x.textContent = "\u00d7";
+      x.title = "Unpin " + pin.path;
+      x.setAttribute("aria-label", "Unpin " + pin.path);
+      x.disabled = nsState.pinBusy || nsState.pinnedDegraded;
+      x.addEventListener("click", function () { nsPin("unpin", pin.path); });
+      group.appendChild(x);
+    }
+    row.appendChild(group);
+  });
+  // An unreadable store reads as an empty list. Say so: an empty row here is
+  // not "no pins", and the server will not write over a file it cannot read.
+  var note = nsEl("ns-pins-note");
+  note.hidden = !nsState.pinnedDegraded;
+  note.textContent = nsState.pinnedDegraded
+    ? "Your pinned folders could not be read (pinned_folders.json in crr's state directory), so none are shown and none can be changed. Repair or delete that file on the host."
+    : "";
+  // The toggle is for the LISTED folder, never a path typed and not opened.
+  var btn = nsEl("ns-pin");
+  var here = nsIsPinned(nsState.path);
+  btn.textContent = here ? "\u2605 Unpin" : "\u2606 Pin";
+  btn.setAttribute("aria-pressed", here ? "true" : "false");
+  btn.title = here ? "Remove the folder listed below from your pinned folders"
+    : "Pin the folder listed below, so it is one tap away on every device";
+  btn.disabled = !nsState.path || nsState.pinnedDegraded || nsState.pinBusy;
+}
+
+function nsPin(op, path) {
+  if (nsState.pinBusy || nsState.pinnedDegraded || !path) return;
+  nsState.pinBusy = true;
+  nsRenderPins();
+  nsPost("/api/pins", { op: op, path: path })
+    .then(function (res) {
+      if (!res) return;
+      if (!res.ok) { nsError(res.message || "could not change the pinned folders"); return; }
+      nsError("");
+      // The row is what the server holds, read back; never assumed.
+      nsRefresh();
+    })
+    .catch(function () { nsError("request failed"); })
+    .finally(function () {
+      nsState.pinBusy = false;
+      nsRenderPins();
+    });
+}
+
+function nsPinToggle() {
+  nsPin(nsIsPinned(nsState.path) ? "unpin" : "pin", nsState.path);
+}
+
+// --- New folder and Clone ---------------------------------------------------
+// Both act in the LISTED folder (the one the server confirmed), and each
+// form says which that is.
+function nsRenderTools() {
+  var canClone = nsState.clone === "available";
+  if (!canClone && nsState.tool === "clone") nsState.tool = null;
+  nsEl("ns-clone-toggle").hidden = !canClone;
+  // Why Clone is not there, when the user could do something about it.
+  // Switched off in the config ("off") is the owner's choice: nothing.
+  var why = nsState.clone === "login-required"
+    ? "Cloning a repository needs the dashboard login: set a passphrase in Settings and sign in."
+    : nsState.clone === "no-git"
+      ? "Cloning a repository is not available: git is not installed where the dashboard runs."
+      : "";
+  nsEl("ns-clone-why").textContent = why;
+  nsEl("ns-clone-why").hidden = !why;
+  nsEl("ns-mkdir").hidden = nsState.tool !== "mkdir";
+  nsEl("ns-clone").hidden = nsState.tool !== "clone";
+  nsEl("ns-mkdir-toggle").setAttribute("aria-expanded", nsState.tool === "mkdir" ? "true" : "false");
+  nsEl("ns-clone-toggle").setAttribute("aria-expanded", nsState.tool === "clone" ? "true" : "false");
+  nsEl("ns-mkdir-toggle").disabled = !nsState.path;
+  nsEl("ns-mkdir-where").textContent = "New folder inside " + nsState.path;
+  nsEl("ns-clone-where").textContent = "Clone into a new folder inside " + nsState.path;
+  nsEl("ns-mkdir-go").disabled = nsState.mkdirBusy;
+  // One clone at a time: while one is out, the form cannot send another.
+  nsEl("ns-clone-go").disabled = nsState.cloning;
+  nsEl("ns-clone-go").textContent = nsState.cloning ? "Cloning\u2026" : "Clone";
+  nsEl("ns-clone-url").disabled = nsState.cloning;
+  nsEl("ns-clone-name").disabled = nsState.cloning;
+}
+
+function nsTool(which) {
+  nsState.tool = nsState.tool === which ? null : which;
+  nsRenderTools();
+  if (nsState.tool === "mkdir") nsEl("ns-mkdir-name").focus();
+  if (nsState.tool === "clone" && !nsState.cloning) nsEl("ns-clone-url").focus();
+}
+
+function nsMkdirMsg(text) {
+  var e = nsEl("ns-mkdir-msg");
+  e.textContent = text || "";
+  e.hidden = !text;
+}
+
+function nsMkdir() {
+  if (nsState.mkdirBusy || !nsState.path) return;
+  var field = nsEl("ns-mkdir-name");
+  // A name that begins or ends with a space is refused by the server, and
+  // a phone's keyboard adds one after a suggestion: trimmed here.
+  var name = field.value.trim();
+  if (!name) { nsMkdirMsg("Type a name for the new folder."); return; }
+  nsState.mkdirBusy = true;
+  nsMkdirMsg("");
+  nsRenderTools();
+  nsPost("/api/mkdir", { parent: nsState.path, name: name })
+    .then(function (res) {
+      if (!res) return;
+      if (!res.ok || res.path === null) {
+        // The typed name stays in the box, to be corrected.
+        nsMkdirMsg(res.message || "could not create the folder");
+        return;
+      }
+      field.value = "";
+      nsState.tool = null;
+      nsLoad(res.path);   // the folder the server says it made
+    })
+    .catch(function () { nsMkdirMsg("request failed"); })
+    .finally(function () {
+      nsState.mkdirBusy = false;
+      nsRenderTools();
+    });
+}
+
+// The clone's progress and its result. Not cleared by a new listing or by
+// closing the picker: a clone can outlast both, and its answer must still
+// be there when the user looks again. `kind` is "busy", "ok" or "err";
+// `openPath` adds a button to a clone the picker did not move into.
+function nsCloneStatus(text, kind, openPath) {
+  var box = nsEl("ns-clone-status");
+  nsEl("ns-clone-status-text").textContent = text || "";
+  box.className = text ? kind : "";
+  box.hidden = !text;
+  nsState.cloneOpen = openPath || null;
+  nsEl("ns-clone-open").hidden = !nsState.cloneOpen;
+  nsEl("ns-clone-dismiss").hidden = !text || kind === "busy";
+}
+
+function nsCloneDone(ok, text, path, parent) {
+  var open = nsEl("ns-modal").classList.contains("open");
+  if (ok) {
+    // Go into the clone only if the user is still where they started it.
+    // Otherwise the path box would change under them, and Start would open
+    // a session in a folder they did not choose: offer the way instead.
+    var still = nsState.path === parent && nsEl("ns-path").value.trim() === parent;
+    nsCloneStatus(text, "ok", still ? null : path);
+    if (still) {
+      if (open) nsLoad(path);
+      else nsState.path = path;   // the picker reopens in the clone
+    }
+  } else {
+    nsCloneStatus(text, "err", null);
+  }
+  // Closed meanwhile: the notice bar is what is on screen.
+  if (!open) showNotice(text, ok ? "ok" : "error", ok ? {} : { sticky: true });
+}
+
+function nsClone() {
+  if (nsState.cloning || nsState.clone !== "available" || !nsState.path) return;
+  var parent = nsState.path;
+  var urlField = nsEl("ns-clone-url"), nameField = nsEl("ns-clone-name");
+  // The server refuses an address with a space in it rather than repair
+  // it; a pasted address usually has one at an end.
+  var url = urlField.value.trim();
+  var name = nameField.value.trim();
+  if (!url) { nsCloneStatus("Type the address of the repository to clone.", "err", null); return; }
+  var body = { parent: parent, url: url };
+  if (name) body.name = name;
+  nsState.cloning = true;
+  nsCloneStatus("Cloning " + url + "\u2026 This can take a minute or two. You can keep browsing " +
+                "or close this window: the result is shown here.", "busy", null);
+  nsRenderTools();
+  nsPost("/api/clone", body)
+    .then(function (res) {
+      if (!res) return;
+      if (!res.ok || res.path === null) {
+        nsCloneDone(false, res.message || "could not clone the repository", null, parent);
+        return;
+      }
+      urlField.value = "";
+      nameField.value = "";
+      if (nsState.tool === "clone") nsState.tool = null;
+      nsCloneDone(true, res.message || ("cloned into " + res.path), res.path, parent);
+    })
+    .catch(function () {
+      // No answer is not a failed clone: the host may still be at it.
+      nsCloneDone(false, "The connection was lost before the answer arrived. The clone may still " +
+                         "finish on the host: look in " + parent + " before trying again.", null, parent);
+    })
+    .finally(function () {
+      nsState.cloning = false;
+      nsRenderTools();
+    });
+}
+
+// --- what the listing says about everything else ----------------------------
+function nsRenderExtras(data) {
+  var limits = data.limits && typeof data.limits === "object" ? data.limits : {};
+  nsState.prompt = data.prompt === "available" || data.prompt === "login-required" ? data.prompt : null;
+  nsState.clone = typeof data.clone === "string" ? data.clone : null;
+  nsState.promptMax = typeof limits.prompt_max_bytes === "number" ? limits.prompt_max_bytes : null;
+  nsState.maxLive = typeof limits.max_live === "number" ? limits.max_live : 0;
+  nsState.live = typeof limits.live === "number" ? limits.live : null;
+  nsState.pinned = (Array.isArray(data.pinned) ? data.pinned : []).filter(function (p) {
+    return p && typeof p.path === "string";
+  });
+  nsState.pinnedDegraded = data.pinned_degraded === true;
+  nsRenderPins();
+  nsRenderTools();
+  nsRenderPrompt();
+  nsRenderLimit();
+}
+
+function nsRender(data, x) {
+  nsState.path = data.path;
+  nsState.parent = data.parent;
+  nsState.home = data.home;
+  nsState.trusted = data.trusted;
+  document.getElementById("ns-path").value = data.path;
+  document.getElementById("ns-up").disabled = data.parent === null;
+  nsError("");
+  nsTrustNote();
+  if (x === nsState.xseq) {
+    nsRenderExtras(data);
+  } else {
+    // A newer answer already holds those facts; the pin toggle and the
+    // forms still follow the folder.
+    nsRenderPins();
+    nsRenderTools();
+  }
+
+  var recent = document.getElementById("ns-recent");
+  recent.textContent = "";
+  var suggested = data.suggested || [];
+  recent.hidden = !suggested.length;
+  if (suggested.length) {
+    var label = el("span", "tools-label");
+    label.textContent = "Recent";
+    recent.appendChild(label);
+    suggested.forEach(function (folder) {
+      var chip = el("button", "ns-chip");
+      chip.type = "button";
+      chip.textContent = nsShort(folder);
+      chip.title = folder;
+      chip.addEventListener("click", function () { nsLoad(folder); });
+      recent.appendChild(chip);
+    });
+  }
+
+  var list = document.getElementById("ns-list");
+  list.textContent = "";
+  var entries = data.entries || [];
+  if (!entries.length) {
+    var none = el("div", "ev");
+    none.textContent = data.hidden ? "no subfolders" : "no subfolders (hidden ones are not shown)";
+    list.appendChild(none);
+  }
+  entries.forEach(function (entry) {
+    var row = el("button", "ns-row");
+    row.type = "button";
+    row.textContent = entry.name;
+    row.addEventListener("click", function () { nsLoad(entry.path); });
+    list.appendChild(row);
+  });
+  list.scrollTop = 0;
+  // A capped listing must never read as the whole folder (the same
+  // no-silent-caps rule as recall and the discoverable list).
+  document.getElementById("ns-count").textContent = data.truncated
+    ? ("first " + entries.length + " subfolders shown — type a path to reach the rest")
+    : (entries.length + (entries.length === 1 ? " subfolder" : " subfolders"));
+}
+
+function nsDirsUrl(path) {
+  return "/api/dirs?path=" + encodeURIComponent(path || "") + (nsState.hidden ? "&hidden=1" : "");
+}
+
+function nsLoad(path) {
+  var seq = ++nsState.seq;
+  var x = ++nsState.xseq;
+  fetch(nsDirsUrl(path))
+    .then(function (r) {
+      // Signed out: reload, which serves the login page.
+      if (r.status === 401) { location.reload(); return null; }
+      if (r.ok) return r.json();
+      return r.text().then(function (text) {
+        // 404 with no detail is the endpoint itself missing: the feature is
+        // switched off (new_session = false), not a bad path.
+        if (r.status === 404 && text === "not found") {
+          throw new Error("New sessions are turned off on this machine (new_session in config.toml).");
+        }
+        throw new Error((path || "that folder") + ": " + (text || ("error " + r.status)));
+      });
+    })
+    .then(function (data) { if (data && seq === nsState.seq) { nsRender(data, x); } })
+    .catch(function (err) {
+      if (seq !== nsState.seq) return;
+      // Keep the listing that is already there: a typo in the path box
+      // should not cost the user their place.
+      nsError(err && err.message ? err.message : "could not list that folder");
+    });
+}
+
+// Ask again for the pins, the limits and what is on offer, and touch
+// nothing else: not the path box (the user may be typing in it), not the
+// listing, not an error that is on screen.
+function nsRefresh() {
+  var x = ++nsState.xseq;
+  fetch(nsDirsUrl(nsState.path))
+    .then(function (r) {
+      if (r.status === 401) { location.reload(); return null; }
+      if (!r.ok) throw new Error("error " + r.status);
+      return r.json();
+    })
+    .then(function (data) { if (data && x === nsState.xseq) { nsRenderExtras(data); } })
+    .catch(function () {
+      if (x !== nsState.xseq) return;
+      // Never in place of a refusal that is on screen: that one matters more.
+      if (!nsEl("ns-error").hidden) return;
+      nsError("Could not refresh the pinned folders and the session count. Close this window and open it again.");
+    });
+}
+
+function openNewSession() {
+  nsError("");
+  document.getElementById("ns-modal").classList.add("open");
+  nsLoad(nsState.path);   // "" the first time -> the home folder
+}
+function closeNewSession() {
+  document.getElementById("ns-modal").classList.remove("open");
+}
+
+function nsStart() {
+  if (nsState.busy || nsState.atLimit || nsState.promptOver) return;
+  var cwd = document.getElementById("ns-path").value.trim();
+  if (!cwd) { nsError("Pick or type a folder first."); return; }
+  var btn = document.getElementById("ns-start");
+  // The folder, and a first prompt when there is one: an empty box sends no
+  // `prompt` key at all. No flags ride along.
+  var body = { cwd: cwd };
+  var prompt = nsPromptText();
+  if (prompt !== null) body.prompt = prompt;
+  nsState.seq++;   // a listing still in flight must not touch the picker now
+  nsState.busy = true;
+  nsGate();
+  btn.textContent = "Starting\u2026";
+  nsError("");
+  nsPost("/api/new-session", body)
+    .then(function (res) {
+      if (!res) return;
+      if (!res.ok) {
+        // Shown in the picker, which stays open: the notice bar sits behind
+        // it. The prompt stays in its box, to be corrected.
+        nsError(res.message || "could not start a session");
+        // A refusal may be the limit: show the count as it is now.
+        nsRefresh();
+        return;
+      }
+      nsEl("ns-prompt").value = "";
+      nsPromptCount();
+      closeNewSession();
+      // Degraded = started, but waiting at a prompt nobody is there to
+      // answer. Sticky, because it carries the tmux command to copy.
+      showNotice(res.message || "started", res.degraded ? "warn" : "ok",
+                 res.degraded ? { sticky: true } : {});
+      pollSessions();
+    })
+    .catch(function () { nsError("request failed"); })
+    .finally(function () {
+      nsState.busy = false;
+      btn.textContent = "Start session here";
+      nsGate();
+    });
+}
+
+document.getElementById("new-session-btn").addEventListener("click", openNewSession);
+document.getElementById("ns-close").addEventListener("click", closeNewSession);
+document.getElementById("ns-modal").addEventListener("click", function (e) {
+  if (e.target === this) { closeNewSession(); }   // click the backdrop to dismiss
+});
+document.addEventListener("keydown", function (e) {
+  if (e.key === "Escape") { closeNewSession(); }
+});
+document.getElementById("ns-up").addEventListener("click", function () {
+  if (nsState.parent !== null) { nsLoad(nsState.parent); }
+});
+document.getElementById("ns-home").addEventListener("click", function () { nsLoad(""); });
+document.getElementById("ns-go").addEventListener("click", function () {
+  nsLoad(document.getElementById("ns-path").value.trim());
+});
+document.getElementById("ns-path").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") { e.preventDefault(); nsLoad(this.value.trim()); }
+});
+document.getElementById("ns-path").addEventListener("input", function () {
+  nsState.seq++;   // what the user is typing wins over a listing in flight
+  nsTrustNote();
+});
+document.getElementById("ns-hidden").addEventListener("change", function () {
+  nsState.hidden = this.checked;
+  nsLoad(nsState.path);
+});
+document.getElementById("ns-start").addEventListener("click", nsStart);
+nsEl("ns-prompt").addEventListener("input", nsPromptCount);
+nsEl("ns-prompt-settings").addEventListener("click", function () {
+  closeNewSession();
+  document.getElementById("admin-btn").click();   // opens Settings as the gear does
+});
+nsEl("ns-limit-check").addEventListener("click", nsRefresh);
+nsEl("ns-pin").addEventListener("click", nsPinToggle);
+nsEl("ns-mkdir-toggle").addEventListener("click", function () { nsTool("mkdir"); });
+nsEl("ns-clone-toggle").addEventListener("click", function () { nsTool("clone"); });
+nsEl("ns-mkdir-go").addEventListener("click", nsMkdir);
+nsEl("ns-clone-go").addEventListener("click", nsClone);
+// Enter in one of these fields submits that control and nothing else: it is
+// never a way to start a session.
+function nsEnter(id, submit) {
+  nsEl(id).addEventListener("keydown", function (e) {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    e.stopPropagation();
+    submit();
+  });
+}
+nsEnter("ns-mkdir-name", nsMkdir);
+nsEnter("ns-clone-url", nsClone);
+nsEnter("ns-clone-name", nsClone);
+nsEl("ns-clone-open").addEventListener("click", function () {
+  var path = nsState.cloneOpen;
+  if (!path) return;
+  nsCloneStatus("", "", null);
+  nsLoad(path);
+});
+nsEl("ns-clone-dismiss").addEventListener("click", function () { nsCloneStatus("", "", null); });
 
 pollSessions();
 pollVersion();

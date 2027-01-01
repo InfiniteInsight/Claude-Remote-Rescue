@@ -12,7 +12,7 @@ way: adapters import core to implement these, never the reverse.
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple, Protocol, Sequence, runtime_checkable
+from typing import Any, Mapping, NamedTuple, Protocol, Sequence, runtime_checkable
 
 
 class ResumeProcess(NamedTuple):
@@ -28,6 +28,34 @@ class ResumeProcess(NamedTuple):
     pid: int
     ppid: int
     pgid: int
+
+
+class RunningSessions(NamedTuple):
+    """The conversations a live claude is running right now, kept apart by
+    the evidence for each (#160). Returned by
+    ``ProcessController.running_sessions``.
+
+    ``named``: a live claude names it on its command line (``--resume <sid>``,
+    ``--session-id <sid>``). This is also the set ``find_resume_process`` can
+    find, so it is the set Take over can act on.
+
+    ``stated``: a live claude's own state file carries it. That covers what a
+    command line cannot show: a plain ``claude``, a ``--continue``, and a
+    conversation switched with an in-session ``/resume``. Each file counted
+    only after its pid was confirmed to still be the process that wrote it
+    (``process_identity.still_the_writer``), so a file left by a crash holds
+    nothing. Detection only: nothing is signalled on this evidence.
+
+    A conversation is usually in both. ``sids`` is the union, and is what
+    "is it running?" should ask.
+    """
+
+    named: frozenset[str]
+    stated: frozenset[str]
+
+    @property
+    def sids(self) -> frozenset[str]:
+        return self.named | self.stated
 
 
 @runtime_checkable
@@ -117,14 +145,29 @@ class ProcessController(Protocol):
         window. Raises OSError if the initial signal cannot be delivered."""
         ...
 
-    def resume_session_ids(self) -> set[str]:
-        """Every session id a live claude names on its command line.
+    def running_sessions(self) -> "RunningSessions":
+        """Every conversation a live claude is running, from ONE process
+        snapshot: those named on a command line, and those a live claude's
+        own state file carries (#160).
 
-        The BATCH counterpart to ``find_resume_process`` (parallel to
-        ``controlling_ttys`` vs ``has_controlling_tty``): one probe answers
-        "already running?" for a whole page of discoverable rows, or a whole
-        revive sweep. An inconclusive probe degrades to an empty set, never a
-        fabricated answer."""
+        One probe answers "already running?" for a whole page of
+        discoverable rows, or a whole revive sweep. Tri-state underneath: a
+        state file counts only when its pid is CONFIRMED to be the process
+        that wrote it, so "dead", "recycled" and "could not tell" all leave
+        the conversation out. An inconclusive process snapshot degrades to
+        two empty sets, never a fabricated answer, and a caller that revives
+        on "not running" then revives as it did before this source existed.
+        """
+        ...
+
+    def resume_session_ids(self) -> set[str]:
+        """``running_sessions().sids`` as a plain set: every session id a
+        live claude is running, whichever way it is known.
+
+        The name is from when the command line was the only source. It is
+        kept because callers ask exactly this question, "already running?",
+        and a caller that needs to know whether Take over could stop the
+        process asks ``running_sessions().named`` instead."""
         ...
 
     def find_resume_process(self, session_id: str) -> "ResumeProcess | None":
@@ -143,6 +186,11 @@ class ProcessController(Protocol):
         before killing (closing the resolve-to-kill race), and it signals
         by the returned ``pgid`` — never by re-running this pattern match
         at kill time.
+
+        It does NOT find a conversation that only a state file names
+        (``RunningSessions.stated``), on purpose. What this returns gets
+        killed, and a file's word for which conversation a process is on has
+        not been checked against a real Claude Code closely enough for that.
         """
         ...
 
@@ -214,6 +262,51 @@ class TmuxSpawner(Protocol):
         ...
 
 
+class PaneSnapshot(NamedTuple):
+    """What a PaneIO read of one tmux pane returned: its text as plain
+    characters (no colours, no cursor addressing) and its size in cells.
+    ``cols``/``rows`` are None when tmux did not report them; the text is
+    still the pane's."""
+
+    text: str
+    cols: int | None
+    rows: int | None
+
+
+class PaneIO(Protocol):
+    """Read a tmux session's pane and type into it (the dashboard's Terminal
+    and Chat views). A separate port from ``TmuxSpawner`` on purpose: code
+    that only revives sessions gets no way to type into one.
+
+    Every method addresses a session by its EXACT name (never a prefix), and
+    none raises. The caller passes only a name crr journaled itself and has
+    just confirmed live through ``list_sessions``; nothing a client sent is
+    ever a tmux target.
+    """
+
+    def list_sessions(self) -> set[str] | None:
+        """As ``TmuxSpawner.list_sessions``: None is "could not tell"."""
+        ...
+
+    def read_pane(self, name: str, scrollback_lines: int) -> PaneSnapshot | None:
+        """The pane's visible screen plus up to ``scrollback_lines`` of
+        history above it, or None when it could not be read."""
+        ...
+
+    def type_text(self, name: str, text: str, *, bracketed: bool) -> bool:
+        """Put ``text`` into the pane LITERALLY: no word of it is read as a
+        key name, an option or a command. ``bracketed`` pastes it as one
+        bracketed paste (when the program in the pane asked for that), so a
+        newline inside it is text rather than a submit. True only when tmux
+        accepted it."""
+        ...
+
+    def press_key(self, name: str, key: str) -> bool:
+        """Press one key, named as tmux names it (``crr.core.pane.KEYS``
+        holds the only names crr sends). True only when tmux accepted it."""
+        ...
+
+
 class TabSpawnTimeout(Exception):
     """The spawn command did not finish in time — NOT proof no tab opened.
 
@@ -248,6 +341,60 @@ class TabSpawner(Protocol):
 
     def open_tab(self, argv: Sequence[str], cwd: str | None = None) -> None:
         """Open a visible tab running ``argv`` (optionally ``cd`` to cwd)."""
+        ...
+
+
+@runtime_checkable
+class TrayQueue(Protocol):
+    """The tab requests crr hands to the Windows tray app, and the app's
+    heartbeat (#161). The shapes and every state change are pure functions in
+    ``crr.core.tray_handoff``; an implementation only has to apply each one
+    ATOMICALLY against the others, so that a claim and a withdrawal of the
+    same request can never both succeed.
+
+    Two sides use it. crr's spawn tier calls ``heartbeat``, ``enqueue``,
+    ``get``, ``withdraw`` and ``forget``; the app, through ``crr tray poll``
+    and ``crr tray done``, reaches ``poll`` and ``complete``.
+
+    ``heartbeat`` and ``get`` may raise (``OSError``, ``ContractError``) when
+    the store cannot be read; so may every writer. None of them answers a
+    guess: a store that cannot be read is an unknown, and the caller decides
+    what an unknown means where it stands.
+    """
+
+    def heartbeat(self) -> Mapping[str, Any] | None:
+        """The app's last recorded poll, or None when there is none."""
+        ...
+
+    def enqueue(self, request: Mapping[str, Any], *, now: float, retention: float) -> None:
+        """Add a pending request (and drop records older than ``retention``)."""
+        ...
+
+    def get(self, request_id: str) -> Mapping[str, Any] | None:
+        """The request as it stands now, or None when the queue has none."""
+        ...
+
+    def withdraw(self, request_id: str) -> str:
+        """Withdraw the request if, and only if, it is still pending. Returns
+        the state it is in afterwards (``"missing"`` when it is gone): only
+        ``"withdrawn"`` means no app will ever be handed it."""
+        ...
+
+    def forget(self, request_id: str) -> None:
+        """Remove a request its requester has finished reading."""
+        ...
+
+    def poll(self, heartbeat: Mapping[str, Any], *, now: float, claim_timeout: float,
+             retention: float) -> list[dict[str, Any]]:
+        """Record ``heartbeat`` and claim every pending request, returning
+        the claimed ones. A pending request older than ``claim_timeout`` is
+        withdrawn instead, never returned."""
+        ...
+
+    def complete(self, request_id: str, *, ok: bool | None, detail: str, now: float) -> str:
+        """Record the app's answer for a request it claimed. Returns
+        ``"recorded"``, or the state that refused it (``"missing"`` when the
+        queue has no such request)."""
         ...
 
 
@@ -312,6 +459,65 @@ class TranscriptSource(Protocol):
     def last_turn(self, session_id: str) -> float | None:
         """Epoch seconds of the newest real turn (a user prompt or assistant
         record), or None when there is none or it can't be read (#167)."""
+        ...
+
+
+class ChatMark(NamedTuple):
+    """A place in one session's transcript: a byte ``offset`` on a line
+    boundary, and a ``guard`` that identifies the bytes just before it.
+
+    The guard is what makes a mark safe to hand back later: a transcript
+    that was replaced, truncated or belongs to another session no longer
+    produces the same guard at that offset, and the source then starts over
+    from the tail instead of reading from the middle of some other line.
+    """
+
+    offset: int
+    guard: str
+
+
+class ChatRead(NamedTuple):
+    """One page of a conversation, as a ChatSource read it.
+
+    ``state`` is TRI-STATE about the transcript itself: ``"ok"`` (read),
+    ``"missing"`` (CONFIRMED absent: the projects directory is readable and
+    holds no file for this session) or ``"unknown"`` (could not tell).
+    ``messages`` is oldest first and empty unless ``state`` is ``"ok"``.
+
+    ``newest`` is where a later read continues FORWARD (set on a tail or a
+    forward page); ``oldest`` is where one continues BACKWARD (set on a
+    tail or a backward page, None once the start of the file was reached).
+    ``more``: a forward page stopped at its cap with complete lines still
+    unread. ``reset``: a mark was given and did not fit the file, so this
+    is a fresh tail page and whatever the caller holds should be dropped.
+    """
+
+    state: str
+    messages: tuple[Mapping[str, Any], ...] = ()
+    newest: ChatMark | None = None
+    oldest: ChatMark | None = None
+    more: bool = False
+    reset: bool = False
+
+
+class ChatSource(Protocol):
+    """Reads a session's transcript as chat messages, a page at a time (the
+    dashboard's Chat view). Never raises: failures are ``state="unknown"``."""
+
+    def read(
+        self,
+        session_id: str,
+        *,
+        after: ChatMark | None,
+        before: ChatMark | None,
+        limit: int,
+        message_cap: int,
+        tool_cap: int,
+    ) -> ChatRead:
+        """With neither mark: the newest ``limit`` messages. ``after``: the
+        messages written since that mark, oldest first, at most ``limit``.
+        ``before``: the ``limit`` messages just before that mark. A mark
+        that does not fit the file gives the tail page with ``reset``."""
         ...
 
 
@@ -390,6 +596,102 @@ class AuthStatusSource(Protocol):
 
     def status(self) -> AuthStatus:
         """Never raises — failures degrade to ``AuthStatus(None, ...)``."""
+        ...
+
+
+class DirListing(NamedTuple):
+    """What a DirectoryBrowser learned about one directory.
+
+    ``state`` keeps the three outcomes apart (F16 discipline): ``"ok"``
+    (``names`` holds its subdirectories), ``"missing"`` (nothing there, or
+    not a directory) and ``"denied"`` (it exists but could not be read).
+    ``names`` is empty unless ``state`` is ``"ok"``.
+    """
+
+    state: str  # "ok" | "missing" | "denied"
+    names: tuple[str, ...]
+
+
+class DirectoryBrowser(Protocol):
+    """The filesystem read behind the dashboard's folder picker (the "New
+    session" flow). Directories only: it exists to choose a working
+    directory, never to open a file. Implementations never raise."""
+
+    def is_dir(self, path: str) -> bool | None:
+        """True (a directory), False (CONFIRMED not one, or absent), or
+        None when that could not be determined. None must not be read as
+        either answer: a session is started in this path."""
+        ...
+
+    def subdirs(self, path: str) -> DirListing:
+        """The names of ``path``'s subdirectories, unsorted, hidden ones
+        included. A symlink to a directory counts as one."""
+        ...
+
+
+class DirectoryMaker(Protocol):
+    """The one filesystem write behind the folder picker: make a single new
+    directory (the picker's "New folder"). Implementations never raise."""
+
+    def make_dir(self, path: str) -> str:
+        """Create exactly the directory ``path``: no missing parents, and
+        never over something that is already there. Returns ``"created"``,
+        ``"exists"`` (anything at all is at that path), ``"missing"`` (its
+        parent is not a directory), ``"denied"`` (no permission) or
+        ``"failed"`` (any other refusal by the OS). Only ``"created"`` means
+        the directory is there because of this call."""
+        ...
+
+
+class CloneRun(NamedTuple):
+    """What one ``GitCloner.clone`` call did.
+
+    ``status`` is ``"cloned"`` (the repository is at the destination
+    because of this call) or the reason it is not: ``"exists"`` (something
+    was already at the destination; nothing was run), ``"missing"`` /
+    ``"denied"`` (the destination could not be created), ``"no-git"``,
+    ``"timeout"`` (stopped after the time allowed) or ``"failed"``.
+    ``stderr_tail`` is the raw end of what git wrote, for the core to clean
+    and bound. ``removed`` is False only when the folder this call created
+    could not be taken away again after a failure.
+    """
+
+    status: str
+    stderr_tail: bytes = b""
+    removed: bool = True
+
+
+class GitCloner(Protocol):
+    """Runs one ``git clone`` for the folder picker. Implementations never
+    raise, never prompt, and on any failure remove the destination folder
+    if, and only if, this call created it."""
+
+    def available(self) -> bool:
+        """Is there a ``git`` to run?"""
+        ...
+
+    def clone(self, argv: Sequence[str], dest: str, *, timeout: float) -> CloneRun:
+        """Create the directory ``dest`` (refusing if anything is there)
+        and run ``argv`` (built by ``crr.core.clone.clone_argv``, which
+        ends with ``dest``) for at most ``timeout`` seconds."""
+        ...
+
+
+class FolderTrust(Protocol):
+    """Has Claude Code's folder-trust dialog been accepted for a directory?
+
+    Claude Code shows that dialog first in an interactive session started
+    in a folder it has not been trusted in. A session crr starts unattended
+    has nobody at the pane to answer it, so the picker says so beforehand.
+    """
+
+    def trusted(self, path: str) -> bool | None:
+        """True (Claude Code's record covers this folder: its git
+        repository root is accepted, or, outside a repository, the folder
+        itself), False (the record is readable and does not cover it — a
+        git repository is never covered by a trusted folder above it), or
+        None (crr cannot tell: the record is unreadable, or outside a
+        repository only a parent is accepted). Never raises."""
         ...
 
 

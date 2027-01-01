@@ -30,6 +30,8 @@ from urllib.parse import parse_qs
 from crr.core import config as cfg
 from crr.core import contracts
 from crr.core import dashboard_auth
+from crr.core import new_session
+from crr.core import pane
 from crr.core import pwa
 
 # Bump this whenever crr/core/page.html changes: the served page compares it
@@ -42,7 +44,7 @@ from crr.core import pwa
 # moves without it. Two branches also collided on this number twice in two
 # days; git caught both because it is one line, but a page change that simply
 # forgets to bump merges clean, which is what the guard is for.
-PAGE_VERSION = 81  # v81: renderCard attaches actions and returns the card on s.conflict (#163); v80: a "running elsewhere" badge, Take over on an adopted card, and a confirm on Reopen for those cards (#158, #159); v79: Discoverable and Adopt copy no longer promise a second copy from adopting a running session (#153) — the watchdog leaves those alone now, and only Reopen would start one; v78: "Host crash loop" view (#147) — sessions the host-death cap parked, each with a Restore button (sid-op restore-host-crash-loop), in the shared Discoverable/untracked modal; v77: final-review fixes — [hidden] elements actually hide now (a page-wide CSS reset; #key-compact/#key-full's own display:flex was silently overriding the browser's [hidden] rule, so the v76 toggle never worked), Settings modal scrolls when the QR box is open, aria-expanded on the key-legend toggle, adddev-box alignment inside Devices; v76: #key legend starts as a compact row (5 state dots + 3 group pills), expands to the full legend on click (user feedback 2026-09-19); v75: Add a device + Tailnet Members moved into a new Settings "Devices" section (were buried in the "Other views" toolbar); v74: Settings moved to a header gear icon (was buried in the "Other views" toolbar); excluded-directories rows wrap instead of overflowing on narrow screens (user feedback 2026-09-18); v73: explanation toasts (badge long-press, #key legend tap) are sticky, not auto-dismissed — 3s wasn't enough to read a full sentence; v72: session-card status badges long-press to reveal an explanation, via the same showNotice toast the #key legend already uses on tap; v71: auth badge no longer treats "unknown" as healthy — visible muted badge + Reauth button, and the expired badge names its source
+PAGE_VERSION = 91  # v91: the New session picker's extras, all from the one GET /api/dirs it already makes (dirs v3): an optional first prompt sent as `prompt` with Start (offered only when the listing says `prompt` is available, the login reason and an Open Settings button in its place otherwise; its size checked in UTF-8 bytes against limits.prompt_max_bytes), "N of M running" against the session limit with Start off at the limit (a null count is said, never shown as 0), New folder (POST /api/mkdir) and Clone (POST /api/clone, one at a time, progress kept across closing the picker) in the listed folder, and pinned folders above the listing (POST /api/pins; a missing pin is marked and can be unpinned; an unreadable store is said); every picker request reloads on a 401; the Terminal view's input hint is shortened to fit a phone; v90: a Chat button on each card opens the session view (#sv-modal): a Chat tab (the conversation from GET /api/chat, paged by cursor: polled with after=, Load earlier with before=, reset/more honoured, pinned to the bottom only for a reader who is there) and a Terminal tab (the pane text from GET /api/pane, an input line, and a key row built from the payload's keys), both typing through POST /api/pane-input and only while the last answer says the pane is ok and input is allowed (otherwise the server's reason is shown in their place); polls on the session_view_poll_seconds interval while open and visible; no button when session_view is false; v89: the Show dropdown gains the five card states (Live, Attached, Restored, Ghost, Crashed) beside its old options, each option with its count; each card shows the Claude Code version its running process reports (claude_version, sessions v22); v88: a keep-awake badge in the header (keep_awake, sessions v21): awake: on / partial / off / ?, with the explanation on long-press and hover; the long-press detector is wired to it as well as to the session list; v87: the reauth modal is told when its sign-in ends without a login (auth_reauth_state, sessions v20): a timed-out sign-in replaces the link and code box with a notice and a Start again button (#94); v86: Take over says it is working (a sticky notice and a "Taking over…" button) and stays disabled when a poll rebuilds the card while it waits (#164); v85: the "Reauth in progress" badge reopens the reauth modal at its sign-in step (link + code box) — it carries a Continue button and the whole badge is pressable; the handler and tooltip are cleared before every other auth state is drawn (#95); v84: Disable login asks for the passphrase in an in-page dialog (#login-disable-modal: a masked field, errors shown in the dialog, Escape/backdrop/Cancel close it and leave Settings open) instead of window.prompt, which Electron does not implement, so the action did nothing in the tray app (#186); v83: the folder picker's trust warning says a git repository needs its own trust even inside a trusted folder (the warning now shows for a clone under a trusted parent); v82: "+ New session" in the header opens a folder picker (GET /api/dirs: subfolders only, Up/Home, a typed path, recent folders, Show hidden, a warning for a folder Claude Code has not been trusted in) and Start session here (POST /api/new-session) starts a fresh claude there in tmux; the header now wraps, so its buttons stay on screen at phone width when the login badge is showing; v81: renderCard attaches actions and returns the card on s.conflict (#163); v80: a "running elsewhere" badge, Take over on an adopted card, and a confirm on Reopen for those cards (#158, #159); v79: Discoverable and Adopt copy no longer promise a second copy from adopting a running session (#153) — the watchdog leaves those alone now, and only Reopen would start one; v78: "Host crash loop" view (#147) — sessions the host-death cap parked, each with a Restore button (sid-op restore-host-crash-loop), in the shared Discoverable/untracked modal; v77: final-review fixes — [hidden] elements actually hide now (a page-wide CSS reset; #key-compact/#key-full's own display:flex was silently overriding the browser's [hidden] rule, so the v76 toggle never worked), Settings modal scrolls when the QR box is open, aria-expanded on the key-legend toggle, adddev-box alignment inside Devices; v76: #key legend starts as a compact row (5 state dots + 3 group pills), expands to the full legend on click (user feedback 2026-09-19); v75: Add a device + Tailnet Members moved into a new Settings "Devices" section (were buried in the "Other views" toolbar); v74: Settings moved to a header gear icon (was buried in the "Other views" toolbar); excluded-directories rows wrap instead of overflowing on narrow screens (user feedback 2026-09-18); v73: explanation toasts (badge long-press, #key legend tap) are sticky, not auto-dismissed — 3s wasn't enough to read a full sentence; v72: session-card status badges long-press to reveal an explanation, via the same showNotice toast the #key legend already uses on tap; v71: auth badge no longer treats "unknown" as healthy — visible muted badge + Reauth button, and the expired badge names its source
 _VERSION_PLACEHOLDER = "@PAGE_VERSION@"
 _POLL_PLACEHOLDER = "@POLL_MS@"
 _VERSION_MS_PLACEHOLDER = "@VERSION_MS@"
@@ -57,6 +59,11 @@ _REAUTH_SUCCESS_MS_PLACEHOLDER = "@REAUTH_SUCCESS_MS@"
 _LONGPRESS_MS_PLACEHOLDER = "@LONGPRESS_MS@"
 _LONGPRESS_MOVE_PX_PLACEHOLDER = "@LONGPRESS_MOVE_PX@"
 _GIT_SHORT_PLACEHOLDER = "@GIT_SHORT@"
+# The Terminal and Chat views (crr.core.pane / crr.core.chat): how often an
+# open view refreshes, and whether the surface is on at all (so the page can
+# leave the buttons out instead of offering a 404).
+_SESSION_VIEW_POLL_MS_PLACEHOLDER = "@SESSION_VIEW_POLL_MS@"
+_SESSION_VIEW_PLACEHOLDER = "@SESSION_VIEW@"
 _SCRIPT_RE = re.compile(r"<script\b[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 
 
@@ -125,6 +132,8 @@ def render_page(
     longpress_move_px: int | None = None,
     zombie_strikes: int | None = None,
     git_short: str = "",
+    session_view_poll_seconds: int | None = None,
+    session_view: bool | None = None,
 ) -> str:
     """Serve-time substitution of version + configured intervals into the page."""
     poll = cfg.DEFAULTS["dashboard_poll_seconds"] if poll_seconds is None else poll_seconds
@@ -157,6 +166,12 @@ def render_page(
         cfg.DEFAULTS["longpress_move_px"] if longpress_move_px is None else longpress_move_px
     )
     strikes_max = cfg.DEFAULTS["zombie_strikes"] if zombie_strikes is None else zombie_strikes
+    view_poll = (
+        cfg.DEFAULTS["session_view_poll_seconds"]
+        if session_view_poll_seconds is None
+        else session_view_poll_seconds
+    )
+    view_on = cfg.DEFAULTS["session_view"] if session_view is None else session_view
     return (
         load_page()
         .replace(_VERSION_PLACEHOLDER, str(version))
@@ -173,6 +188,8 @@ def render_page(
         .replace(_LONGPRESS_MS_PLACEHOLDER, str(int(longpress)))
         .replace(_LONGPRESS_MOVE_PX_PLACEHOLDER, str(int(longpress_px)))
         .replace(_GIT_SHORT_PLACEHOLDER, git_short)
+        .replace(_SESSION_VIEW_POLL_MS_PLACEHOLDER, str(int(view_poll) * 1000))
+        .replace(_SESSION_VIEW_PLACEHOLDER, "true" if view_on else "false")
     )
 
 
@@ -244,6 +261,11 @@ SID_ACTIONS = ("retrack", "adopt", "takeover", "autokick-on", "autokick-off",
                "skip-permissions-on", "skip-permissions-off", "restore-host-crash-loop")
 
 
+# The two things POST /api/pins does (crr.core.pins). An allowlist, like
+# ACTIONS: the op is never reflected into a call.
+PIN_OPS = ("pin", "unpin")
+
+
 # Rows per page in the dashboard's discoverable modal (see crr.core.config's
 # `discoverable_page_size` — that DEFAULTS entry is the injectable prior;
 # this constant only supplies the fallback for the query-param parse below).
@@ -263,12 +285,38 @@ def _positive_int(raw: str, default: int) -> int:
     return value if value >= 0 else default
 
 
+# A journal pid in a query string: ASCII digits only (``str.isdigit`` and
+# ``int()`` both accept other scripts' digits), no sign, no leading zero, and
+# short enough to be a pid.
+_PID_RE = re.compile(r"[1-9][0-9]{0,11}")
+
+
+def _query_pid(params: Mapping[str, list[str]]) -> int | None:
+    """The ``pid`` query parameter as a positive int, or None if it is not
+    one. Unlike the paging parameters there is no default to fall back to:
+    a view of "some session" is not a thing."""
+    raw = params.get("pid", [""])[0]
+    return int(raw) if _PID_RE.fullmatch(raw) else None
+
+
 def _plain(status: int, text: str) -> Response:
     return _resp(status, "text/plain; charset=utf-8", text.encode("utf-8"))
 
 
 def _json(status: int, obj: Any) -> Response:
     return _resp(status, "application/json", json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+
+def _folder_result(ok: bool, message: str, path: str | None) -> dict:
+    """The stamped reply of the endpoints that make a folder (/api/mkdir,
+    /api/clone). A refusal never names a folder, whatever the provider
+    handed back."""
+    return {
+        "contract": contracts.FOLDER_RESULT_CONTRACT_VERSION,
+        "ok": bool(ok),
+        "message": str(message),
+        "path": path if ok else None,
+    }
 
 
 def _action_result(ok: bool, message: str, degraded: bool) -> dict:
@@ -311,6 +359,16 @@ def handle_request(
     tunnel_provider_fn: Callable[[], dict[str, Any]] | None = None,
     tunnel_writer: Callable[[Any], dict[str, Any]] | None = None,
     tunnel_action_provider: Callable[[str], dict[str, Any]] | None = None,
+    dirs_provider: Callable[[str, bool], dict[str, Any]] | None = None,
+    new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
+    mkdir_provider: Callable[[str, str], tuple[bool, str, str | None]] | None = None,
+    pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
+    clone_provider: Callable[[str, str, str | None], tuple[bool, str, str | None]] | None = None,
+    pane_provider: Callable[[int], dict[str, Any]] | None = None,
+    pane_input_provider: (
+        Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
+    ) = None,
+    chat_provider: Callable[[int, str | None, str | None], dict[str, Any]] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode: bool = False,
@@ -335,6 +393,8 @@ def handle_request(
     longpress_move_px: int | None = None,
     zombie_strikes: int | None = None,
     git_short: str = "",
+    session_view_poll_seconds: int | None = None,
+    session_view: bool | None = None,
 ) -> Response:
     # Host allowlist first — before any routing or work (DNS-rebinding defense).
     if not host_allowed(_header(headers, "Host"), allowed_hosts, allowed_suffixes):
@@ -347,6 +407,15 @@ def handle_request(
     # setup one — see cli.py's auth_enabled_fn/setup_mode_fn). Placed after
     # the host allowlist (that gate always wins) but before all routing, so
     # no branch below ever runs unauthenticated.
+    #
+    # `authenticated` is the fact the login-only routes below ask for (typing
+    # into a session, a first prompt, cloning): THIS request carried a session
+    # cookie that the ENABLED login accepted. It is set in exactly one place,
+    # after that check, so it cannot be true while the login is off, pending,
+    # dismissed or corrupt (a corrupt store's auth_check never succeeds), and
+    # it is read from the same answer that let the request through, never
+    # from a second look at the store that could disagree with the first.
+    authenticated = False
     if auth_enabled and auth_check is not None:
         # ENABLED (or CORRUPT, which is ENABLED with an auth_check that can
         # never succeed): every request except the exemptions above must
@@ -362,6 +431,7 @@ def handle_request(
                     page = dashboard_auth.login_page()
                     return _resp(200, "text/html; charset=utf-8", page.encode("utf-8"))
                 return _json(401, {"error": "unauthorized"})
+            authenticated = True
     elif setup_mode:
         # UNDECIDED: a fresh install (or one where the prompt was never
         # resolved) serves a blocking setup page instead of the dashboard —
@@ -394,6 +464,8 @@ def handle_request(
                 longpress_ms=longpress_ms,
                 longpress_move_px=longpress_move_px,
                 git_short=git_short,
+                session_view_poll_seconds=session_view_poll_seconds,
+                session_view=session_view,
             )
             return _resp(200, "text/html; charset=utf-8", page.encode("utf-8"))
         if path == "/api/sessions":
@@ -433,9 +505,8 @@ def handle_request(
         if path == "/api/discoverable":
             # Lazy (T-C): the untracked-transcript scan reads transcript
             # content per candidate — never on the poll path, only when the
-            # dashboard's "Discoverable" panel is opened. Shape:
-            # [{session_id, sid8, cwd, last_active, transcript_bytes,
-            #   last_prompt}, ...] — see crr.core.discovery.untracked.
+            # dashboard's "Discoverable" panel is opened. Shape: the paged
+            # payload whose rows carry contracts.DISCOVERABLE_ROW_KEYS.
             if discoverable_provider is None:
                 return _plain(404, "not found")
             # Paged + filtered server-side: enriching every untracked
@@ -514,6 +585,62 @@ def handle_request(
             if machines_provider is None:
                 return _plain(404, "not found")
             return _json(200, machines_provider())
+        if path == "/api/dirs":
+            # The "New session" folder picker's listing (crr.core.new_session).
+            # Lazy: a filesystem read, fetched only while the picker is open,
+            # never on the poll path. No provider means the surface is off
+            # (`new_session = false`) and the listing does not exist — 404,
+            # like every other unwired panel. A missing `path` is the
+            # provider's cue to start from the home directory; a bad one is
+            # the provider's PathError, whose status and message are safe to
+            # return as they are (never an OS error string).
+            if dirs_provider is None:
+                return _plain(404, "not found")
+            params = parse_qs(query)
+            raw_path = params.get("path", [""])[0]
+            show_hidden = params.get("hidden", [""])[0] == "1"
+            try:
+                return _json(200, dirs_provider(raw_path, show_hidden))
+            except new_session.PathError as exc:
+                return _plain(exc.status, str(exc))
+        if path == "/api/pane":
+            # The Terminal view's read (crr.core.pane): the text of the tmux
+            # pane behind one journal entry. Lazy: a tmux round trip, fetched
+            # only while a view is open, never on the poll path. No provider
+            # means the surface is off (`session_view = false`): 404, like
+            # every other unwired panel.
+            # The ONLY thing taken from the request is the pid, as an int.
+            # Which tmux session that is comes from crr's own journal; no
+            # parameter can name one.
+            if pane_provider is None:
+                return _plain(404, "not found")
+            pid = _query_pid(parse_qs(query))
+            if pid is None:
+                return _plain(400, "pane: pid must be a positive integer")
+            return _json(200, pane_provider(pid))
+        if path == "/api/chat":
+            # The Chat view's read (crr.core.chat): one page of the
+            # conversation in the session's transcript. Lazy like /api/pane,
+            # and off with it (no provider: 404).
+            # From the request: the pid, as an int, and at most one cursor.
+            # `after=<cursor>` is "what was written since", `before=<cursor>`
+            # is "the page before this one"; neither is the newest page. A
+            # cursor is an opaque string the provider checks against the
+            # file (it can only ever select an offset inside the transcript
+            # the JOURNAL names for this pid); one that does not parse or no
+            # longer fits gets the newest page with `reset`, not an error,
+            # so a page left open across a restart heals itself.
+            if chat_provider is None:
+                return _plain(404, "not found")
+            params = parse_qs(query)
+            pid = _query_pid(params)
+            if pid is None:
+                return _plain(400, "chat: pid must be a positive integer")
+            after = params.get("after", [None])[0]
+            before = params.get("before", [None])[0]
+            if after is not None and before is not None:
+                return _plain(400, "chat: give after or before, not both")
+            return _json(200, chat_provider(pid, after, before))
         if path == "/manifest.webmanifest":
             # Web app manifest: install prompt metadata (name, icons,
             # standalone display). Pure/static — no provider needed.
@@ -675,6 +802,199 @@ def handle_request(
                 return _plain(503, "actions unavailable")
             ok, message, degraded = sid_action_provider(op, sid)
             return _json(200 if ok else 409, _action_result(ok, message, degraded))
+
+        if path == "/api/new-session":
+            # Start a fresh claude in a chosen folder. Same CSRF posture as
+            # /api/action (host allowlist already ran; JSON content-type
+            # gate; no CORS headers are ever emitted). The body is EXACTLY
+            # {"cwd": "<path>"}, or that plus {"prompt": "<text>"}: the
+            # folder and claude's first message are the only things a caller
+            # chooses. The command line, the session id and every flag are
+            # crr's, so nothing here can carry an argv or switch a permission
+            # mode (the provider refuses a prompt claude would read as an
+            # option). The provider owns path and prompt validation and
+            # reports a refusal as ok=False (409), in the same stamped
+            # envelope the two action endpoints return.
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            cwd = data.get("cwd") if isinstance(data, dict) else None
+            if not isinstance(data, dict) or not {"cwd"} <= set(data) <= {"cwd", "prompt"} \
+                    or not isinstance(cwd, str) or not cwd \
+                    or not isinstance(data.get("prompt", ""), str):
+                return _plain(400, 'expected {"cwd": "<absolute path>"}, '
+                                   'optionally with "prompt": "<text>"')
+            if new_session_provider is None:
+                return _plain(503, "new sessions unavailable")
+            # A blank prompt is no prompt: the picker posts its text box as
+            # it is.
+            prompt = data.get("prompt") or ""
+            prompt = prompt if prompt.strip() else None
+            if prompt is not None and not authenticated:
+                # A first prompt is typing into a session, so it needs what
+                # session input needs: a request the dashboard login
+                # accepted. Without one, anyone who can reach the page could
+                # start claude with an instruction of their choosing. A
+                # start with no prompt is unchanged. The refusal never
+                # repeats the prompt.
+                return _json(403, _action_result(
+                    False,
+                    "a first prompt needs the dashboard login: turn it on in "
+                    "Settings (set a passphrase) and log in. You can still "
+                    "start the session without a prompt.",
+                    False))
+            ok, message, degraded = new_session_provider(cwd, prompt)
+            return _json(200 if ok else 409, _action_result(ok, message, degraded))
+
+        if path == "/api/mkdir":
+            # The folder picker's "New folder": one new directory inside a
+            # folder that exists. Same CSRF posture as /api/new-session, and
+            # off with it (no provider, 503). The body is EXACTLY
+            # {"parent": "<path>", "name": "<name>"}: there is no switch for
+            # creating missing parents, choosing a mode or replacing what is
+            # there. The provider owns the path and name rules
+            # (new_session.make_folder) and returns (ok, message, path); a
+            # refusal is ok=False (409). The reply is the folder result,
+            # which names the folder that was made.
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            if not isinstance(data, dict) or set(data) != {"parent", "name"} \
+                    or not all(isinstance(data[k], str) and data[k] for k in ("parent", "name")):
+                return _plain(400, 'expected {"parent": "<absolute path>", "name": "<folder name>"}')
+            if mkdir_provider is None:
+                return _plain(503, "new sessions unavailable")
+            ok, message, made = mkdir_provider(data["parent"], data["name"])
+            return _json(200 if ok else 409, _folder_result(ok, message, made))
+
+        if path == "/api/clone":
+            # Clone a repository into a new folder inside `parent`
+            # (crr.core.clone). The body is {"parent", "url"} and,
+            # optionally, "name": there is no field for a branch, a depth,
+            # submodules or any other git option. Off with New session or
+            # with `new_session_clone = false` (no provider, 503).
+            #
+            # This is the one picker endpoint that makes the host fetch
+            # from an address the request chose, so it needs a LOGGED-IN
+            # request: with the dashboard login pending or switched off,
+            # `authenticated` is False and the answer is 403. The provider owns
+            # every rule about the address, the name and the parent.
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            if not isinstance(data, dict) \
+                    or not {"parent", "url"} <= set(data) <= {"parent", "url", "name"} \
+                    or not all(isinstance(data[k], str) and data[k] for k in ("parent", "url")) \
+                    or not isinstance(data.get("name", ""), str):
+                return _plain(400, 'expected {"parent": "<absolute path>", '
+                                   '"url": "<repository address>", "name": "<optional folder name>"}')
+            if clone_provider is None:
+                return _plain(503, "cloning unavailable")
+            if not authenticated:
+                return _json(403, _folder_result(
+                    False,
+                    "cloning a repository needs the dashboard login: turn it on in "
+                    "Settings (set a passphrase) and log in.",
+                    None))
+            ok, message, made = clone_provider(data["parent"], data["url"],
+                                               data.get("name") or None)
+            return _json(200 if ok else 409, _folder_result(ok, message, made))
+
+        if path == "/api/pins":
+            # Pin or unpin a folder for the picker (crr.core.pins). Same
+            # CSRF posture as /api/mkdir, and off with it (no provider,
+            # 503). The body is EXACTLY {"op": "pin"|"unpin", "path":
+            # "<path>"}: one folder at a time, so a request can never
+            # replace the whole list. The provider owns the path rules and
+            # reports a refusal as ok=False (409). The pins themselves come
+            # back in GET /api/dirs (`pinned`).
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            if not isinstance(data, dict) or set(data) != {"op", "path"} \
+                    or data["op"] not in PIN_OPS \
+                    or not isinstance(data["path"], str) or not data["path"]:
+                return _plain(400, 'expected {"op": "pin"|"unpin", "path": "<absolute path>"}')
+            if pins_provider is None:
+                return _plain(503, "new sessions unavailable")
+            ok, message, degraded = pins_provider(data["op"], data["path"])
+            return _json(200 if ok else 409, _action_result(ok, message, degraded))
+
+        if path == "/api/pane-input":
+            # Type into a tmux-held session's pane (crr.core.pane): the one
+            # route that puts keystrokes into a running claude. Same CSRF
+            # posture as /api/action (host allowlist already ran; JSON
+            # content-type gate; no CORS headers are ever emitted), plus a
+            # gate no other route has:
+            #
+            # THE DASHBOARD LOGIN MUST BE ENABLED, and this request must
+            # have passed its cookie check (`authenticated`, set by the auth
+            # gate above and nowhere else). A dashboard opened without a
+            # login — the setup prompt dismissed, or the login disabled —
+            # can read a pane but never type into one. The provider checks
+            # the login store again itself; this is the check that cannot be
+            # skipped by wiring a different provider.
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            if pane_input_provider is None:
+                return _plain(503, "session input unavailable")
+            if not authenticated:
+                _state, why = pane.input_policy(input_enabled=True, login_enabled=False)
+                return _json(403, _action_result(False, why, False))
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            # The body is EXACTLY {"pid": N} plus "text" and/or "key", and
+            # optionally "sid". pid picks a journal entry and is the only
+            # thing that selects a session: the tmux target is the name crr
+            # journaled for it, so no field here can be one. "key" is a NAME
+            # looked up in pane.KEYS (the provider sends the mapped tmux
+            # key, never this string). "sid" is a check, never a target: the
+            # conversation the page believes it is typing into.
+            if not isinstance(data, dict) or not set(data) <= {"pid", "text", "key", "sid"}:
+                return _plain(400, 'expected {"pid": N, "text": "..."} and/or "key", '
+                                   'optionally "sid"')
+            pid = data.get("pid")
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                return _plain(400, "pid must be a positive integer")
+            if "text" not in data and "key" not in data:
+                return _plain(400, 'expected "text", "key", or both')
+            text = key = sid = None
+            if "text" in data:
+                text = data["text"]
+                # Length is the provider's check (it holds the configured
+                # cap); everything else about the text is refused here.
+                problem = pane.check_text(text, None)
+                if problem is not None:
+                    return _plain(400, problem)
+            if "key" in data:
+                key = data["key"]
+                if not isinstance(key, str) or key not in pane.KEYS:
+                    return _plain(400, "unknown key; the keys are " + ", ".join(pane.KEYS))
+            if "sid" in data:
+                sid = data["sid"]
+                if not contracts.valid_session_id(sid):
+                    return _plain(400, "invalid sid")
+            ok, message = pane_input_provider(pid, text, key, sid)
+            return _json(200 if ok else 409, _action_result(ok, message, False))
 
         if path == "/api/reauth":
             # Same CSRF posture as /api/action — host allowlist already ran;

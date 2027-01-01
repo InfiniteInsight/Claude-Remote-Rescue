@@ -87,6 +87,24 @@ Support/crr` (macOS). Writes are tmp-file+rename. Entries are created by
 the shim at shell start, updated on cwd change / preexec, deleted by the
 shim's exit hook.
 
+**[lesson: ask, don't store]** (#103) The `claude` field holds no pid for the
+claude process, on purpose. The request was for one, so the reviver could tell
+"claude is still alive" from "claude already exited" before reviving an
+archived entry. Three things ruled a stored pid out. The shims don't have it:
+all three run claude as a foreground `command claude`, and a shell only
+reports the pid of a background job (`$!`, fish's `$last_pid`). Getting it
+means backgrounding claude or wrapping it in an exec, and the repair loop,
+kick and close all rest on how claude is launched today. A stored pid also
+goes stale the moment it is written, so it needs the same pid-reuse guard as
+any live reading, with less to go on. And a dead pid does not answer the
+question that was asked: a claude that exited cleanly and one that died with
+its terminal are both gone by the time the reviver looks, so "dead" can never
+skip a revival. The half a pid can answer is "still alive, so don't start a
+second copy", and that is answered live, for every entry and archive record
+with no schema change, by `running_sessions` (#160): which live claude holds
+which conversation. Alive holds the revival back. Dead and "cannot tell"
+revive, as they always did.
+
 **[lesson: PATH poisoning]** ccresume's registration silently died in
 exactly the shells it existed to track because the hook ran before PATH
 gained its dependencies. Shims must therefore invoke `crr` by absolute
@@ -186,6 +204,29 @@ says so (`running_elsewhere`, from the sweep's own test) and asks for a confirm
 on Reopen. Take over refuses only what crr itself runs (`owns_a_process`, on the
 classifier), so it can reach any session the watchdog is leaving alone.
 
+**[lesson: a process's own word, checked]** (#160) The #153 snapshot read
+command lines, so a plain `claude`, a `--continue` and a conversation switched
+with an in-session `/resume` were invisible and could still be revived into a
+second copy. Claude Code writes the conversation it is on into
+`~/.claude/sessions/<pid>.json`, however it was started, so the sweep reads
+those files as a second source. A file outlives its process, though, and most
+of them are stale, so one counts only while its pid is still the process that
+wrote it. That is three-valued (`process_identity.still_the_writer`). The pid
+is gone: dead. The start time the file records (`procStart`) and the live one
+(`/proc/<pid>/stat`, Linux only) are both known: they decide alone, so a
+recycled pid is caught even when the new owner is a claude. Otherwise a pid
+that is a claude counts, and anything else is unknown. Only a confirmed file
+holds a revival back. Dead, recycled and unknown all revive, which is what
+happened before the files were read. The two sources stay apart in
+`RunningSessions`: `named` (command line) is also what Take over can find, and
+`stated` (state file) is detection only. Take over kills what it finds, and a
+file's word for which conversation a process is on hasn't been checked
+against a real Claude Code closely enough to kill on. So the card's
+`can_take_over` is true only for a `named` conversation. A command line's
+claim is also left standing after an in-session `/resume` away from it:
+nothing crr reads proves it has lapsed, so that conversation stays held until
+the process exits.
+
 **[lesson: /exit means closed]** (#167) The shim and the exit hook see a clean
 exit only where crr runs the shell or the pane. An `/exit` typed in a tab crr
 doesn't track was invisible, so the watchdog revived a conversation the user
@@ -196,6 +237,40 @@ and the entry's `updated`, which every deliberate open (Adopt, Reopen, Retrack,
 a resume) writes, so reopening takes an old `/exit` back. Unreadable files, or
 no turn to compare with, count as not exited, so the fallback is a revival.
 Ctrl+D or closing the window leaves no history row, so those still revive.
+
+**[lesson: an end at the prompt, by invitation only]** (#170) Claude Code's
+documented `SessionEnd` hook says why a session ended, which can cover what
+the history file cannot: an end at the prompt with no typed command (Ctrl+D,
+a double Ctrl+C). Using it means an entry in
+`~/.claude/settings.json`, a file that is the user's, so it is opt-in:
+`crr hooks --install` is the only thing that writes that file, and nothing
+installs the hook on the way past. The merge is pure core
+(`crr.core.claude_hooks`: change crr's own entry, recognised by how its
+command ends, and carry everything else over); the file is an adapter
+(`crr.adapters.claude_settings`: refuse anything it cannot read back whole,
+keep links, modes and a one-time backup); the two meet in `crr.cli`.
+
+The hook runs `crr hook session-end`, which records an end in
+`<state_dir>/session_ends/<sid>.json` and nothing else. The watchdog reads
+that store through the same `ExitLog` port as the history file
+(`session_end.CombinedExitLog`), so the rule is still `ended_by_exit` and a
+reopen still takes an old end back.
+
+Which reasons count was decided against the documentation, not against a
+running Claude Code. The reference lists `clear`, `resume`, `logout`,
+`prompt_input_exit` and `other`. It does not map keys to reasons, and does
+not say which one a closed window, a SIGHUP or a SIGTERM reports, or whether
+the hook runs then at all. So only
+`prompt_input_exit` ("User exited while prompt input was visible") closes a
+conversation. `clear` and `resume` leave the process running on another
+conversation; `logout` is about the account, and everything else that dies
+of a logout comes back after re-login; `other` cannot be told from a kill.
+For the same reason the hook records nothing while crr's own Kick is armed
+on that session: whatever reason Claude Code gives for that stop, it was
+crr's. The group has no `matcher`, so every reason reaches crr and is
+logged (`session_end_hook.log`), which is how the owner can find out what
+their Claude Code reports for a closed window; and no `timeout`, because a
+per-hook timeout raises the 1.5 second budget Claude Code waits at exit.
 
 ### Session operations (all classifier-gated, pid-keyed)
 
@@ -214,6 +289,206 @@ entirely).
 Semantics as proven in ccresume; failure statuses must propagate to the
 web layer (**[lesson]** a
 swallowed exit code turned hard failures into green checkmarks).
+
+### New session (the one operation that is not a rescue)
+
+Everything above acts on a conversation that already exists. `new_session`
+(`crr/core/new_session.py`) starts one: the dashboard's folder picker or
+`crr new [DIR]` names a folder, and crr runs
+`claude --session-id <uuid> --remote-control <folder name>` in a detached
+tmux session named `crr-<uuid>`, wrapped in the same exit hook a revival
+uses. crr chooses the session id, so the entry is journaled with
+`sid_source = "injected"` under the pane's live pid and every operation
+above applies to it unchanged; when that pid slot is taken, the entry goes
+under the adopted placeholder and the watchdog re-keys it.
+
+- **The picker is a directory lister, nothing more.** `GET /api/dirs`
+  returns directory names for one absolute path (`DirectoryBrowser` port,
+  `os.scandir` adapter): no files, no sizes, no symlink targets, capped,
+  with the "was cut" fact carried as `truncated`.
+- **Refusals come before the spawn.** A relative or over-long path, a
+  folder that is not an enterable directory, a folder whose state could
+  not be read, an unreadable tmux, or a session id already journaled each
+  refuse without starting anything (F16: "could not tell" is never read as
+  "fine").
+- **Folder trust is read, never written.** The `FolderTrust` port answers
+  True / False / None from Claude Code's own record, keyed the way its
+  documentation describes: on the git repository root inside a repository,
+  on the folder itself outside one, and never inherited by a repository
+  from a trusted folder above it. False is shown as a
+  warning in the picker and as a degraded success after the start; crr
+  does not pre-accept the folder and does not type into the pane.
+- **A start is confirmed.** After `new_session_settle_seconds` crr asks
+  tmux again; a session that is confirmed gone is unjournaled and reported
+  as a failure. An unreadable tmux leaves the entry alone.
+- **A first prompt is one argv element, or it is refused.**
+  `new_session.clean_prompt` returns the text unchanged or raises; it never
+  trims or escapes. The text goes last in `launch_argv`, through the exit
+  hook's `"$@"`, and through the tmux adapter, which escapes the two things
+  tmux itself would read in a word (see SECURITY.md). A prompt that begins
+  with `-` is refused because `claude [options] [prompt]` would parse it as
+  an option. crr keeps no copy. On the web the route accepts a prompt only
+  when `web.handle_request` set `logged_in` for that request: the fact is
+  set where the session cookie is checked, so it cannot disagree with the
+  check that let the request in.
+- **Starts are capped by what crr can count for certain.** `start` writes
+  `origin: "new-session"` on the journal entry (journal schema v5; older
+  entries upgrade to `origin: null`, "no record of how it began"). The
+  limit, `new_session_max_live`, counts entries with that mark whose
+  `tmux_session` is in tmux's live list, which `start` has already required
+  to be known. The mark is copied with the entry through a re-key, a
+  revival and an archive round trip, so a restarted session still counts.
+- **Pins are a store, and the listing carries the picker's other facts.**
+  `crr.core.pins` keeps `pinned_folders.json` (`PINS_STORE_VERSION`) the
+  way `exclusions.json` is kept: atomic write, read whole or not at all,
+  and a file it cannot understand is "degraded" and never written over.
+  The store only remembers paths; `pins.listing` asks the
+  `DirectoryBrowser` port about each one every time, so `exists` is
+  True / False / None and a vanished folder stays listed. `/api/dirs` v2
+  returns `pinned` and `pinned_degraded`, and with them `limits`
+  (`prompt_max_bytes`, `max_live`, `live`, where `live` is null when tmux
+  could not say) and `prompt` (`available` or `login-required`), so the
+  page can offer each extra, or say why not, from the one request it
+  already makes.
+- **New folder is one `mkdir`.** `new_session.make_folder` checks the
+  parent through the `DirectoryBrowser` port (True only: "could not tell"
+  refuses), checks the name with `clean_name` (one component, returned
+  unchanged or refused), and calls the `DirectoryMaker` port, whose adapter
+  is a single `os.mkdir`: no parents, and a failure if anything is already
+  there. The write side is its own port and adapter so `dir_browser` stays
+  a read. The reply is the folder result (`validate_folder_result`): it
+  carries the new folder's `path`, which is null exactly when `ok` is
+  false.
+
+- **Clone is decided in the core and run by a port.** `crr.core.clone`
+  is pure: `clean_url` (an allowlist of three address shapes, returned
+  unchanged or refused), `clone_argv` (fixed apart from the address and
+  the destination), `clone_env`, and `error_tail` for what git printed.
+  The `GitCloner` port's adapter owns the process and the folder: it
+  claims the destination with `os.mkdir` (so "exists" is atomic and "this
+  call created it" is a recorded device and inode), runs the argv with no
+  stdin in its own session, kills the process group at the time limit,
+  and on failure removes that directory only. The allowlist, `--`, and
+  git's protocol policy (`-c protocol.*` and `GIT_ALLOW_PROTOCOL`) are
+  three independent refusals of the same addresses; the adapter tests run
+  the real git against `ext::`, `file://` and a local path with the
+  allowlist bypassed to show the last one holds on its own. The route
+  needs `logged_in`, and the provider re-checks
+  `_login_enabled_with_passphrase` (cli.py), the single answer to "is the
+  dashboard login enabled" that `/api/dirs` also reports from (`prompt`,
+  `clone`; contract v3).
+- **The page offers only what the listing says it can.** The picker's
+  controls for these extras are drawn from the `/api/dirs` answer it
+  already has, and nothing is offered before one arrives: the prompt box
+  when `prompt` is `available` (the login reason and a button to Settings
+  in its place when it is `login-required`), Clone when `clone` is
+  `available` (a one-line reason for `login-required` and `no-git`,
+  nothing for `off`), and Start off when `limits.live` has reached
+  `limits.max_live`. A null `live` is shown as "could not count" and does
+  not block Start; a pin with `exists` null is "not checked", never
+  "missing"; `pinned_degraded` is a line of its own. The page counts the
+  prompt in UTF-8 bytes (`TextEncoder`) against `limits.prompt_max_bytes`,
+  because that is what the server counts, and sends no `prompt` key for a
+  blank box. These are conveniences: every rule is still the server's,
+  and each refusal is shown with the server's own message.
+- **New folder, Clone and Pin act on the listed folder,** the one the
+  server last confirmed, never on a path typed and not opened. A clone's
+  request outlives the picker: its progress and result are kept apart
+  from the listing, so closing and reopening loses neither, and a clone
+  that finishes after the user has moved elsewhere leaves the path box
+  alone and offers a button to go there (Start must never land in a
+  folder the user did not choose). All text from the server, including
+  git's error tail, reaches the page through `textContent`.
+
+Deliberately absent: starting `claude` with permission-skipping flags,
+git options on a clone (branch, depth, submodules), and opening a terminal
+tab (the session is for the phone; `crr untrack` re-homes it into a tab
+later).
+
+### Session view and input (Terminal and Chat)
+
+The dashboard can show a tmux-held session and type into it. Two reads and
+one write, all lazy (never on the sessions poll) and all keyed by the
+journal entry's pid:
+
+- **Terminal** (`crr/core/pane.py`, `PaneIO` port, tmux adapter).
+  `GET /api/pane?pid=N` is `tmux capture-pane` for the entry's pane: the
+  visible screen joined with `session_pane_scrollback_lines` of history,
+  tail-capped at `session_pane_max_chars`, with the pane's size.
+- **Chat** (`crr/core/chat.py`, `ChatSource` port, transcript adapter).
+  `GET /api/chat?pid=N` pages the session's transcript as messages:
+  prompts (the last-prompt skip-list decides what a prompt is), assistant
+  text, and one-line tool markers. There is no second message store and no
+  second parser.
+- **Input** (`pane.send`). `POST /api/pane-input` types text and/or presses
+  one allowlisted key. The Chat composer is this same call (text, then
+  Enter); the reply arrives through the transcript.
+
+Rules this part holds to:
+
+- **The target is derived, never supplied.** `pane.resolve` reads the
+  journal entry, takes the `tmux_session` crr wrote, requires it to be one
+  crr names for a conversation, and requires tmux to list it. Each answer
+  is tri-state: `ok`, `not-in-tmux`, `gone`, or `unknown` (the journal or
+  tmux could not be read). Only `ok` is read or typed into (F16). The
+  adapter addresses the session as `=NAME:`, tmux's exact match, because a
+  bare name is a prefix match.
+- **Text never travels in argv.** It goes to `tmux load-buffer -` on stdin
+  into a one-use named buffer and is pasted with `paste-buffer -d`, raw for
+  one line and as one bracketed paste for several, so a newline inside a
+  message is not a submit. Keys go through `send-keys` with a name crr
+  mapped from a closed list.
+- **Typing needs the login, checked twice.** `handle_request` refuses
+  `/api/pane-input` unless this request passed the cookie check of an
+  enabled login; `pane.send` then reads the login store itself
+  (`passphrase_login_active`: the flag and a usable passphrase record) and
+  the `session_input` switch before anything else. Undecided, opted out
+  and corrupt are all "not enabled".
+- **The chat cursor is an offset with a guard.** A cursor is
+  `<byte offset>.<guard>`; the offset is always a line boundary and the
+  guard hashes the session id, the offset and the bytes just before it.
+  Transcripts are append-only, so a cursor stays valid across appends and
+  each message is returned once; only whole lines are consumed, so a line
+  Claude Code is still writing waits for the next read. A cursor that no
+  longer fits (the file was cut or rewritten, or the pid now holds another
+  conversation) is never read from: the answer is the newest page with
+  `reset`. A transcript that could not be read is `unknown`, which returns
+  nothing and resets nothing.
+- **Versioned payloads.** `/api/pane` is `PANE_CONTRACT_VERSION`,
+  `/api/chat` is `CHAT_CONTRACT_VERSION`, and the input answers with the
+  action envelope. Both reads carry `input` (`allowed`, `login-required`,
+  `disabled`) and its reason so the page can explain a disabled composer
+  without a failed request.
+
+- **The page is a reader of those three calls and nothing more**
+  (`page.html`, the `Session view` section). A card's Chat button opens one
+  dialog with two tabs. It reads only the tab that is showing, one request
+  at a time, `session_view_poll_seconds` after the last answer, and stops
+  when the dialog closes or the browser tab is hidden; the sessions poll
+  neither waits on it nor carries it. Chat keeps the forward `cursor` and
+  the backward `earlier` apart (each is null on the other kind of page),
+  replaces what it shows on `reset`, asks again at once on `more` only if
+  the cursor moved, and follows new messages only for a reader who is at
+  the end. The composer sends text and `Enter` in one request. The key row
+  is built from the pane payload's `keys`; the page holds no key list.
+  Controls are offered only while the last answer says the pane is `ok`
+  and `input` is `allowed`; otherwise the server's own reason is shown in
+  their place. On `gone` the page looks for the conversation's session id
+  under another pid in the sessions it already holds (a revive starts a
+  new process) and follows it; a pid that answered `gone` is never tried
+  again, and with nowhere to go the view says the session ended and stops
+  reading. An ended session's conversation can still be paged back. All
+  of it is drawn with `textContent`: transcript text, pane text, tool
+  names and the server's reasons never become markup, a link or a style.
+  A ``` fence becomes a `<pre>` by splitting lines, not by parsing
+  markdown.
+
+Known limits. tmux does not report whether the program in a pane asked for
+bracketed paste; when it did not, tmux pastes a multi-line message with
+bare carriage returns and each line is submitted on its own. A pane the
+user has put in tmux copy mode on the host takes keys itself. The pause
+between a message and its Enter (`session_input_key_delay_seconds`) is a
+prior, not a measurement against Claude Code.
 
 ### Restore-prompt UX (Phase 3)
 
@@ -326,6 +601,18 @@ the unit's PATH, unchanged and first, then each recorded dir it lacks
 match, so nothing appended can shadow the `claude` the unit resolved. Never
 put a captured dir ahead of the unit's.
 
+**[lesson: a watchdog with no unit file]** (#191) On WSL without systemd the
+watchdog is a Scheduled Task running `wsl.exe -e crr revive`, from a fresh
+`wsl.exe` PATH that finds the same Windows `claude`. There is no unit to
+bake a PATH into, and the task's command line can't hold one: schtasks caps
+`/TR` at 261 characters, and a PATH dir with a space would have to survive
+schtasks' quoting and then `wsl.exe`'s. So `crr schtasks --install`
+resolves the PATH as the systemd install does and records it in the state
+dir (`revive_task_path.json`); every revival reads it when no systemd unit
+has one. The task's command is unchanged, so a task from an older crr still
+runs, with the caller's PATH as before. Not run on real Windows: see
+`tray/OPERATOR-VERIFY.md`, section K.
+
 ### Tab spawn adapter
 
 Auto-detected, config-overridable:
@@ -334,7 +621,12 @@ Auto-detected, config-overridable:
 - Linux desktop: `gnome-terminal --`, `konsole -e`, `kitty`, `wezterm
   cli spawn` (each a ~5-line adapter; detection by `$TERM_PROGRAM`/which).
 - Headless: none (attach instructions + tmux only).
-- Windows: `wt.exe new-tab -p <profile>` (existing).
+- Windows: `wt.exe new-tab -p <profile>` (existing). On WSL, while the
+  Windows tray app is polling (`crr tray poll`), the tab is handed to it
+  first: crr queues the request in its state dir, the app opens it from the
+  interactive Windows session and answers with `crr tray done`. A request
+  nobody takes in time is withdrawn before crr's own launchers run, so one
+  tab never opens twice (`crr/core/tray_handoff.py`).
 
 Spawn preflight: refuse to consume journal entries when the spawn binary
 is absent (**[lesson]** delete-before-spawn without preflight destroys

@@ -18,6 +18,12 @@ from crr.core import contracts
 # Canonical valid fixtures (the v1 shapes, exactly)
 # --------------------------------------------------------------------------
 
+
+def _keep_awake(**over):
+    view = {"state": "unknown", "held": [], "missing": [], "reason": "not checked"}
+    view.update(over)
+    return view
+
 def _journal_entry():
     return {
         "v": 1,
@@ -68,6 +74,7 @@ def _session_card():
         "attached": False,
         "skip_permissions": False,
         "revive_strikes": 0,
+        "claude_version": None,
     }
 
 
@@ -88,6 +95,8 @@ def _sessions_payload():
         "auth_expires_in_seconds": None,
         "auth_reauth_url": None,
         "auth_source": "none",
+        "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
 
 
@@ -325,13 +334,15 @@ def test_journal_v2_rejects_revived_tx_mtime():
         contracts.validate_journal_entry(e)
 
 
-def test_new_entry_is_v4_with_null_stamps(tmp_path):
+def test_new_entry_is_v5_with_null_stamps_and_no_claimed_origin(tmp_path):
     from crr.core.journal import new_entry
     e = new_entry(pid=7, cwd="/home/u/p", host="tmux", shell="zsh",
                   boot_id="b", now="2026-08-29T00:00:00Z")
-    assert e["v"] == contracts.JOURNAL_SCHEMA_VERSION == 4
+    assert e["v"] == contracts.JOURNAL_SCHEMA_VERSION == 5
     assert e["revived_tx_mtime"] is None
     assert e["revived_boot"] is None
+    # Nothing said how this entry began, so nothing is claimed.
+    assert e["origin"] is None
 
 
 def test_v3_entry_without_revived_boot_is_still_valid():
@@ -375,14 +386,78 @@ def test_v4_revived_boot_must_be_a_string_or_null():
     contracts.validate_journal_entry(e)
 
 
-def test_upgrade_entry_brings_v3_to_v4_with_unknown_revived_boot():
+def test_upgrade_entry_brings_v3_to_current_with_unknown_revived_boot():
     from crr.core.journal import upgrade_entry
     up = upgrade_entry(_journal_entry_v3())
     contracts.validate_journal_entry(up)
-    assert up["v"] == 4
+    assert up["v"] == contracts.JOURNAL_SCHEMA_VERSION
     assert up["revived_boot"] is None
     assert up["revived_at"] is None
     assert up["host_deaths"] == 0
+    assert up["origin"] is None
+
+
+# --- v5: origin (how crr knows an entry began) -----------------------------
+
+def _journal_entry_v5(origin=None):
+    e = _journal_entry_v4()
+    e.update(v=5, origin=origin)
+    return e
+
+
+def test_v4_entry_without_origin_is_still_valid():
+    # Entries journaled before the new-session limit stay readable as-is.
+    contracts.validate_journal_entry(_journal_entry_v4())
+
+
+def test_v4_entry_may_not_carry_an_origin():
+    # A key a version does not define is an unknown key, not a bonus.
+    e = _journal_entry_v4()
+    e["origin"] = "new-session"
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_journal_entry(e)
+
+
+def test_v5_entry_requires_origin():
+    e = _journal_entry_v4()
+    e["v"] = 5
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_journal_entry(e)
+
+
+def test_v5_origin_is_null_or_a_known_origin():
+    contracts.validate_journal_entry(_journal_entry_v5(None))
+    contracts.validate_journal_entry(_journal_entry_v5("new-session"))
+    assert contracts.JOURNAL_ORIGINS == ("new-session",)
+    for bad in ("dashboard", "", True, 1, ["new-session"]):
+        with pytest.raises(contracts.ContractError):
+            contracts.validate_journal_entry(_journal_entry_v5(bad))
+
+
+def test_a_journal_version_from_the_future_is_refused():
+    e = _journal_entry_v5()
+    e["v"] = 6
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_journal_entry(e)
+
+
+def test_upgrade_entry_keeps_an_origin_already_recorded():
+    from crr.core.journal import upgrade_entry
+    up = upgrade_entry(_journal_entry_v5("new-session"))
+    contracts.validate_journal_entry(up)
+    assert up["origin"] == "new-session"
+    # ...and gives a v4 entry the honest null.
+    assert upgrade_entry(_journal_entry_v4())["origin"] is None
+
+
+def test_new_entry_records_the_origin_it_is_given():
+    from crr.core.journal import new_entry
+    e = new_entry(pid=7, cwd="/home/u/p", host="tmux", shell="zsh", boot_id="b",
+                  now="2026-08-29T00:00:00Z", origin="new-session")
+    assert e["origin"] == "new-session"
+    with pytest.raises(contracts.ContractError):
+        new_entry(pid=7, cwd="/home/u/p", host="tmux", shell="zsh", boot_id="b",
+                  now="2026-08-29T00:00:00Z", origin="somewhere")
 
 
 def test_upgrade_entry_brings_v1_to_current_schema():
@@ -418,7 +493,7 @@ def test_valid_sessions_payload_passes():
     contracts.validate_sessions_payload(_sessions_payload())
 
 
-def test_sessions_contract_version_is_19():
+def test_sessions_contract_version_is_22():
     # v4 adds last_active (T-A) + context_pressure (F2) to the session card.
     # v7 adds remote_control (spec 2026-08-07 — dropped-Remote-Control watchdog).
     # v8 adds autokick (same spec, Slice 3).
@@ -450,7 +525,13 @@ def test_sessions_contract_version_is_19():
     # interchangeable: only `credentials_file` carries timestamps. A v17
     # consumer would read a `cli_probe` "expired" as if a countdown came
     # with it.
-    assert contracts.SESSIONS_CONTRACT_VERSION == 19
+    # v20 adds `auth_reauth_state` to the PAYLOAD: the dashboard reauth's
+    # own state, so a modal left open learns its sign-in timed out (#94).
+    # v21 adds `keep_awake` to the PAYLOAD: whether crr is holding the machine
+    # awake and why (or why not), for the dashboard's header badge.
+    # v22 adds `claude_version` to the CARD: the Claude Code version the
+    # session's running process reports, or null.
+    assert contracts.SESSIONS_CONTRACT_VERSION == 22
 
 
 def test_states_enum_includes_parked():
@@ -661,6 +742,8 @@ def test_sessions_payload_validates_auth_state_enum():
         "auth_expires_in_seconds": None,
         "auth_reauth_url": None,
         "auth_source": "none",
+        "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     with pytest.raises(contracts.ContractError, match="auth_state"):
         contracts.validate_sessions_payload(payload)
@@ -675,6 +758,8 @@ def test_sessions_payload_accepts_valid_auth_fields():
             "auth_expires_in_seconds": 86400 if state != "unknown" else None,
             "auth_reauth_url": None,
             "auth_source": "none",
+            "auth_reauth_state": "none",
+            "keep_awake": _keep_awake(),
         }
         contracts.validate_sessions_payload(payload)  # should not raise
 
@@ -687,6 +772,8 @@ def test_sessions_payload_rejects_non_int_auth_expires_in_seconds():
         "auth_expires_in_seconds": "soon",
         "auth_reauth_url": None,
         "auth_source": "none",
+        "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     with pytest.raises(contracts.ContractError, match="auth_expires_in_seconds"):
         contracts.validate_sessions_payload(payload)
@@ -700,6 +787,8 @@ def test_sessions_payload_rejects_non_str_auth_reauth_url():
         "auth_expires_in_seconds": None,
         "auth_reauth_url": 7,
         "auth_source": "none",
+        "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     with pytest.raises(contracts.ContractError, match="auth_reauth_url"):
         contracts.validate_sessions_payload(payload)
@@ -1053,6 +1142,8 @@ def test_sessions_payload_validates_auth_source_enum():
         "auth_expires_in_seconds": None,
         "auth_reauth_url": None,
         "auth_source": "guesswork",
+        "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     with pytest.raises(contracts.ContractError, match="auth_source"):
         contracts.validate_sessions_payload(payload)
@@ -1067,6 +1158,8 @@ def test_sessions_payload_accepts_every_auth_source():
             "auth_expires_in_seconds": None,
             "auth_reauth_url": None,
             "auth_source": source,
+            "auth_reauth_state": "none",
+            "keep_awake": _keep_awake(),
         }
         contracts.validate_sessions_payload(payload)  # should not raise
 
@@ -1083,6 +1176,8 @@ def test_sessions_payload_requires_auth_source():
         "auth_state": "expired",
         "auth_expires_in_seconds": None,
         "auth_reauth_url": None,
+        "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
     }
     with pytest.raises(contracts.ContractError, match="missing key"):
         contracts.validate_sessions_payload(payload)
@@ -1155,25 +1250,56 @@ def test_a_v2_record_cannot_carry_the_v3_exited_reason():
 
 def _config_payload():
     return {
-        "contract": 1,
+        "contract": 2,
         "defaults_version": 29,
         "degraded": False,
         "keys": {
             "zombie_strikes": {"value": 7, "default": 5, "origin": "override",
-                               "type": "int", "apply": "restart-web"},
+                               "type": "int", "apply": "restart-web",
+                               "range": {"min": 1, "max": 100, "zero_ok": False}},
+            "recall_per_session_cap": {"value": 0, "default": 2, "origin": "override",
+                                       "type": "int", "apply": "restart-web",
+                                       "range": {"min": 1, "max": 100, "zero_ok": True}},
             "host_allowlist_extras": {"value": [], "default": [], "origin": "default",
-                                      "type": "list", "apply": "restart-web"},
+                                      "type": "list", "apply": "restart-web",
+                                      "range": None},
         },
     }
 
 
 def test_valid_config_payload_passes():
-    assert contracts.CONFIG_CONTRACT_VERSION == 1
+    # v2 (#183): each key carries its `range`.
+    assert contracts.CONFIG_CONTRACT_VERSION == 2
     contracts.validate_config_payload(_config_payload())
 
 
 @pytest.mark.parametrize("mutate", [
-    lambda p: p.update(contract=2),
+    lambda p: p["keys"]["zombie_strikes"].pop("range"),
+    lambda p: p["keys"]["zombie_strikes"].update(range=None),     # a number needs one
+    lambda p: p["keys"]["host_allowlist_extras"].update(         # nothing else has one
+        range={"min": 1, "max": 2, "zero_ok": False}),
+    lambda p: p["keys"]["zombie_strikes"].update(range=[1, 100]),
+    lambda p: p["keys"]["zombie_strikes"]["range"].pop("zero_ok"),
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(extra=1),
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(zero_ok=0),
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(min=1.0),   # the key's type
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(max=True),
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(min=0),     # zero is its own flag
+    lambda p: p["keys"]["zombie_strikes"]["range"].update(min=200),   # min > max
+    lambda p: p["keys"]["zombie_strikes"].update(value=101),          # outside its range
+    lambda p: p["keys"]["zombie_strikes"].update(value=0),            # zero, not allowed
+    lambda p: p["keys"]["zombie_strikes"].update(default=-1),
+])
+def test_config_payload_range_violations_are_rejected(mutate):
+    payload = copy.deepcopy(_config_payload())
+    mutate(payload)
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_config_payload(payload)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda p: p.update(contract=1),
+    lambda p: p.update(contract=3),
     lambda p: p.update(degraded="no"),
     lambda p: p.update(defaults_version=True),
     lambda p: p.update(extra=1),
@@ -1200,7 +1326,8 @@ def test_config_payload_refuses_a_float_that_is_not_finite(bad):
     payload = copy.deepcopy(_config_payload())
     payload["keys"]["context_tight_fraction"] = {
         "value": 0.7, "default": 0.7, "origin": "default",
-        "type": "float", "apply": "restart-web"}
+        "type": "float", "apply": "restart-web",
+        "range": {"min": 0.01, "max": 100.0, "zero_ok": False}}
     contracts.validate_config_payload(payload)          # finite: fine
     for field in ("value", "default"):
         broken = copy.deepcopy(payload)
@@ -1308,3 +1435,155 @@ def test_invalid_qr_payload_is_refused(mutate):
     mutate(payload)
     with pytest.raises(contracts.ContractError):
         contracts.validate_qr_payload(payload)
+
+
+# --- auth_reauth_state (v20) ---------------------------------------------------
+
+
+def _reauth_payload(**over):
+    payload = {
+        "contract": contracts.SESSIONS_CONTRACT_VERSION,
+        "sessions": [],
+        "auth_state": "expired",
+        "auth_expires_in_seconds": None,
+        "auth_reauth_url": None,
+        "auth_source": "none",
+        "auth_reauth_state": "none",
+        "keep_awake": _keep_awake(),
+    }
+    payload.update(over)
+    return payload
+
+
+def test_reauth_states_enum_members():
+    assert contracts.REAUTH_STATES == ("none", "active", "timed_out")
+
+
+def test_sessions_payload_accepts_every_reauth_state():
+    for state in contracts.REAUTH_STATES:
+        contracts.validate_sessions_payload(_reauth_payload(auth_reauth_state=state))
+
+
+def test_sessions_payload_validates_the_reauth_state_enum():
+    with pytest.raises(contracts.ContractError, match="auth_reauth_state"):
+        contracts.validate_sessions_payload(_reauth_payload(auth_reauth_state="abandoned"))
+
+
+def test_sessions_payload_requires_the_reauth_state():
+    """A v19-shaped payload is now incomplete — the point of the bump."""
+    payload = _reauth_payload()
+    del payload["auth_reauth_state"]
+    with pytest.raises(contracts.ContractError, match="missing key"):
+        contracts.validate_sessions_payload(payload)
+
+
+def test_a_reauth_url_only_comes_with_an_active_reauth():
+    """The URL belongs to a running flow. One served beside "timed_out" would
+    send the user to a link whose pane is gone."""
+    url = "https://claude.com/cai/oauth/authorize?code=true"
+    contracts.validate_sessions_payload(
+        _reauth_payload(auth_reauth_url=url, auth_reauth_state="active"))
+    for state in ("none", "timed_out"):
+        with pytest.raises(contracts.ContractError, match="auth_reauth_url"):
+            contracts.validate_sessions_payload(
+                _reauth_payload(auth_reauth_url=url, auth_reauth_state=state))
+
+
+# --- keep_awake (v21) ----------------------------------------------------------
+
+
+def _awake_payload(**over):
+    return _reauth_payload(keep_awake=_keep_awake(**over))
+
+
+def test_keep_awake_states_enum_members():
+    assert contracts.KEEP_AWAKE_STATES == ("holding", "not_holding", "unknown")
+
+
+def test_sessions_payload_accepts_each_keep_awake_state():
+    contracts.validate_sessions_payload(_awake_payload())
+    contracts.validate_sessions_payload(_awake_payload(state="not_holding", reason="power_block is off"))
+    contracts.validate_sessions_payload(_awake_payload(
+        state="holding", held=["sleep"], missing=["shutdown"], reason="crr: 2 Claude sessions live"))
+
+
+def test_sessions_payload_requires_keep_awake():
+    """A v20-shaped payload is now incomplete — the point of the bump."""
+    payload = _awake_payload()
+    del payload["keep_awake"]
+    with pytest.raises(contracts.ContractError, match="missing key"):
+        contracts.validate_sessions_payload(payload)
+
+
+@pytest.mark.parametrize("bad", [
+    {"state": "asleep"},
+    {"held": "sleep"},                       # a str is iterable: "e, l, p, s"
+    {"held": [5]},
+    {"missing": None},
+    {"reason": None},
+    {"reason": ""},                          # the reason is the whole message
+])
+def test_keep_awake_rejects_a_malformed_view(bad):
+    with pytest.raises(contracts.ContractError, match="keep_awake"):
+        contracts.validate_sessions_payload(_awake_payload(**bad))
+
+
+def test_keep_awake_must_have_exactly_its_keys():
+    view = _keep_awake()
+    del view["missing"]
+    with pytest.raises(contracts.ContractError, match="keep_awake"):
+        contracts.validate_sessions_payload(_reauth_payload(keep_awake=view))
+    with pytest.raises(contracts.ContractError, match="keep_awake"):
+        contracts.validate_sessions_payload(_reauth_payload(keep_awake=None))
+
+
+def test_keep_awake_holding_means_something_is_held_and_only_then():
+    # "holding" with nothing held is a hold with no name; anything held (or
+    # missing) beside another state contradicts the state.
+    with pytest.raises(contracts.ContractError, match="keep_awake"):
+        contracts.validate_sessions_payload(_awake_payload(state="holding", held=[]))
+    for state in ("not_holding", "unknown"):
+        with pytest.raises(contracts.ContractError, match="keep_awake"):
+            contracts.validate_sessions_payload(_awake_payload(state=state, held=["sleep"]))
+        with pytest.raises(contracts.ContractError, match="keep_awake"):
+            contracts.validate_sessions_payload(_awake_payload(state=state, missing=["sleep"]))
+
+
+# --- claude_version on the card (v22) ------------------------------------------
+
+
+def _versioned_card(value):
+    card = _session_card()
+    card["claude_version"] = value
+    return card
+
+
+@pytest.mark.parametrize("value", [None, "2.1.358", "2.1.0-beta.3", "10.0.0+build.7"])
+def test_session_card_accepts_a_claude_version_or_null(value):
+    contracts.validate_session_card(_versioned_card(value))
+
+
+def test_session_card_requires_claude_version():
+    card = _session_card()
+    del card["claude_version"]
+    with pytest.raises(contracts.ContractError, match="missing key"):
+        contracts.validate_session_card(card)
+
+
+@pytest.mark.parametrize("bad", [
+    "",                      # "no version" is null, never an empty string
+    2,                       # a number is not a version
+    "v" * 40,                # not a version, and it would break the card
+    "latest",                # a version starts with a digit
+    "2.1.358 <b>",           # nothing but version characters
+    "2.1\n3",
+])
+def test_session_card_rejects_a_claude_version_that_is_not_one(bad):
+    with pytest.raises(contracts.ContractError, match="claude_version"):
+        contracts.validate_session_card(_versioned_card(bad))
+
+
+def test_readable_claude_version_is_the_one_rule_for_reader_and_validator():
+    assert contracts.readable_claude_version("2.1.358") == "2.1.358"
+    for junk in (None, "", 3, ["2.1"], "latest", "2.1 ", "9" * 33, True):
+        assert contracts.readable_claude_version(junk) is None, junk

@@ -20,6 +20,10 @@ from crr.core.journal import read_json_file, write_json_atomic
 FILENAME = "tab_health.json"
 
 # Launcher tiers, best first. Values are persisted — do not rename.
+# The tray tier is not this module's to run: crr.core.tray_handoff hands the
+# request to the Windows tray app, which opens the tab from the interactive
+# session, where it reliably appears and can be confirmed.
+TIER_TRAY = "tray"        # the Windows tray app (#161)
 TIER_WT = "wt"            # wt.exe from PATH (the App Execution Alias stub)
 TIER_AUMID = "aumid"      # Start-Process shell:appsFolder\...!App (alias bypassed)
 TIER_CONSOLE = "console"  # Start-Process wsl.exe (plain window, no Windows Terminal)
@@ -44,13 +48,17 @@ class TabHealthStore:
             return None
         return data
 
-    def record(self, tier: str, detail: str = "", *, now: str, boot_id: str) -> None:
+    def record(self, tier: str, detail: str = "", *, now: str, boot_id: str,
+               tray: str = "") -> None:
+        """``tray`` is why the tray app, asked first, did not open this tab
+        ("" when it opened it, or was not running and so never asked)."""
         write_json_atomic(self._path, {
             "v": contracts.TAB_HEALTH_STORE_VERSION,
             "tier": tier,
             "detail": detail,
             "ts": now,
             "boot_id": boot_id,
+            "tray": tray,
         })
 
 
@@ -88,6 +96,11 @@ def record_from_spawner(store: "TabHealthStore | None", spawner: object,
     A write failure (``store.record`` raising ``OSError`` — a read-only or
     full state dir) is swallowed, never propagated: telemetry must never
     outrank the operation it describes (finding 1, 2026-08-29 review).
+
+    A spawner with the tray tier in front (``tray_handoff.TraySpawner``)
+    also reports ``last_tray_note``: why the tray app, asked first, did not
+    open the tab. It is recorded beside whichever tier did (#161), so a
+    request the app refused is never silently dropped on crr's side either.
     """
     if store is None:
         return
@@ -98,8 +111,12 @@ def record_from_spawner(store: "TabHealthStore | None", spawner: object,
         detail = "" if error is None else str(error)
     else:
         detail = "" if getattr(spawner, "last_confirmed", False) else "launched, unconfirmed"
+    note = getattr(spawner, "last_tray_note", "")
+    # Passed only when there is one, so a store that predates the tray tier
+    # (a test double, mostly) still takes the call.
+    extra = {"tray": note} if isinstance(note, str) and note else {}
     try:
-        store.record(tier, detail, now=now, boot_id=boot_id)
+        store.record(tier, detail, now=now, boot_id=boot_id, **extra)
     except OSError:
         # Telemetry must never outrank the operation it describes. A
         # read-only or full state dir must not turn a successful spawn into
@@ -149,8 +166,11 @@ def doctor_line(
     detail = record.get("detail", "")
     when = f"last attempt {ts}"
 
-    if tier == TIER_WT:
+    if tier == TIER_TRAY:
         ok: bool | None = True
+        message = f"opened by the tray app — {when}"
+    elif tier == TIER_WT:
+        ok = True
         message = f"wt.exe — {when}"
     elif tier == TIER_AUMID:
         ok = True
@@ -171,6 +191,12 @@ def doctor_line(
     else:
         ok = None
         message = f"unrecognized tab-spawn record — {when}"
+
+    # v1 records have no "tray" key. A total failure's own error text may
+    # already carry the note (TrayHandoffError does), so it is not repeated.
+    tray_note = record.get("tray", "")
+    if isinstance(tray_note, str) and tray_note and tray_note not in message:
+        message += f"; the tray app was asked first and did not open it: {tray_note}"
 
     if current_boot_id is not None and not same_boot(record.get("boot_id"), current_boot_id):
         message += STALENESS_NOTE

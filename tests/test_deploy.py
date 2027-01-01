@@ -8,6 +8,8 @@ one timer interval. Pure decisions here; git/pip live in the adapter.
 import re
 from pathlib import Path
 
+import pytest
+
 from conftest import set_home  # tests/ is on sys.path (no __init__.py)
 from crr.core import deploy
 
@@ -909,9 +911,10 @@ def test_restart_service_degrades_on_exceptions(monkeypatch):
 
 def test_deploy_restarts_the_service_after_a_successful_build(tmp_path, monkeypatch, capsys):
     from crr import cli
-    from crr.adapters import deploy as ad, state_dir
+    from crr.adapters import deploy as ad, state_dir, systemd
     restarted = []
     home = tmp_path / "home"
+    monkeypatch.setattr(systemd, "web_unit_props", lambda timeout: _LOADED_PROCESS)
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
     monkeypatch.setattr(cli.Path, "home", staticmethod(lambda: home))
     monkeypatch.setattr(ad, "is_dirty", lambda repo, timeout=5: False)
@@ -939,8 +942,9 @@ def test_deploy_does_not_restart_when_the_build_failed(tmp_path, monkeypatch, ca
 
 def test_deploy_reports_restart_failure_but_still_succeeds(tmp_path, monkeypatch, capsys):
     from crr import cli
-    from crr.adapters import deploy as ad, state_dir
+    from crr.adapters import deploy as ad, state_dir, systemd
     home = tmp_path / "home"
+    monkeypatch.setattr(systemd, "web_unit_props", lambda timeout: _LOADED_PROCESS)
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
     monkeypatch.setattr(cli.Path, "home", staticmethod(lambda: home))
     monkeypatch.setattr(ad, "is_dirty", lambda repo, timeout=5: False)
@@ -951,6 +955,9 @@ def test_deploy_reports_restart_failure_but_still_succeeds(tmp_path, monkeypatch
     assert cli.main(["deploy"]) == 0, "a restart failure must not fail the whole deploy"
     out, err = capsys.readouterr()
     assert "unit not found" in err
+    # Reached only with the loaded KillMode=process just read (#181), so the
+    # manual restart it suggests is one crr can vouch for.
+    assert "restart it manually: systemctl --user restart crr-web.service" in out
 
 
 def test_deploy_no_restart_skips_the_service_restart(tmp_path, monkeypatch, capsys):
@@ -969,9 +976,23 @@ def test_deploy_no_restart_skips_the_service_restart(tmp_path, monkeypatch, caps
     assert restarted == [], "--no-restart did not skip the restart"
 
 
-# --- #140: never restart a web unit that would kill restored sessions ------
+# --- #140 / #181: never restart a web unit that would kill restored sessions
+#
+# Decided from the unit systemd has LOADED, as `crr service stop` does, not
+# from the unit file: the loaded unit is what a restart acts on, and the file
+# can be newer than it (a hand edit with no daemon-reload).
 
-def _deploy_env(tmp_path, monkeypatch, unit_text):
+_LOADED_PROCESS = {"LoadState": "loaded", "ActiveState": "active",
+                   "KillMode": "process", "MainPID": "4242"}
+_LOADED_CONTROL_GROUP = {**_LOADED_PROCESS, "KillMode": "control-group"}
+_SPARING_UNIT_FILE = "[Service]\nType=simple\nKillMode=process\n"
+_OLD_UNIT_FILE = "[Service]\nType=simple\nExecStart=/x web\n"
+
+
+def _deploy_env(tmp_path, monkeypatch, unit_text, web_props, restart_error=None):
+    """A deploy that builds fine, on a host whose crr-web unit FILE holds
+    ``unit_text`` (None: no file) and whose user manager answers ``web_props``
+    for the loaded unit (None: it cannot be asked)."""
     from crr import cli
     from crr.adapters import deploy as ad, state_dir, systemd
     repo = tmp_path / "repo"
@@ -985,30 +1006,125 @@ def _deploy_env(tmp_path, monkeypatch, unit_text):
     monkeypatch.setattr(ad, "is_dirty", lambda repo, timeout=5: False)
     monkeypatch.setattr(ad, "head_sha", lambda repo, timeout=5: "abc1234")
     monkeypatch.setattr(ad, "build", lambda *a, **k: None)
+    monkeypatch.setattr(systemd, "web_unit_props", lambda timeout: web_props)
     restarts = []
-    monkeypatch.setattr(ad, "restart_service", lambda **k: restarts.append(1) or None)
+    monkeypatch.setattr(ad, "restart_service",
+                        lambda **k: restarts.append(1) or restart_error)
     monkeypatch.setattr(cli.Path, "home", staticmethod(lambda: home))
     return cli, repo, restarts
+
+
+_PREDATES = ("crr deploy: NOT restarting crr-web.service — its installed unit "
+             "predates KillMode=process, so a restart would kill sessions "
+             "restored from the dashboard. Run `crr systemd --install` (rewrites "
+             "the units; restarts nothing), then `systemctl --user restart "
+             "crr-web.service`.")
+_UNREADABLE = ("crr deploy: NOT restarting crr-web.service — crr could not read "
+               "its loaded KillMode, so a restart might kill sessions restored "
+               "from the dashboard. Run `crr systemd --install` (rewrites the "
+               "units; restarts nothing), then `systemctl --user restart "
+               "crr-web.service`.")
 
 
 def test_deploy_skips_restarting_a_web_unit_that_predates_killmode_process(
         tmp_path, monkeypatch, capsys):
     cli, repo, restarts = _deploy_env(
-        tmp_path, monkeypatch, "[Service]\nType=simple\nExecStart=/x web\n")
+        tmp_path, monkeypatch, _OLD_UNIT_FILE, _LOADED_CONTROL_GROUP)
     assert cli.main(["deploy", "--repo", str(repo)]) == 0
     assert restarts == []
-    err = capsys.readouterr().err
-    assert "crr systemd --install" in err
+    cap = capsys.readouterr()
+    assert _PREDATES in cap.err
+    assert "restart it manually" not in cap.out + cap.err
 
 
-def test_deploy_restarts_a_web_unit_that_spares_its_sessions(tmp_path, monkeypatch):
+def test_deploy_restarts_a_web_unit_that_spares_its_sessions(tmp_path, monkeypatch, capsys):
     cli, repo, restarts = _deploy_env(
-        tmp_path, monkeypatch, "[Service]\nType=simple\nKillMode=process\n")
+        tmp_path, monkeypatch, _SPARING_UNIT_FILE, _LOADED_PROCESS)
+    assert cli.main(["deploy", "--repo", str(repo)]) == 0
+    assert restarts == [1]
+    assert "NOT restarting" not in capsys.readouterr().err
+
+
+def test_deploy_goes_by_the_loaded_unit_when_the_file_is_newer(
+        tmp_path, monkeypatch, capsys):
+    # #181: the file already says KillMode=process, but nothing reloaded it.
+    # A restart acts on the old loaded unit and would end the sessions.
+    cli, repo, restarts = _deploy_env(
+        tmp_path, monkeypatch, _SPARING_UNIT_FILE, _LOADED_CONTROL_GROUP)
+    assert cli.main(["deploy", "--repo", str(repo)]) == 0
+    assert restarts == []
+    assert _PREDATES in capsys.readouterr().err
+
+
+def test_deploy_restarts_a_loaded_sparing_unit_whatever_the_file_says(
+        tmp_path, monkeypatch):
+    cli, repo, restarts = _deploy_env(
+        tmp_path, monkeypatch, _OLD_UNIT_FILE, _LOADED_PROCESS)
     assert cli.main(["deploy", "--repo", str(repo)]) == 0
     assert restarts == [1]
 
 
-def test_deploy_restarts_when_no_systemd_unit_is_installed(tmp_path, monkeypatch):
-    cli, repo, restarts = _deploy_env(tmp_path, monkeypatch, None)
+@pytest.mark.parametrize("web_props", [
+    None,                                               # the user manager can't be asked
+    {"LoadState": "not-found", "ActiveState": "inactive",
+     "KillMode": "control-group", "MainPID": "0"},      # no such unit loaded
+    {"LoadState": "loaded", "ActiveState": "active", "MainPID": "4242"},
+], ids=["no-answer", "not-loaded", "no-killmode"])
+def test_deploy_does_not_restart_when_the_loaded_killmode_is_unknown(
+        tmp_path, monkeypatch, capsys, web_props):
+    # Fails closed like `crr service stop`: a restart crr cannot vouch for
+    # does not run, even with a unit file that says KillMode=process.
+    cli, repo, restarts = _deploy_env(
+        tmp_path, monkeypatch, _SPARING_UNIT_FILE, web_props)
+    assert cli.main(["deploy", "--repo", str(repo)]) == 0
+    assert restarts == []
+    cap = capsys.readouterr()
+    assert _UNREADABLE in cap.err
+    assert "restart it manually" not in cap.out + cap.err
+    assert "deployed abc1234" in cap.out                # the deploy itself stands
+
+
+def test_deploy_does_not_restart_when_no_systemd_unit_is_installed(
+        tmp_path, monkeypatch, capsys):
+    cli, repo, restarts = _deploy_env(tmp_path, monkeypatch, None, None)
+    assert cli.main(["deploy", "--repo", str(repo)]) == 0
+    assert restarts == []
+    assert _UNREADABLE in capsys.readouterr().err
+
+
+def test_deploy_asks_for_the_loaded_killmode_with_the_interop_timeout(
+        tmp_path, monkeypatch):
+    from crr.adapters import systemd
+    from crr.core import config as cfg
+    cli, repo, restarts = _deploy_env(tmp_path, monkeypatch, None, None)
+    seen = []
+    monkeypatch.setattr(systemd, "web_unit_props",
+                        lambda timeout: seen.append(timeout) or _LOADED_PROCESS)
+    assert cli.main(["deploy", "--repo", str(repo)]) == 0
+    assert seen == [cfg.DEFAULTS["interop_timeout_seconds"]]
+    assert restarts == [1]
+
+
+def test_deploy_no_restart_never_asks_about_the_unit(tmp_path, monkeypatch, capsys):
+    from crr.adapters import systemd
+    cli, repo, restarts = _deploy_env(tmp_path, monkeypatch, None, None)
+    monkeypatch.setattr(systemd, "web_unit_props",
+                        lambda timeout: pytest.fail("--no-restart asked about the unit"))
+    assert cli.main(["deploy", "--repo", str(repo), "--no-restart"]) == 0
+    assert restarts == []
+    assert "NOT restarting" not in capsys.readouterr().err
+
+
+def test_deploy_suggests_the_manual_restart_only_after_reading_killmode_process(
+        tmp_path, monkeypatch, capsys):
+    # The fallback line names a bare restart. It is only ever printed for a
+    # restart that was attempted, and one is only attempted once the loaded
+    # KillMode has been read as `process`.
+    cli, repo, restarts = _deploy_env(
+        tmp_path, monkeypatch, _SPARING_UNIT_FILE, _LOADED_PROCESS,
+        restart_error="restart failed: timed out")
     assert cli.main(["deploy", "--repo", str(repo)]) == 0
     assert restarts == [1]
+    cap = capsys.readouterr()
+    assert "restart failed: timed out" in cap.err
+    assert "restart it manually: systemctl --user restart crr-web.service" in cap.out

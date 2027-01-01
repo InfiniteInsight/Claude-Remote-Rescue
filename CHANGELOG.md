@@ -11,6 +11,43 @@ No tag or release has been cut yet. This section describes everything on
 
 ### Added
 
+- **Start a new session in a folder you pick, from the dashboard or the
+  command line.** A **+ New session** button in the dashboard header opens a
+  folder picker: it lists the host's directories (`GET /api/dirs`, a new
+  versioned payload, `DIRS_CONTRACT_VERSION = 1`), takes a typed path, and
+  offers the folders of recent sessions. **Start session here** posts the
+  folder to `POST /api/new-session`, which starts
+  `claude --session-id <new uuid> --remote-control <folder name>` in a
+  detached tmux session (`crr-<session id>`) and journals it, so the card,
+  Kick/Close/Untrack and the watchdog all work on it as they do on a revived
+  session. `crr new [DIR]` does the same from a shell. Until now crr could
+  only bring back conversations that already existed. Details:
+  - The listing has directories only, never files, hides dot-directories
+    unless asked, and is capped at `new_session_dir_cap` (500) with a
+    "showing the first N" note when it cuts.
+  - Claude Code's folder-trust prompt is never answered or pre-accepted by
+    crr. crr reads Claude Code's own record (`~/.claude.json`, or
+    `$CLAUDE_CONFIG_DIR/.claude.json`) read-only: the picker warns when the
+    folder has no trust record, and a session started there is reported as
+    started-with-a-warning, with the `tmux attach` command to answer the
+    prompt on the host. The reader follows Claude Code's documented keying:
+    inside a git repository the record that counts is the repository
+    root's, so a clone or `git init` under a trusted parent folder warns
+    (a trusted parent does not cover a nested repository), and a subfolder
+    of a trusted repository does not.
+  - A session whose tmux pane is gone `new_session_settle_seconds` (1.0)
+    after the start is reported as a failure and its journal entry is
+    removed, so a missing `claude` on the service's PATH does not show up
+    as a success.
+  - `new_session = false` turns the button's endpoints off (`/api/dirs`
+    answers 404, `/api/new-session` 503). Config defaults v32 adds
+    `new_session`, `new_session_dir_cap`, `new_session_suggest_cap` (8) and
+    `new_session_settle_seconds`; all four apply on a dashboard restart.
+    Page v82, then v83 for the nested-repository wording of the warning.
+  - Not verified against a real Claude Code session in this change: the
+    end-to-end run used a stand-in `claude` script. What Claude Code does
+    at the trust prompt under `--remote-control` is not documented, so the
+    warning is worded for the case where it waits.
 - `crr wsl-repair [--install | --uninstall | --print-script]` (#196): a root
   systemd timer for WSL distros running systemd. At boot, every
   `wsl_repair_interval_seconds` (300) and whenever systemd remounts
@@ -178,9 +215,382 @@ No tag or release has been cut yet. This section describes everything on
   with `journalctl --user`. `--follow` hands over to journalctl, so killing crr
   stops it. Without `--lines`, the new `logs_default_lines` key (200) applies
   (config defaults v30). Linux with systemd only; elsewhere it exits 2.
+- `crr doctor` on Linux and WSL has a `linger` line: whether `loginctl
+  enable-linger` is set for your account. With it off, the dashboard and the
+  watchdog stop at logout and do not start at boot until someone logs in,
+  which doctor could previously only report after a reboot that did not come
+  back. When `loginctl` cannot answer, the line reads `unkn`, not off.
+- `crr service restart --service web|awake`: restart the dashboard or
+  keep-awake now, so it picks up a changed setting. Running sessions are left
+  alone. Restarting the dashboard refuses under the same rule as
+  `crr service stop`: while the loaded unit predates `KillMode=process` (#140),
+  or its KillMode can't be read, run `crr systemd --install` first. The
+  Windows tray's Settings tab uses it for its "Restart to apply" buttons (#161).
+- **The Windows tray app (`tray/`) gains Logs and Settings tabs** (#161).
+  Logs shows the journal of the watchdog, the dashboard or keep-awake
+  (`crr logs`), read again every few seconds while the tab is on screen, with
+  Pause. Settings lists every key from `crr config --effective --json`,
+  grouped, with where each value comes from; Save runs `crr config set`, Reset
+  runs `crr config unset`, and a value crr refuses shows crr's own message
+  under the field. A number outside the range crr publishes for its setting
+  is caught in the tab first, with the range in the message. A change that needs it gets a button: Restart dashboard,
+  Restart keep-awake, or Reinstall and restart. Settings a Windows installer
+  bakes in, and ones crr never reads from settings, are shown read-only with
+  the command to run. Neither tab ever boots a stopped WSL on its own: each
+  log refresh and each settings load first checks, afresh, that the distro is
+  running and no `crr holder` hold is in place.
+- `crr doctor` has a `revival claude` line (#169): whether a revived session
+  runs the same `claude` as the shell you ran doctor from. It resolves
+  `claude` on the PATH a revival gets (the installed `crr-revive.service`'s
+  `Environment=PATH`, or the launchd agent's on macOS, plus the captured
+  interactive dirs) and on your shell's PATH, and compares the files they
+  resolve to, so `~/.local/bin/claude` as a symlink to the same binary is not
+  a difference. When they differ it names both and the fix
+  (`crr systemd --install`, then `systemctl --user restart crr-web`). No
+  `claude` on the revival PATH is a `WARN`; no readable unit PATH, or no
+  `claude` on your shell's PATH to compare with, reads `unkn`. Neither binary
+  is run. Nothing noticed this before: a host installed before #165, or one
+  where Claude Code moved, kept reviving into the old binary.
+- `crr doctor` has an `autokick coverage` line (#179): how many live
+  sessions read Remote Control `unknown` right now, and why (`no state
+  file`, `state file pid not matched`, `bridgeSessionId unreadable`).
+  `unknown` is the one reading autokick never acts on, and doctor's only
+  related line was `bridge drops observed`, a count of past drops that went
+  on printing `[ok]` for a month while 5 of 7 live sessions were unreadable.
+  The new line is a `WARN` when more than half the live sessions read
+  unknown; fewer are reported under `[ok]`. It reads `unkn` when doctor
+  cannot tell which sessions are live or `ps` answers nothing, and says so
+  under `[ok]` when `remote_control_watch` is off. Live means what the
+  watchdog means: this boot, process alive, with a terminal.
+- launchd plists and Windows Scheduled Tasks now say which crr generated
+  them (#46), in the words systemd units and the shims already carry:
+  `generated by crr <version> (config-defaults vN)`. In a plist it is an XML
+  comment on the first line inside the root `<dict>` (`head` shows it; the
+  plist's keys are unchanged). For a Scheduled Task it is the task's
+  Description, set by a second step after `crr schtasks --install` creates
+  the task; if that step fails the install still succeeds and says so.
+  `crr doctor` has a new `install stamp` line per kind of artifact (systemd
+  units, launchd agents, Scheduled Tasks): `ok` when every installed one is
+  this crr's, `unkn` when one was generated by another crr or carries no
+  stamp, with the command that regenerates it. Expect `unkn` after an
+  upgrade that changed the config defaults, until you reinstall. The plist
+  comment is checked by `plutil` on macOS CI; neither the plist in a real
+  launchd nor the Scheduled Task step has been run on a real machine yet.
+- **See a tmux-held session and type into it from the dashboard service
+  (backend; the page's Terminal and Chat views are built on it).** Three
+  endpoints, all keyed by the card's pid and never on the sessions poll:
+  - `GET /api/pane?pid=N` (pane contract v1): the text on the session's
+    tmux pane plus `session_pane_scrollback_lines` (200) of scrollback,
+    capped at `session_pane_max_chars` (20000) with `truncated`, and the
+    pane's size. `state` is `ok`, `not-in-tmux`, `gone` or `unknown`.
+  - `GET /api/chat?pid=N[&after=<cursor>|&before=<cursor>]` (chat contract
+    v1): the conversation from the session's transcript, as `user` and
+    `assistant` messages and one-line `tool` markers, at most
+    `session_chat_page_messages` (50) per answer and
+    `session_chat_message_max_chars` (8000) per message. `after` returns
+    only what was written since; a cursor that no longer fits the file
+    (rewritten, cut, another conversation) gets the newest page with
+    `reset` instead of a wrong read. It works for sessions outside tmux
+    too.
+  - `POST /api/pane-input` with `{"pid": N, "text": "...", "key": "Enter"}`
+    (either or both; optional `"sid"`): types the text literally, then
+    presses the key. Keys are a fixed list: Enter, Escape, Tab, Shift-Tab,
+    Up, Down, Left, Right, Backspace, Ctrl-C.
+  - **Typing requires the dashboard login to be enabled and the request to
+    be signed in.** An open dashboard ("Continue without login", or login
+    disabled) can read and cannot type; the answer says so (`403`, and
+    `input: "login-required"` on both reads).
+  - The request never names a tmux session. crr types only into the
+    session its own journal holds for that pid, only when that name is one
+    crr created for a conversation and tmux confirms it is running, and
+    not at all when tmux cannot be asked. Text goes to tmux on standard
+    input, so words like `Enter` or `C-c` are typed as words; control
+    characters other than newline and tab, and text over
+    `session_input_max_chars` (10000), are refused. A message with line
+    breaks is sent as one bracketed paste.
+  - Each accepted input writes one line to the dashboard's service log
+    with the time, pid, short session id and the text's length or the
+    key's name, never the text.
+  - `session_input = false` turns typing off; `session_view = false` turns
+    all three endpoints off. Config defaults v37 adds those two and
+    `session_input_max_chars`, `session_input_key_delay_seconds` (0.3),
+    `session_pane_scrollback_lines`, `session_pane_max_chars`,
+    `session_view_poll_seconds` (2, handed to the page),
+    `session_chat_page_messages`, `session_chat_message_max_chars` and
+    `session_chat_tool_summary_chars` (160); all apply on a dashboard
+    restart.
+  - Verified against real tmux 3.4 with a stand-in program that records
+    the bytes it receives. Not verified against a real Claude Code session:
+    how Claude Code's input box treats a paste followed by Enter after
+    `session_input_key_delay_seconds`, and a multi-line paste, is untested.
+- A keep-awake badge in the dashboard header: **awake: on**, **awake: off**
+  or **awake: ?**, saying whether crr is holding the machine awake. Long-press
+  it (or hover) for the sentence behind it: what is held and for how many
+  sessions, why nothing is held (`power_block is off`, `on battery`, no
+  keep-awake loop running), or why crr cannot tell (a stale or unreadable
+  report, which is never shown as "off"). A hold that got only part of what
+  was asked reads **awake: partial** and names what is missing. It reports
+  what `crr power` reports, from the same state file, and reads the
+  `power_*` settings fresh on every poll. `/api/sessions` carries it as
+  `keep_awake` (`state`, `held`, `missing`, `reason`), which makes it
+  sessions contract v21; `crr status --json` does not look, and says
+  `unknown`.
+- The dashboard's **Show** dropdown filters by each card state: **Live**,
+  **Attached**, **Restored**, **Ghost** and **Crashed**, beside the
+  **Not crashed** and **Phone: not connected** options it already had. Every
+  option carries its count (`Crashed (3)`), counted inside a transcript
+  search when one is scoping the list, so the five states add up to **All**.
+  On a phone the Show / Sort / Group row now wraps instead of running off the
+  right edge.
+- Each card shows the Claude Code **version** its session is running, read
+  from the `version` Claude Code writes in its own per-process state file
+  (`~/.claude/sessions/<pid>.json`). It is shown only for a process crr has
+  matched to the session, so a crashed card, or a leftover file from an
+  earlier process, shows none; a value that is not a version string is not
+  shown either. `/api/sessions` and `crr status --json` carry it on the card
+  as `claude_version` (a string or null), which makes it sessions contract
+  v22. Unlike the phone-link badge, it does not depend on
+  `remote_control_watch`.
+- **On WSL, crr hands the terminal tabs it opens to the Windows tray app
+  while the app is running** (#161). A tab crr opens from its systemd service
+  can fail or never appear, because starting a Windows program from there is
+  unreliable; the tray app runs in the interactive Windows session, where it
+  is not. crr writes the request to a queue in its state dir, the app takes it
+  with the new `crr tray poll --json` (about every 2 seconds, which is also
+  how crr knows the app is alive), opens the tab with `wt.exe`, and answers
+  with `crr tray done --id ID --ok | --error TEXT | --unconfirmed TEXT`. With
+  no app running, nothing changes: crr uses its own launchers (`wt`, `aumid`,
+  `console`) as before. One tab never opens twice: a request the app has not
+  taken within `tray_claim_timeout_seconds` (8) is withdrawn before crr opens
+  the tab itself, and a withdrawn request can no longer be taken; once the app
+  has taken one, crr waits up to `tray_result_timeout_seconds` (30) for the
+  answer and, without one, reports that it could not confirm the tab instead
+  of opening another. The app runs only `tmux attach`, `crr`, and the shells
+  crr launches (fish, bash, zsh), only for the distro it polled, with Windows
+  Terminal's `;` separator escaped in every argument, and refuses anything
+  else with a reason crr records. `crr doctor` gains a `tray app` line, and
+  its `tab spawn` line says when the tray app opened the last tab or why it
+  did not. New settings: `tray_poll_interval_seconds` (2),
+  `tray_heartbeat_fresh_polls` (5; 0 turns the handoff off),
+  `tray_claim_timeout_seconds`, `tray_result_timeout_seconds`,
+  `tray_wait_step_seconds`. The app's side has been unit-tested but not yet
+  run on Windows; `tray/OPERATOR-VERIFY.md` section L is the checklist.
+- **A new session can start with a first prompt.** `POST /api/new-session`
+  accepts an optional `"prompt"` beside `"cwd"`, and `crr new DIR --prompt
+  TEXT` does the same from a shell: the text becomes the last argument of
+  the `claude` command line, so the session opens with that message. The
+  page has no control for it yet.
+  - From the dashboard it needs the dashboard login: the route accepts a
+    prompt only on a request the enabled login accepted, and answers `403`
+    otherwise. A start without a prompt works as before.
+  - The text is passed as one argv element and never through a shell. It is
+    refused when its first non-blank character is `-` (claude would read an
+    option), when it is over `new_session_prompt_max_bytes` (8000) bytes of
+    UTF-8, or when it holds a control character other than tab or new line.
+  - crr does not journal, log or echo the prompt. It is visible in the
+    host's process list while that `claude` runs.
+  - Config defaults v38 adds `new_session_prompt_max_bytes` (range 1 to
+    11264: tmux refuses a command over 16 KiB). It applies on a dashboard
+    restart.
+  - Verified with a real tmux and a stand-in `claude` (quotes, `$(...)`,
+    `;`, new lines and 8000 bytes arrive as one unchanged argument). Not
+    verified against the real Claude Code: that it treats a trailing
+    argument as the first message is taken from its documented
+    `claude "query"` form.
+- **Create a folder from the New session endpoints.** `POST /api/mkdir`
+  with `{"parent": "<absolute path>", "name": "<folder name>"}` makes one
+  new directory inside a folder that exists, and answers `{contract, ok,
+  message, path}` (folder result v1), where `path` is the folder it made.
+  The page has no control for it yet.
+  - Exactly one directory: missing parents are never created, and anything
+    already at that path (a folder, a file, a symlink) is a refusal.
+  - The name must be a single component: no `/`, no NUL, not `.` or `..`,
+    at most 255 bytes, no control characters, no leading or trailing space,
+    not starting with `-`.
+  - The parent must be an enterable directory; one crr cannot confirm is
+    refused. The mode comes from the service's umask.
+  - Off with `new_session = false` (503), like `/api/new-session`.
+- **A limit on sessions started from the dashboard.** A start is refused
+  while `new_session_max_live` (8; `0` = no limit) sessions started by
+  **+ New session** or `crr new` are still running, with a message that
+  names the setting. Until now nothing bounded how many `claude` processes
+  one dashboard visitor could start.
+  - The journal entry of such a session now carries `origin:
+    "new-session"`, which makes the journal schema v5. crr counts entries
+    with that mark whose tmux session is live; sessions started in a
+    terminal, adopted or revived never count. An unreadable tmux refuses
+    the start.
+  - Entries written by earlier versions stay valid as they are and read as
+    `origin: null`. **Rolling back:** a crr older than this one does not
+    read a v5 entry. It skips each one as unreadable (`crr status` and
+    `crr doctor` name the files) until you upgrade again, as with every
+    earlier journal version.
+  - Config defaults v38 also adds `new_session_max_live`; it applies on a
+    dashboard restart (`crr new` reads it each time).
+- **Pinned folders for the New session picker (endpoints).** `POST
+  /api/pins` with `{"op": "pin" | "unpin", "path"}` keeps an ordered list
+  of folders in `pinned_folders.json` in the state directory (store
+  version 1, written atomically), up to `new_session_pin_cap` (20, config
+  defaults v38). The page's controls come separately.
+  - `GET /api/dirs` is now contract v2. It adds `pinned` (each `{path,
+    exists}`; a folder that has been deleted stays listed with `exists:
+    false` so it can be unpinned, and `null` means crr could not tell),
+    `pinned_degraded` (the pin file exists but cannot be read), `limits`
+    (`prompt_max_bytes`, `max_live`, and `live`, which is `null` when tmux
+    cannot say) and `prompt` (`available`, or `login-required` when a
+    first prompt would be refused because the dashboard login is not on).
+  - `pin` refuses a path that is not an existing folder; `unpin` works
+    whether or not the folder still exists.
+  - A pin file crr cannot read is reported and left untouched.
+- **Clone a repository from the New session endpoints.** `POST
+  /api/clone` with `{"parent", "url"}` and an optional `"name"` runs one
+  `git clone` into a new folder inside `parent` and answers with the folder
+  result (`path` is the new folder). The page's control comes separately.
+  - **Needs the dashboard login.** Accepted only from a logged-in request
+    with a passphrase set; with the login pending or switched off the
+    answer is `403`. `new_session_clone = false` removes the endpoint
+    (`503`) without touching the rest of New session.
+  - **Addresses are allowlisted:** `https://host/path`,
+    `ssh://[user@]host/path` and `user@host:path` only. `ext::`, `file://`,
+    local paths, `http://`, `git://`, anything starting with `-`,
+    credentials in the address, and any space, line break, NUL, `%` or
+    non-ASCII character are refused before anything runs.
+  - git runs as an argv list with `--` before the address, its protocol
+    policy pinned to https and ssh by `-c protocol.*` and
+    `GIT_ALLOW_PROTOCOL`, no submodules, no stdin, no terminal and no
+    askpass program.
+  - The destination is created first and must not exist. One clone at a
+    time; stopped after `new_session_clone_timeout_seconds` (90); a clone
+    that does not finish has its folder removed. On failure the reply
+    carries at most `new_session_clone_error_chars` (300) cleaned
+    characters of git's error output.
+  - `GET /api/dirs` is contract v3: `clone` is `available`,
+    `login-required`, `no-git` or `off`.
+  - Config defaults v38 also adds these three keys.
+- **Chat and Terminal on the dashboard page.** Every card has a **Chat**
+  button (not on a card that is warning about two agents on one
+  conversation). It opens the session full-screen on a phone and as a
+  panel on a desktop, with two tabs:
+  - **Chat**: the conversation as your messages, Claude's replies and
+    one-line tool markers, newest at the bottom. It refreshes every
+    `session_view_poll_seconds` (2), follows new messages only while you
+    are at the bottom (otherwise a **New messages** button appears),
+    **Load earlier** pages back to the start, and a message box sends the
+    text followed by Enter (Ctrl+Enter from a keyboard). Code between
+    ``` fences keeps its columns.
+  - **Terminal**: the text on the session's tmux pane, scrolling both
+    ways, with a line that types exactly what you write (no Enter) and a
+    row of keys taken from what the server allows. A session with no
+    conversation yet opens on this tab.
+  - The message box and the keys appear only when typing is possible.
+    Otherwise their place is taken by the reason: the dashboard login is
+    not enabled (with a button to Settings), `session_input = false`, the
+    session is not held in tmux, tmux could not be asked, or the session
+    has ended. Every refusal of a send is shown with the server's message.
+  - If a session's pane goes away the view looks for the same conversation
+    under a new pid (a Reopen starts a new process) and follows it; if
+    there is none it says the session ended and stops refreshing. The
+    conversation of an ended or crashed session can still be read back.
+  - The view refreshes only while it is open and the browser tab is
+    showing. `session_view = false` removes the button.
+  - Transcript and terminal text is shown as plain text only.
+  - Driven in Chromium at 1100px and 390px against real tmux 3.4 with a
+    stand-in program in place of `claude` and a made-up transcript. Not
+    tried against a real Claude Code session or on a real phone: how the
+    on-screen keyboard and the message box share the screen is untested.
+- **`remote_control_unknown_warn_fraction`** (default `0.5`, config defaults
+  v40): the share of live sessions reading Remote Control `unknown` above which
+  `crr doctor`'s `autokick coverage` line warns (#179). It was a constant in
+  the code; the value and the default behaviour are unchanged. Between `0`
+  (warn as soon as one live session reads unknown) and `1` (never warn).
+  `crr doctor` reads it on every run, so a change needs no restart. It
+  changes the warning only, not what autokick restarts.
+- **A golden baseline for the session cards** (#41; for people changing crr,
+  nothing changes for users). A frozen, made-up journal plus the answer of
+  every live probe is turned into `/api/sessions` payloads by the real code
+  and compared with a pinned copy (`tests/test_golden_sessions.py`,
+  `tests/golden/`). The versioned contracts catch a changed shape; this
+  catches a changed value: moving `context_tight_fraction`, a model's context
+  window, the login's "expiring" window or the rule behind a badge now fails a
+  test that names the cards that changed. A deliberate change is recorded
+  with `python tests/test_golden_sessions.py --regenerate` and a line in
+  `GOLDEN_PINS` saying which input moved.
+- An opt-in Claude Code `SessionEnd` hook, so a session the person ended at
+  the prompt without typing `/exit` (Ctrl+D, a double Ctrl+C) can stay
+  closed even in a tab crr doesn't track (#170). Until now only a typed
+  `/exit` did (#167).
+  - `crr hooks --install` adds one command hook to your
+    `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`);
+    `crr hooks --uninstall` removes it; bare `crr hooks` shows the state and
+    the exact entry and changes nothing. Nothing else in crr writes that
+    file or installs the hook. `crr doctor` has a `SessionEnd hook` line.
+  - The install prints the entry before writing, leaves every other key and
+    hook as it was, keeps the original once as `settings.json.crr-backup`,
+    keeps a symlink and the file's permissions, and refuses (writing
+    nothing) a file that is not a JSON object, repeats a key, has `hooks`
+    in a shape it does not know, is read-only, or changed meanwhile.
+  - Claude Code then runs `crr hook session-end` when a session ends. Only
+    the reason `prompt_input_exit` is recorded as a deliberate end
+    (`session_ends/<sid>.json` in the state dir, store contract v1); the
+    watchdog treats it exactly like an `/exit`. `clear`, `resume`, `logout`
+    and `other` record nothing and still revive, and so does an end during
+    crr's own Kick. The command always exits 0, and logs each end and each
+    refusal to `session_end_hook.log`.
+  - Built from Claude Code's hooks documentation and not yet run against
+    a real Claude Code. The documentation does not say which keys report
+    `prompt_input_exit` (its description is "User exited while prompt input
+    was visible"), nor whether the hook runs when a window is closed or the
+    process is killed. An end that reports `other`, or runs no hook, revives
+    as before; the log shows which reason each end gave.
+  - Config defaults v41 adds `session_end_keep_days` (30) and
+    `session_end_log_max_bytes` (65536; 0 = no log). `crr gc` also drops
+    recorded ends older than the first.
+- **The New session picker's extras on the dashboard page** (page v91).
+  The endpoints above now have their controls, all inside the picker:
+  - **First prompt**: a multi-line box under the folder list, sent with
+    Start. Shown only when the dashboard login is on; otherwise the reason
+    takes its place with an **Open Settings** button, and Start still
+    works without a prompt. The size is checked as you type in bytes, not
+    characters (an accented letter is two, an emoji four), with a count
+    near the limit, and an over-long prompt cannot be sent. A blank box
+    sends no prompt.
+  - **Session limit**: "N of M running" beside Start. At the limit Start
+    is off and the line says why, with **Check again**. When tmux could
+    not be asked, the line says the count is unknown; it does not show 0.
+  - **New folder** and **Clone a repository**: two buttons under the
+    list, each opening a one-line form that acts in the folder being
+    shown. On success the picker opens the new folder; on a refusal the
+    message is shown and what you typed stays. Enter in these fields
+    submits that form and never starts a session.
+  - A clone shows that it is running and cannot be sent twice. The picker
+    can be closed meanwhile: the result is in the picker when it is
+    opened again, and in the notice bar if it arrived while closed. If
+    you browsed elsewhere while it ran, the picker stays where you are
+    and offers **Open folder**. Clone is not shown when
+    `new_session_clone = false`; without the dashboard login, or without
+    `git` on the host, one line says why.
+  - **Pinned folders**: a **Pin** / **Unpin** button for the folder being
+    shown, and a row of pins above the list. A pinned folder that is gone
+    is struck through and marked missing, with a cross to unpin it; one
+    the host could not check is marked "not checked". If the pin store
+    cannot be read, a line says so.
+  - Every picker request reloads the page to the login screen when the
+    session has expired. The picker scrolls as a whole on a short screen,
+    with its title and the Start row kept in view.
+  - Folder names, addresses and git's error text are shown as plain text
+    only.
+  - Driven in Chromium at 1100px and 390px against real tmux with a
+    stand-in program in place of `claude` and a stand-in in place of
+    `git`. Not tried against a real Claude Code, a real git host or a
+    real phone.
 
 ### Changed
 
+- `crr config set` and `crr config unset` now name crr's own guarded command
+  for a change that needs a restart: `crr service restart --service web` (or
+  `--service awake`) instead of `systemctl --user restart crr-web` (or
+  `crr-awake`). The dashboard-port note from `crr service status` and `crr qr`
+  says the same.
 - **Any nonzero `claude` exit — including a SIGINT quit — now triggers the
   shim's resume offer.** Without the crr shim, a nonzero `claude` exit returns silently to the shell prompt; with it, the `claude()` wrapper prompts to resume. Only an explicit `n`/`no`
   declines; anything else — including no answer at all — a non-tty stdin skips the prompt entirely in all three shells, and bash/zsh additionally time out an unanswered prompt after 30 seconds via `read -t` (fish has no timed read) —
@@ -191,9 +601,126 @@ No tag or release has been cut yet. This section describes everything on
 - `crr doctor` reads `config_overrides.json` too, so its checks use the same
   settings the running services do. It reports how many settings override
   `config.toml`, or a warning when the file can't be read.
+- **Settings are range-checked, not only type-checked (#183).** Every
+  numeric setting now has a range (`BOUNDS` in `crr/core/config.py`, next to
+  the defaults), and a value outside it is refused wherever a wrong type
+  already was: `crr config set dashboard_port 0` exits 2 with
+  `config 'dashboard_port' must be between 1 and 65535, got 0` and writes
+  nothing; an out-of-range value in `config_overrides.json` is dropped on its
+  own; and one in `config.toml` sets the whole file aside with a warning
+  (`crr: ignoring bad config ...`), so every command and service keeps
+  running on the defaults, and `crr doctor` and
+  `crr config --effective --json` (`degraded`) say so. The ranges refuse what
+  cannot work (a port of 0 or 99999, a negative or zero timeout, a cap of 0),
+  not what is merely unusual, and 0 stays legal where it means something
+  (`recall_per_session_cap`, `recall_scan_byte_budget`,
+  `new_session_settle_seconds`, a grace or cooldown of 0, midnight for the
+  active hours). **If your `config.toml` holds a value that is now out of
+  range, crr ignores the whole file until you fix it; `crr doctor` names the
+  key.** `crr config --effective --json` reports each numeric key's `range`
+  (`min`, `max`, `zero_ok`; `null` for other keys), which makes it config
+  contract v2.
 
 ### Fixed
 
+- `/api/diagnostics` and `crr diagnose` answer in about one
+  `interop_timeout_seconds`, not up to four (#176). The journald source ran
+  its four `journalctl` queries one after another, each with its own 5s
+  guard; on a 1 GB journal two of them hit it and the endpoint took 10s+.
+  They now run side by side. This bounds the wait, not the work: the two
+  `-g` scans (`host_events`, `system_starts`) still read the whole previous
+  boot, so on a journal too large to scan in `interop_timeout_seconds` they
+  are still cut off and listed in `degraded`. The end-to-end test no longer
+  reads the host's journal at all (it failed on that 1 GB journal and passed
+  in CI): it fakes `journalctl` at the adapter boundary and fails if the real
+  command is run.
+- `crr schtasks` prints its "no keep-awake task is installed by this path"
+  note on the same stream as the line it qualifies (#80). When `--install` or
+  `--uninstall` failed, "task creation FAILED" went to stderr and the note to
+  stdout, so anyone reading stderr alone saw the failure without it. On a
+  failure the note now goes to stderr; after a success and in the default
+  listing it stays on stdout. The refusal when `schtasks.exe` is not found,
+  which printed no note at all, now prints it on stderr too.
+- `crr reachable-at-boot` no longer reads "unknown — could not read the boot
+  timestamps" just because `powershell.exe` is not on PATH (#85). The WSL
+  boot read named it bare, so a PATH without the Windows directories
+  (`env -i`, some non-interactive contexts) could not run it. It still uses
+  the one on PATH when there is one; otherwise it looks for
+  `Windows/System32/WindowsPowerShell/v1.0/powershell.exe` under each drive
+  mounted in `/mnt`. `crr holder`, which reads the same boot time, gains the
+  same lookup. Found nowhere, the read is "unknown" as before. Checked with
+  unit tests only, not on a Windows host.
+- `crr deploy` decides whether restarting crr-web is safe from the unit
+  systemd has loaded, as `crr service stop` does (#181). It read the unit
+  file, which can say `KillMode=process` while the loaded unit is still the
+  old one (a hand edit with no `daemon-reload`); the restart then ended every
+  session a dashboard Reopen or Restore had started. It now restarts only
+  when the loaded KillMode reads `process`. When the loaded KillMode cannot
+  be read (no answer from the user manager, or no crr-web unit loaded) it no
+  longer restarts either: the deploy still completes and exits 0, and it
+  prints the same "NOT restarting crr-web.service" message `crr service
+  stop` uses, which says to run `crr systemd --install` first. Before, a host
+  with no unit file got a restart attempt that failed with "unit not found".
+- `crr tunnel up` points the tunnel at the port the dashboard really answers
+  on (#182). It used `dashboard_port` from settings, which only reaches the
+  dashboard after `crr systemd --install` and a crr-web restart; in between,
+  the tunnel served a port where nothing answered. It now resolves the port
+  the way `crr service status` and `crr qr` do: the running crr-web's
+  `--port`, then the installed unit's, then settings, with the same note on
+  stderr when they disagree. `crr tunnel status` and the tunnel line of
+  `crr reachable-at-boot` judge health against that port too. With no
+  running or installed crr-web unit to read (macOS, or `crr web` started by
+  hand), `crr tunnel up` still uses the settings value and says on stderr
+  that it could not tell which port the dashboard is running on. The
+  dashboard's own tunnel controls (Start, the status in Settings, the
+  "Add a device" QR) use the port that dashboard process is serving on.
+- `crr revive` no longer prints "auth expired — suppressing auto-kicks" on
+  every watchdog pass when `remote_control_watch` is off (#93). With the
+  watchdog off nothing is auto-kicked, so there was nothing to suppress. The
+  step also no longer checks the login state in that case, which on a host
+  without a credentials file meant a second `claude auth status` start on
+  every pass. `crr revive`'s own "auth expired — skipping revival pass" line
+  is unchanged.
+- **A reauth nobody finishes is given up, so the next one can start
+  (#94).** Starting a reauth from the dashboard and walking away left it
+  "in progress" for as long as `crr web` ran: every later attempt answered
+  "Reauth already in progress", and its `crr-reauth` tmux session stayed. A
+  reauth with no activity (its start, or a submitted code) for
+  `reauth_timeout_seconds` (600, config defaults v33; 0 turns it off) is now
+  closed on the next dashboard poll, or when a new reauth is asked for, and
+  `crr web` says so on stderr. A login that finished while no dashboard was
+  polling still counts as a login. A new reauth also closes a `crr-reauth`
+  session left by an earlier `crr web` that was restarted mid-reauth; that
+  leftover made every later attempt fail with "is tmux installed?".
+- **A reauth you left can be picked up again (#95).** While a sign-in
+  started from the dashboard is waiting for its code, the header badge reads
+  "Reauth in progress…". It did nothing when pressed, so reloading the page,
+  pressing Cancel, or opening the dashboard on another device left no way
+  back to the link and the code box. The badge now carries a **Continue**
+  button, and pressing it (or the badge) reopens that step. It starts
+  nothing new: it only shows what the host is still waiting for (page v85).
+- **Disable login works in the tray app (#186).** The dashboard asked for
+  the passphrase with `window.prompt()`, which Electron does not implement:
+  it returns nothing and shows no dialog, so in the tray app's Sessions tab
+  the button silently did nothing. The passphrase is now asked for in a
+  dialog that is part of the page, in a masked field, and a wrong
+  passphrase is reported in that dialog. Escape, Cancel or a click outside
+  closes it and leaves Settings open. The page no longer calls `prompt()`,
+  `confirm()` or `alert()` anywhere (page v84).
+- Tray app follow-ups parked from its first release (#188):
+  - Every `wsl.exe` call now sets `WSL_UTF8=1`. A `wsl.exe` warning (UTF-16LE)
+    ahead of crr's own error (UTF-8) on one stream used to garble crr's part,
+    so an older crr or a moved launcher could go unrecognised.
+  - The status line counted a crashed session twice (`1 crashed · 1 need
+    attention`). It now reads `1 crashed`, and adds `· N running elsewhere or
+    in conflict` only for sessions that are not crashed.
+  - A hold that lands while the tray is looking up crr's path now stops that
+    poll's `crr service status` call as well.
+  - The crr path lookup was shared across a distro switch, so the new distro
+    could briefly be given the old one's path.
+  - Restoring the window from the taskbar, or clicking a tab, now clears a
+    missed resume, as the other actions already did.
+  - A distro choice the app refused no longer stays shown in the picker.
 - Revived sessions find the tools on your shell's PATH again (#205). Since
   #189 a revival ran with only the PATH baked into the watchdog unit (crr's
   dir, the dirs of tmux, ps and claude, the system dirs). On 2026-12-04 a
@@ -570,6 +1097,127 @@ No tag or release has been cut yet. This section describes everything on
 - `crr revive`/`crr gc` reported gave-up/removed sessions as bare counts;
   they now name the pids/sid8s, matching the naming discipline every
   sibling problem-loop already uses.
+- A session revived from the archive that could not be given a journal entry
+  no longer revives forever (#101). That happens when tmux cannot report the
+  new pane's pid and the session's old pid belongs to another shell, which
+  after a reboot is the shell that reused it. The revival's strike was only
+  ever written to the journal entry, so with no entry it was lost, and the
+  watchdog started the session again on every pass without reaching the
+  `zombie_strikes` cap. The strike, or a cleared one, is now written to the
+  archive record instead. A session like this that is alive but not yet
+  counted as healthy also gets its journal entry, so it shows on the
+  dashboard and in `crr rescued` rather than waiting out the stability
+  window unseen.
+- crr reads whole command lines from `ps` (#179). Its process snapshot ran
+  `ps -o args=` without the wide-output flag, so `ps` could cut each line at
+  the screen width it assumed: 80 characters on Linux when `COLUMNS=80` is in
+  the environment, even into a pipe. A `claude` started by a long absolute
+  path then lost its basename and was not recognised, so its session read
+  Remote Control `unknown` and could not be kicked; and a `--resume <sid>`
+  past the cut was lost, so the watchdog no longer saw that the conversation
+  was already running. The snapshot now passes `-ww`. Today's launches use
+  the bare `claude`, so the first case was latent.
+- The watchdog now sees a running conversation whose id is not on the command
+  line (#160): a plain `claude`, a `--continue`, and one switched with an
+  in-session `/resume`. It used to look only at `ps`, so it could start a
+  second copy of any of those. It now also reads Claude Code's own state files
+  (`~/.claude/sessions/<pid>.json`), and counts a file only while its pid is
+  still the process that wrote it: a file left by a crash, or one whose pid
+  has since gone to another program, holds nothing, and a pid crr cannot
+  identify is treated as not running, so the session revives as before. On
+  Linux the check compares the start time Claude Code records with the live
+  one; elsewhere it checks that the pid is a claude. Post-reauth recovery,
+  `crr status`, the card's "running elsewhere" badge and the Discoverable
+  list's `running` tag all use the same answer. Take over still finds a
+  process by its command line only, so a card for one of these conversations
+  says "running elsewhere" without offering Take over, and Take over on a
+  Discoverable row says to exit it in its own terminal.
+- An archived session whose claude is still alive is no longer revived into a
+  second copy, however that claude was started (#103). The watchdog asks the
+  running processes (see #160 above) instead of storing claude's pid in the
+  journal, so nothing in the journal changes and older entries behave the
+  same. A claude that is gone, or one crr cannot identify, still revives.
+- The Scheduled Task watchdog (WSL without systemd) revives sessions with a
+  chosen PATH (#191). The task runs `wsl.exe -e crr revive` from a fresh
+  `wsl.exe` PATH, where `claude` can be the Windows npm shim that exits at
+  once, the failure #189 fixed for the systemd and launchd watchdogs.
+  `crr schtasks --install` now resolves the PATH in your shell and records it
+  in `revive_task_path.json` in the state dir, and every revival uses it.
+  `crr schtasks` and `crr doctor` (a new `revival PATH` line, for all three
+  watchdogs) show the PATH and the `claude` it finds. Run
+  `crr schtasks --install` again to get this; until then an existing task
+  works as before and `crr doctor` warns. Not yet checked on real Windows.
+- Take over says what it is doing and what happens next (#164). The button
+  reads "Taking over…" with a notice while crr waits for the other copy to
+  stop (up to `close_grace_seconds`), and stays disabled when the dashboard
+  refreshes the card meanwhile, so a second tap cannot send a second request.
+  When the other copy has already exited, a session crr already tracks is no
+  longer told to "adopt without --takeover", which could not work: it is told
+  the watchdog revives it, or to Reopen it. And for a session sitting at the
+  `zombie_strikes` limit, both the success and the refusal now say the next
+  sweep archives it as `gave-up` instead of reviving it, and to Reopen it to
+  keep it.
+- The reauth dialog is told when its sign-in times out (#94). When
+  `reauth_timeout_seconds` closed an abandoned sign-in, a dialog still open on
+  it kept showing the link and the code box, and Submit answered "No reauth in
+  progress". The dialog now says the sign-in timed out and offers **Start
+  again**; a code sent to a closed sign-in is told the same. It does the same
+  when the sign-in is gone because the dashboard was restarted. A new sign-in
+  also starts with an empty code box and a working Submit button, which a code
+  sent earlier used to leave disabled. `/api/sessions` carries the new
+  `auth_reauth_state` (`none`, `active`, `timed_out`), which makes it sessions
+  contract v20.
+- `crr diagnose` and the dashboard's "Why did sessions die?" read the end of
+  the previous boot instead of all of it (#176). The host-event and restart
+  scans (`journalctl -g`) read the whole previous boot whenever they found
+  fewer matches than their cap, which on a 1 GB journal took 27s against the
+  5s `interop_timeout_seconds`, so both were cut off and the verdict had
+  neither. They now read the last `diagnose_window_minutes` (new, default 60,
+  defaults v34) before that boot's last entry; `0` scans the whole boot as
+  before. The restart count is worded to match ("started 3 times in the last
+  60 minutes of this one kernel boot"), and the window is recorded in the
+  payload's `params` as `window_minutes`. A scan that is still too slow inside
+  its window is cut off and listed in `degraded`, as before.
+- A journal scan that finds nothing is reported as empty, not as a failed
+  source. `journalctl -g` exits 1 when no entry matches, and crr read that as
+  an error: a previous boot with no shutdown, out-of-memory or watchdog line
+  at all (a power loss, for one) listed `host_events` under `degraded`
+  instead of showing none.
+- A stored file's version must be the integer itself. Four readers compared
+  the version with a bare `!=`, and in Python `True == 1` and `1.0 == 1`: the
+  WSL holder's hold flag (`holder-hold.json`) was accepted with `"v": true`
+  or `"v": 1.0`, where the tray app reading the same file refuses `true`;
+  `tray_queue.json` and `tray_heartbeat.json` were accepted with `"v": 1.0`;
+  and the keep-awake state file with `"v": 2.0`. All four now go through one
+  check, `contracts.exact_version`, and such a file reads as it does for any
+  other version this build does not know (no hold, no tray app, keep-awake
+  unknown). The generated holder launcher (`wsl-holder.ps1`) had the same gap
+  (`$true -eq 1` is True in PowerShell) and now holds only on an integer `1`;
+  that takes effect when the boot task is next installed. Nothing crr writes
+  was ever affected: it has always written the integer.
+- Sessions from before a reboot that nothing can revive are no longer silent
+  (#100). After a reboot a new shell can register on a reused pid, which moves
+  the conversation that pid held into the archive (`superseded-on-register`).
+  The revive pass at shell start brings it back, but only with tmux. With tmux
+  not installed it stayed in the archive: on no dashboard card, not in
+  `crr status`, visible only in `crr archive --list` and the Discoverable
+  panel. Now, while that is the case:
+  - every interactive shell start prints one line, for example
+    `crr: 2 conversation(s) from before the last reboot are waiting and cannot
+    be revived: tmux is not installed — 'crr archive --list' lists them`. It is
+    printed at each shell start, not once per boot, and costs one read of the
+    archive (the journal, `ps` and tmux are not touched on that path);
+  - `crr doctor` has a `sessions awaiting revival` line: `[WARN]` with the
+    count when tmux is missing, `[ok]` when none wait or tmux is there to
+    revive them, and `[unkn]` when the boot identity or an archive file could
+    not be read.
+
+  Counted: archive records the reviver would still revive (any reason that is
+  not a final one such as `closed`, `dismissed` or `gave-up`) from an earlier
+  boot. Installing tmux is the fix; the next shell start then revives them.
+- The Terminal view's input hint was cut off on a phone ("Type into the
+  terminal (no E"). It now reads "Type here (no Enter)", which fits at
+  390px.
 
 ### Security
 
@@ -590,4 +1238,24 @@ No tag or release has been cut yet. This section describes everything on
   (`ArchiveStore.path_for` building `f"{session_id}.json"` from an
   unvalidated sid) and a transcript-glob-injection hole reachable via a
   user-typed `claude -r '<sid>'`.
+- **A folder name can no longer run a command through tmux.** crr starts
+  every tmux session with `tmux new-session -s <name> -c <folder> -- <argv>`,
+  as an argv list. Two of tmux's own parsing rules still gave a folder name
+  meaning (both measured on tmux 3.4):
+  - tmux expands *formats* in `-c` and `-s`, and `#(command)` in a format
+    runs the command in a shell. Starting or reviving a session in a folder
+    named `#(touch PWNED)` created `PWNED` and then started the session in
+    the wrong directory. Such a folder can arrive inside a cloned
+    repository. crr now doubles every `#` in both values (`##` is tmux's
+    literal `#`).
+  - tmux ends a command at any word that ends in `;`, even after `--`, and
+    runs the following words as a new tmux command. A folder named `odd;`
+    made the start fail with "unknown command", and a final `;` was dropped
+    from any other word. crr now writes that `;` as `\;`, tmux's escape
+    for a literal one, in every word it passes.
 
+  Both fixes are in the one place crr builds that command
+  (`crr/adapters/tmux.py`), so New session, the watchdog's revivals, Reopen
+  and the dashboard reauth pane are all covered. Tests run a real tmux
+  against hostile folder names and assert the session starts in that folder
+  and nothing else happens.

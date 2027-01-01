@@ -22,7 +22,7 @@ import json
 import math
 import tomllib
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 from crr.core import contracts
 
@@ -133,7 +133,50 @@ from crr.core import contracts
 # into the root units by `crr wsl-repair --install`) and
 # wsl_repair_stat_timeout_seconds / wsl_repair_command_timeout_seconds (the
 # root program's own waits; it reads no config, so tests pin its constants)
-CONFIG_DEFAULTS_VERSION = 31
+# v32: added new_session / new_session_dir_cap / new_session_suggest_cap /
+# new_session_settle_seconds (the dashboard's "New session" folder picker and
+# `crr new` — start a fresh claude in a chosen directory; see
+# crr.core.new_session)
+# v33: added reauth_timeout_seconds (#94 — a dashboard reauth with no
+# activity for this long is given up: its tmux pane is closed and a new one
+# can start. Before it, one abandoned flow refused every later attempt for
+# the life of the web process. 0 turns the timeout off)
+# v34: added diagnose_window_minutes (#176 — the journald host-event and
+# restart scans read only this long before the previous boot's last entry;
+# they read the whole boot before, which a large journal could not finish
+# inside interop_timeout_seconds. 0 scans the whole boot again)
+# v35: not used (a number set aside for parallel work that needed none)
+# v36: not used (likewise)
+# v37: added session_view / session_input / session_input_max_chars /
+# session_input_key_delay_seconds / session_pane_scrollback_lines /
+# session_pane_max_chars / session_view_poll_seconds /
+# session_chat_page_messages / session_chat_message_max_chars /
+# session_chat_tool_summary_chars (the dashboard's Terminal and Chat views:
+# read a tmux-held session's pane and transcript, and type into the pane;
+# see crr.core.pane and crr.core.chat)
+# v38: added new_session_prompt_max_bytes (the New session picker's first
+# prompt: the most UTF-8 bytes `POST /api/new-session` and `crr new --prompt`
+# pass to claude as its first message) and new_session_max_live (how many
+# sessions started by New session or `crr new` may be running at once before
+# another start is refused; 0 = no limit), new_session_pin_cap (how many
+# folders the picker lets you pin), and for cloning a repository from the
+# picker: new_session_clone (on/off), new_session_clone_timeout_seconds and
+# new_session_clone_error_chars
+# v39: added tray_poll_interval_seconds / tray_heartbeat_fresh_polls /
+# tray_claim_timeout_seconds / tray_result_timeout_seconds /
+# tray_wait_step_seconds (#161 — the `tray` tab-spawn tier: while the Windows
+# tray app's heartbeat is fresh, crr hands it the tab instead of launching
+# wt.exe itself; see crr.core.tray_handoff)
+# v40: added remote_control_unknown_warn_fraction (#179 — the share of live
+# sessions reading Remote Control `unknown` above which `crr doctor`'s
+# `autokick coverage` line warns. It was the constant
+# reachability.BLIND_WARN_FRACTION, left out of DEFAULTS only because the
+# change that added it did not own them; the value, 0.5, is unchanged)
+# v41: added session_end_keep_days / session_end_log_max_bytes (#170 — the
+# opt-in SessionEnd hook: how long crr keeps its record of a deliberate end,
+# and how large `crr hook session-end`'s own log may grow; see
+# crr.core.session_end)
+CONFIG_DEFAULTS_VERSION = 41
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -163,6 +206,15 @@ DEFAULTS: dict[str, Any] = {
     # repeats ~5 lines x restarts. 5000 covers hundreds of restarts of a tight
     # pre-filter; it bounds memory, it is not a severity judgment.
     "diagnose_scan_cap": 5000,
+    # #176: how far before the previous boot's LAST entry the two journald
+    # `-g` scans (host events, system-manager starts) read. `-n` caps matches,
+    # not lines read, so without a window a scan with few matches read the
+    # whole boot: 27s on a 1 GB journal against a 5s guard, and the verdict
+    # lost both sources. What the verdict reads is the lead-up to the host
+    # going down — the OOM kills, the shutdown lines, a run of restarts — and
+    # an hour holds that with room to spare while staying a small part of a
+    # long boot. Widen it for a slow death; 0 scans the whole boot as before.
+    "diagnose_window_minutes": 60,
     # #161: `crr logs` without --lines. A display size, not a severity judgment.
     "logs_default_lines": 200,
     "diagnose_macos_lookback": "1d",  # macOS `log show --last` window (no boot index on macOS)
@@ -186,12 +238,45 @@ DEFAULTS: dict[str, Any] = {
     "cloudflare_hostname": "",       # e.g. "crr.example.com" (DNS-routed)
     # retention
     "archive_retention_days": 14,  # gc drops archive records older than this
+    # The opt-in SessionEnd hook (#170; crr.core.session_end). A recorded
+    # deliberate end has to outlast any time the machine spends switched off
+    # before the watchdog next looks, and is useless once the session it
+    # closed has been archived; each new record and `crr gc` drop older ones.
+    "session_end_keep_days": 30,
+    # `crr hook session-end` logs one line per session end (which reason
+    # Claude Code gave, and what crr did with it) to session_end_hook.log in
+    # the state dir, cut back to its newest half past this size. 0 = no log.
+    "session_end_log_max_bytes": 65536,
     # tab spawn (macOS/desktop): which terminal a visible reopen uses.
     # "auto" = $TERM_PROGRAM then a sensible default; or force one — macOS:
     # "terminal"/"iterm"; Linux: "gnome-terminal"/"konsole"/"kitty"/"wezterm"
     # (a named prior, not a magic default).
     "terminal": "auto",
     "wt_profile": "",  # Windows Terminal profile for a WSL reopen ("" = default)
+    # tab handoff to the Windows tray app (#161; crr.core.tray_handoff). The
+    # app runs in the interactive Windows session, where a tab it opens
+    # reliably appears; crr's services do not.
+    # How long the app waits after one `crr tray poll` before the next. crr
+    # serves this to the app with every poll, so the app's pace and crr's
+    # idea of a fresh heartbeat (below) cannot drift apart. 2s keeps a
+    # reopened tab feeling immediate; each poll starts wsl.exe and crr.
+    "tray_poll_interval_seconds": 2.0,
+    # The app is alive while its last poll is at most this many intervals
+    # old (5 x 2s = 10s). One poll takes a second or two on top of the
+    # interval, so this rides out a couple of slow ones. Too generous only
+    # costs a wait (the claim timeout) before the other tiers run. 0 = never
+    # hand a tab to the app: the off switch for the tier.
+    "tray_heartbeat_fresh_polls": 5,
+    # How long a request may sit unclaimed before crr withdraws it and runs
+    # the next tier. A live app claims within one poll cycle (about 3.5s);
+    # 8s covers two.
+    "tray_claim_timeout_seconds": 8.0,
+    # Once the app has claimed a request: how long crr waits for its answer
+    # before reporting "could not confirm" (it never opens a second tab).
+    # The app gives wt.exe 15s and needs one more wsl.exe call to report.
+    "tray_result_timeout_seconds": 30.0,
+    # How often the waiting spawner re-reads the queue file.
+    "tray_wait_step_seconds": 0.1,
     # restore prompt
     "rescue_prompt_timeout_seconds": 15,  # [Y/n] wait before defaulting to "not now"
     "rescue_auto_open": True,        # skip [Y/n] and auto-open tabs for restored sessions
@@ -294,6 +379,103 @@ DEFAULTS: dict[str, Any] = {
     "takeover_idle_seconds": 20.0,       # transcript quiet + clean tail this long
     "takeover_max_wait_seconds": 180.0,  # give up (refuse, never kill) after this
     "takeover_poll_seconds": 2.0,        # wait-loop poll cadence
+    # "New session" (crr.core.new_session): pick a folder from the dashboard
+    # and start a fresh claude in it, in detached tmux. `new_session` is the
+    # switch for the WEB surface only (the folder listing and the start
+    # endpoint); `crr new` on the host itself is not gated by it. False
+    # removes both endpoints, so the dashboard can neither list directories
+    # nor start anything new.
+    "new_session": True,
+    # Subdirectories returned per listing. A node_modules-sized directory is
+    # thousands of names nobody picks from on a phone; the payload says
+    # `truncated` when this cut it short, and a typed path still reaches the
+    # rest.
+    "new_session_dir_cap": 500,
+    # How many "recent folders" the picker offers: the working directories of
+    # journaled and archived conversations, newest first.
+    "new_session_suggest_cap": 8,
+    # How long to wait after spawning before checking the tmux session is
+    # still there. A `claude` missing from the service's PATH exits at once;
+    # one second catches that without making every start feel slow. 0 skips
+    # the check.
+    "new_session_settle_seconds": 1.0,
+    # Terminal and Chat views (crr.core.pane, crr.core.chat): see a session
+    # crr holds in tmux, and type into it, from the dashboard.
+    # `session_view` is the switch for the whole surface. False removes the
+    # pane read, the chat read AND the input endpoint: nothing is typed into
+    # a session the dashboard is not allowed to show.
+    "session_view": True,
+    # `session_input` is the switch for typing alone. Typing ALSO needs the
+    # dashboard login to be enabled, whatever this says: that requirement is
+    # not a setting. False leaves the two views read-only.
+    "session_input": True,
+    # Longest text one input request may carry, in characters. A long prompt
+    # pasted on a phone fits; a megabyte posted by mistake does not.
+    "session_input_max_chars": 10000,
+    # When one request carries text AND a key (the chat composer's "send" is
+    # text then Enter), crr pauses this long between the two, so the program
+    # in the pane has taken the text in before the key arrives. 0 = no pause.
+    "session_input_key_delay_seconds": 0.3,
+    # Lines of tmux history returned above the pane's visible screen, so a
+    # prompt's lead-up can be scrolled to. 0 = the visible screen only.
+    "session_pane_scrollback_lines": 200,
+    # Cap on the pane text one read returns, in characters; the newest text
+    # is kept and the payload says `truncated` when this cut it.
+    "session_pane_max_chars": 20000,
+    # How often the page refreshes an open Terminal or Chat view. Each
+    # refresh is one or two tmux calls (and, for Chat, a read of what the
+    # transcript gained), only while a view is open.
+    "session_view_poll_seconds": 2,
+    # Chat: messages per response. A longer stretch is fetched in further
+    # requests (the payload says `more`, and carries an `earlier` cursor).
+    "session_chat_page_messages": 50,
+    # Chat: cap on one message's text, in characters; the message is marked
+    # `truncated` when cut. A pasted log can be megabytes.
+    "session_chat_message_max_chars": 8000,
+    # Chat: a tool call is shown as its name and one line of what it was
+    # asked to do, never its full input or its result. This caps that line.
+    "session_chat_tool_summary_chars": 160,
+    # The most UTF-8 bytes a first prompt may be (`POST /api/new-session`'s
+    # `prompt`, `crr new --prompt`). Bytes, not characters: the prompt is one
+    # word of a tmux command, and tmux refuses a command over 16 KiB
+    # (measured on 3.4: a 16,000-byte word started, 16,300 did not). 8000
+    # is several screens of typed text and leaves half of that limit for the
+    # folder path and the rest of the line.
+    "new_session_prompt_max_bytes": 8000,
+    # How many sessions STARTED by New session or `crr new` may be running
+    # at once; one more is refused until one ends. Each is a `claude` process
+    # (several hundred MB) that anyone who can use the dashboard can start
+    # with one request, so this is the bound on that. Counted from the
+    # journal's `origin` mark and tmux's live list; sessions you started in a
+    # terminal, adopted or revived are never counted. 8 is more than a person
+    # drives from a phone at once and small enough to be safe on a laptop.
+    # 0 = no limit.
+    "new_session_max_live": 8,
+    # How many folders the picker lets you pin (`POST /api/pins`; stored in
+    # pinned_folders.json in the state dir). Pins are a short row of the
+    # places you start in most, shown above the listing on a phone: 20 is
+    # already more than fits without scrolling. Pins made before the cap was
+    # lowered stay listed; only a new pin is refused.
+    "new_session_pin_cap": 20,
+    # Cloning a repository into a new folder from the picker (`POST
+    # /api/clone`; see SECURITY.md). It makes the host run `git clone`
+    # against an address the request names, so it also needs the dashboard
+    # login to be on, whatever this says. false removes the endpoint (503)
+    # and leaves the rest of New session as it is.
+    "new_session_clone": True,
+    # The longest one clone may run before crr stops git and removes the
+    # partial folder. The request stays open while it runs, so the default
+    # sits under the 100 s at which a reverse proxy such as Cloudflare gives
+    # up on a response; raise it for large repositories on a direct or
+    # tailnet connection. There is no "no limit": a clone that never ends
+    # would hold the one clone slot for good.
+    "new_session_clone_timeout_seconds": 90,
+    # When git fails, how many characters from the END of what it wrote are
+    # shown with the refusal (as one line, control characters removed).
+    # Enough for git's own last line ("fatal: repository '...' not found");
+    # a remote server chooses part of that text, so it is kept short.
+    # 0 = show nothing from git.
+    "new_session_clone_error_chars": 300,
     # Dropped-Remote-Control watchdog (spec 2026-08-09, Phases 1-3). Detects
     # a session whose mobile Remote Control link has gone down, by reading
     # Claude Code's OWN per-process `bridgeSessionId` state file — see
@@ -318,6 +500,13 @@ DEFAULTS: dict[str, Any] = {
     # crr.core.bridge_kicks for the per-sid history this reads/writes.
     "bridge_kick_cooldown_seconds": 600,  # never re-kick the same sid within this many seconds
     "bridge_kick_max_attempts": 3,        # consecutive attempts before giving up; resets only on a confirmed "ok"
+    # `crr doctor`'s `autokick coverage` line (#179): the share of LIVE
+    # sessions reading Remote Control `unknown` ABOVE which doctor warns that
+    # autokick is blind to most of them (`unknown` is the one reading it
+    # never acts on). A judgment call: 0.5 is a plain majority, so 5 of 7
+    # warns and 2 of 4 does not. It changes the warning only; what autokick
+    # restarts is untouched.
+    "remote_control_unknown_warn_fraction": 0.5,
     # Power blocking (spec 2026-08-12). "off" | "sleep" | "sleep+shutdown".
     # "sleep" means AUTOMATIC/idle sleep only — lid close is never blocked
     # on any platform, which is a hard requirement, not a default.
@@ -381,6 +570,14 @@ DEFAULTS: dict[str, Any] = {
     # to "valid". Same family as flash_ms — long enough to read, short
     # enough not to linger as if it were a state.
     "reauth_success_display_ms": 2000,
+    # dashboard reauth (#94): how long a reauth started from the dashboard
+    # may sit with no activity (its start, or a submitted code) before
+    # `crr web` gives it up — closes the crr-reauth tmux pane and lets a
+    # new one start. Ten minutes covers a sign-in with a password manager
+    # and a second factor on a phone; a flow older than that has been left.
+    # Checked on dashboard polls and when a new reauth is asked for, so it
+    # is a floor, not an alarm. 0 = never give up (the pre-v33 behaviour).
+    "reauth_timeout_seconds": 600,
     # keychain-blind reauth (spec 2026-09-17): budget for the
     # `claude auth status --json` fallback probe. It gets its OWN key
     # rather than borrowing interop_timeout_seconds for the same reason
@@ -444,6 +641,7 @@ APPLY_RULES: dict[str, str] = {
     "diagnose_event_cap": "restart-web",
     "diagnose_line_cap": "restart-web",
     "diagnose_scan_cap": "restart-web",
+    "diagnose_window_minutes": "restart-web",
     "diagnose_macos_lookback": "restart-web",
     "diagnose_macos_timeout_seconds": "restart-web",
     "dashboard_poll_seconds": "restart-web",
@@ -452,6 +650,13 @@ APPLY_RULES: dict[str, str] = {
     "host_allowlist_extras": "restart-web",
     "terminal": "restart-web",
     "wt_profile": "restart-web",
+    # The dashboard builds its tab spawner from the config it loaded at
+    # startup; `crr tray poll` and the watchdog read these afresh.
+    "tray_poll_interval_seconds": "restart-web",
+    "tray_heartbeat_fresh_polls": "restart-web",
+    "tray_claim_timeout_seconds": "restart-web",
+    "tray_result_timeout_seconds": "restart-web",
+    "tray_wait_step_seconds": "restart-web",
     "confirm_arm_seconds": "restart-web",
     "notice_seconds": "restart-web",
     "reload_delay_ms": "restart-web",
@@ -470,9 +675,30 @@ APPLY_RULES: dict[str, str] = {
     "recall_scan_byte_budget": "restart-web",
     "takeover_idle_seconds": "restart-web",
     "takeover_poll_seconds": "restart-web",
+    "new_session": "restart-web",
+    "new_session_dir_cap": "restart-web",
+    "new_session_suggest_cap": "restart-web",
+    "new_session_settle_seconds": "restart-web",
+    "session_view": "restart-web",
+    "session_input": "restart-web",
+    "session_input_max_chars": "restart-web",
+    "session_input_key_delay_seconds": "restart-web",
+    "session_pane_scrollback_lines": "restart-web",
+    "session_pane_max_chars": "restart-web",
+    "session_view_poll_seconds": "restart-web",
+    "session_chat_page_messages": "restart-web",
+    "session_chat_message_max_chars": "restart-web",
+    "session_chat_tool_summary_chars": "restart-web",
+    "new_session_prompt_max_bytes": "restart-web",
+    "new_session_max_live": "restart-web",
+    "new_session_pin_cap": "restart-web",
+    "new_session_clone": "restart-web",
+    "new_session_clone_timeout_seconds": "restart-web",
+    "new_session_clone_error_chars": "restart-web",
     "remote_control_watch": "restart-web",
     "launcher_tag": "restart-web",
     "reauth_success_display_ms": "restart-web",
+    "reauth_timeout_seconds": "restart-web",
     "claude_auth_probe_timeout_seconds": "restart-web",
     "dashboard_session_hours": "restart-web",
     # --- live: every reader loads config afresh ------------------------------
@@ -491,6 +717,8 @@ APPLY_RULES: dict[str, str] = {
     "host_death_max_revivals": "live",
     "host_death_stable_seconds": "live",
     "archive_retention_days": "live",
+    "session_end_keep_days": "live",
+    "session_end_log_max_bytes": "live",
     "rescue_prompt_timeout_seconds": "live",
     "logs_default_lines": "live",
     "rescue_auto_open": "live",
@@ -501,6 +729,7 @@ APPLY_RULES: dict[str, str] = {
     "harden_restart_lookback_days": "live",
     "bridge_kick_cooldown_seconds": "live",
     "bridge_kick_max_attempts": "live",
+    "remote_control_unknown_warn_fraction": "live",   # read by `crr doctor` only
     # `crr awake` re-reads config after every poll, so these need no restart.
     "power_block": "live",
     "power_block_requires_ac": "live",
@@ -521,8 +750,217 @@ APPLY_RULES: dict[str, str] = {
 }
 
 
+class Bounds(NamedTuple):
+    """The values a numeric setting accepts: ``min <= value <= max``, plus 0
+    when ``zero_ok``. ``min`` is the smallest accepted value OTHER than 0 and
+    is always above 0 (no setting means a negative number), so whether 0 is
+    legal is a separate, explicit answer for every key."""
+
+    min: int | float
+    max: int | float
+    zero_ok: bool
+
+
+# Ceilings. A range here refuses a value that CANNOT work (#183), never one
+# that is merely unwise, so each ceiling is a limit something really has.
+#
+# Seconds: the largest whole number of seconds that still fits a signed
+# 32-bit count of milliseconds (24.8 days). The page multiplies its seconds
+# settings by 1000 for setTimeout/setInterval, which fire at once past that
+# limit; .NET waits take the same Int32; and it is under the largest timeout
+# Python's own waits accept on every platform (threading.TIMEOUT_MAX).
+_MAX_SECONDS = 2_147_483
+_MAX_MS = 2_147_483_647      # the same limit, for settings already in ms
+# Counts and caps: a signed 32-bit int, which is what `journalctl -n` and a
+# PowerShell [int] parse.
+_MAX_COUNT = 2_147_483_647
+# Bytes outgrow 32 bits (2 GiB); this is the largest whole number JSON
+# carries exactly (2**53 - 1), so the tray reads back what was set.
+_MAX_BYTES = 9_007_199_254_740_991
+# Days: a century. `now - timedelta(days=N)` overflows datetime around
+# N = 740,000, and this is far inside that.
+_MAX_DAYS = 36_500
+# Float settings: a smallest step above 0. Below a hundredth of a second a
+# wait is a busy loop; below a hundredth, a fraction of the context window
+# marks every session.
+_MIN_FLOAT = 0.01
+
+
+def _seconds(zero_ok: bool = False) -> Bounds:
+    return Bounds(1, _MAX_SECONDS, zero_ok)
+
+
+def _float_seconds(zero_ok: bool = False) -> Bounds:
+    return Bounds(_MIN_FLOAT, float(_MAX_SECONDS), zero_ok)
+
+
+def _ms(zero_ok: bool = False) -> Bounds:
+    return Bounds(1, _MAX_MS, zero_ok)
+
+
+def _count(zero_ok: bool = False) -> Bounds:
+    return Bounds(1, _MAX_COUNT, zero_ok)
+
+
+# The range of every numeric DEFAULTS key, enforced by ``check_value`` (so
+# config.toml, the overlay and `crr config set` refuse the same values) and
+# reported by `crr config --effective --json`. Every int and float key must
+# be listed: a new one fails
+# tests/test_config.py::test_every_numeric_key_has_bounds_and_nothing_else_does
+# until it gets a range, and every default must sit inside its own.
+#
+# 0 is legal only where the code that reads the key gives 0 a meaning; the
+# comment on each such key says what. Everywhere else 0 breaks the mechanism
+# (a timeout that expires at once, a cap that shows nothing, a division).
+BOUNDS: dict[str, Bounds] = {
+    # --- watchdog / revival --------------------------------------------------
+    # 0 strikes (or 0 host deaths) archives every session at its first death
+    # and revives nothing.
+    "zombie_strikes": _count(),
+    "host_death_max_revivals": _count(),
+    # A 0s window counts every revival as stable on sight, which clears both
+    # counters and so disables both caps.
+    "host_death_stable_seconds": _seconds(),
+    "watchdog_interval_seconds": _seconds(),     # a systemd timer period
+    "bridge_kick_max_attempts": _count(),        # remote_control_autokick is the off switch
+    # 0 = no cooldown; bridge_kick_max_attempts still bounds the kicks.
+    "bridge_kick_cooldown_seconds": _seconds(zero_ok=True),
+    # A share of the live sessions, so nothing can exceed 1, and at 1 doctor
+    # never warns. 0 = warn as soon as one live session reads unknown.
+    "remote_control_unknown_warn_fraction": Bounds(_MIN_FLOAT, 1.0, True),
+    # --- session operations ---------------------------------------------------
+    "close_grace_seconds": _seconds(zero_ok=True),   # 0 = force at once
+    # 0 gives "quiet for 0s" on the first poll, so the wait loop never waits
+    # and a session that is mid-turn is refused at once.
+    "takeover_idle_seconds": _float_seconds(),
+    # 0 = do not wait: take over only a session that is idle right now.
+    "takeover_max_wait_seconds": _float_seconds(zero_ok=True),
+    "takeover_poll_seconds": _float_seconds(),       # 0 is a busy loop
+    "new_session_dir_cap": _count(),
+    "new_session_suggest_cap": _count(zero_ok=True),            # 0 = offer no recent folders
+    "new_session_settle_seconds": _float_seconds(zero_ok=True), # 0 = skip the check
+    # Terminal and Chat views. A cap of 0 shows (or accepts) nothing.
+    "session_input_max_chars": _count(),
+    "session_input_key_delay_seconds": _float_seconds(zero_ok=True),  # 0 = no pause
+    "session_pane_scrollback_lines": _count(zero_ok=True),            # 0 = screen only
+    "session_pane_max_chars": _count(),
+    "session_view_poll_seconds": _seconds(),         # the page polls; 0 is a busy loop
+    "session_chat_page_messages": _count(),
+    "session_chat_message_max_chars": _count(),
+    "session_chat_tool_summary_chars": _count(),
+    # tmux refuses a command over 16 KiB. The longest folder path takes 4096
+    # of that and the rest of the line (tmux's own words, the exit hook, the
+    # session id, the Remote Control name) stays under 1024.
+    "new_session_prompt_max_bytes": Bounds(1, 16384 - 4096 - 1024, False),
+    "new_session_max_live": _count(zero_ok=True),               # 0 = no limit
+    "new_session_pin_cap": _count(),
+    # 5 s is the least that could finish a small clone; an hour is far past
+    # any clone worth starting from a phone.
+    "new_session_clone_timeout_seconds": Bounds(5, 3600, False),
+    "new_session_clone_error_chars": Bounds(1, 2000, True),     # 0 = nothing from git
+    "rescue_prompt_timeout_seconds": _seconds(),     # rescue_auto_open skips the prompt
+    # 0 = never give up on an abandoned reauth (#94).
+    "reauth_timeout_seconds": _seconds(zero_ok=True),
+    # --- timeouts: 0 expires before the command can answer -------------------
+    "interop_timeout_seconds": _seconds(),
+    "tab_spawn_timeout_seconds": _seconds(),
+    "diagnose_macos_timeout_seconds": _seconds(),
+    "claude_auth_probe_timeout_seconds": _seconds(),
+    "wsl_repair_stat_timeout_seconds": _seconds(),
+    "wsl_repair_command_timeout_seconds": _seconds(),
+    # Not zero_ok: systemd reads TimeoutStartSec=0 as "no timeout at all",
+    # the opposite of what a 0 here would look like it asks for.
+    "wsl_repair_run_timeout_seconds": _seconds(),
+    "wsl_repair_interval_seconds": _seconds(),
+    # --- tab handoff to the tray app (#161) ----------------------------------
+    # The app will not poll more often than twice a second (each poll starts
+    # wsl.exe and crr), so a smaller interval would only shrink what counts
+    # as a fresh heartbeat until none ever is.
+    "tray_poll_interval_seconds": Bounds(0.5, float(_MAX_SECONDS), False),
+    "tray_heartbeat_fresh_polls": _count(zero_ok=True),   # 0 = the tier is off
+    # 0 withdraws the request before the app can poll; 0 gives up on a
+    # claimed request before the app can answer.
+    "tray_claim_timeout_seconds": _float_seconds(),
+    "tray_result_timeout_seconds": _float_seconds(),
+    "tray_wait_step_seconds": _float_seconds(),           # 0 is a busy loop
+    # --- diagnostics / logs ---------------------------------------------------
+    # `journalctl -b -0` is the CURRENT boot, which the payload would then
+    # report as the previous one.
+    "diagnose_lookback_boots": _count(),
+    "diagnose_event_cap": _count(),
+    "diagnose_line_cap": _count(),
+    "diagnose_scan_cap": _count(),
+    # 0 = no window: scan the whole boot. A century of minutes at most.
+    "diagnose_window_minutes": Bounds(1, _MAX_DAYS * 1440, True),
+    "logs_default_lines": _count(),
+    # --- dashboard ------------------------------------------------------------
+    "dashboard_port": Bounds(1, 65535, False),       # a TCP port; 0 is "any port"
+    "web_restart_seconds": _seconds(zero_ok=True),   # RestartSec=0: restart at once
+    "dashboard_poll_seconds": _seconds(),            # 0 polls without pause
+    "version_check_seconds": _seconds(),
+    # A cookie that lives 0 hours is expired when it is issued. A century.
+    "dashboard_session_hours": Bounds(1, 876_000, False),
+    "confirm_arm_seconds": _seconds(),   # 0 disarms before the confirming click
+    "notice_seconds": _seconds(),        # 0 hides every notice as it appears
+    # Page delays a 0 simply removes.
+    "reload_delay_ms": _ms(zero_ok=True),
+    "flash_ms": _ms(zero_ok=True),
+    "filter_debounce_ms": _ms(zero_ok=True),
+    "reauth_success_display_ms": _ms(zero_ok=True),
+    "longpress_ms": _ms(zero_ok=True),
+    "longpress_move_px": _count(zero_ok=True),   # 0 = any movement cancels
+    # Display caps. 0 shows nothing, and a tail cap of 0 shows everything
+    # (`text[-0:]`).
+    "last_prompt_display_cap": _count(),
+    "diag_error_display_cap": _count(),
+    "discoverable_page_size": _count(),
+    # --- transcript reading ---------------------------------------------------
+    "model_tail_lines": _count(),
+    "reply_tail_lines": _count(),
+    "cwd_scan_lines": _count(),
+    # The estimate is rough, so a fraction above 1 is legal; 0 marks every
+    # session.
+    "context_tight_fraction": Bounds(_MIN_FLOAT, 100.0, False),
+    "context_compact_fraction": Bounds(_MIN_FLOAT, 100.0, False),
+    "context_bytes_per_token": _count(),         # a divisor
+    "recall_match_cap": _count(),
+    "recall_snippet_cap": _count(),
+    "recall_per_session_cap": _count(zero_ok=True),              # 0 = no per-session cap
+    "recall_scan_byte_budget": Bounds(1, _MAX_BYTES, True),      # 0 = unlimited
+    # --- retention ------------------------------------------------------------
+    "archive_retention_days": Bounds(1, _MAX_DAYS, True),   # 0 = keep no archive
+    # 0 days would drop each record as it is written: the hook would do nothing.
+    "session_end_keep_days": Bounds(1, _MAX_DAYS, False),
+    # Under 1 KiB the newest half holds only a handful of lines. 0 = no log.
+    "session_end_log_max_bytes": Bounds(1024, _MAX_BYTES, True),
+    # --- power ----------------------------------------------------------------
+    # power_block "off" is the off switch; 0 hours releases the hold as it is
+    # taken. 596 hours is the longest wait the Windows holder's Int32
+    # millisecond timer can carry.
+    "power_block_max_hours": Bounds(1, 596, False),
+    "power_poll_seconds": _seconds(),            # 0 is a busy loop
+    "power_state_max_age_multiplier": _count(),  # 0 reads every report as stale
+    # --- Windows --------------------------------------------------------------
+    "harden_active_hours_start": Bounds(1, 23, True),   # an hour of the day; 0 = midnight
+    "harden_active_hours_end": Bounds(1, 23, True),
+    "harden_restart_lookback_days": Bounds(1, _MAX_DAYS, False),
+    "boot_headless_window_seconds": _seconds(),
+    # Task Scheduler repeats a trigger no faster than every minute and no
+    # slower than every 31 days.
+    "boot_holder_rearm_minutes": Bounds(1, 44_640, False),
+}
+
+
+def _range_text(bounds: Bounds) -> str:
+    if bounds.zero_ok and bounds.min == 1 and isinstance(bounds.min, int):
+        return f"between 0 and {bounds.max}"
+    span = f"between {bounds.min} and {bounds.max}"
+    return f"0, or {span}" if bounds.zero_ok else span
+
+
 class ConfigError(ValueError):
-    """A config override is invalid (unknown key or wrong value type)."""
+    """A config override is invalid (unknown key, wrong value type, or a
+    number outside the key's range)."""
 
 
 def load_toml_overrides(path: Path | str) -> dict[str, Any]:
@@ -536,12 +974,13 @@ def load_toml_overrides(path: Path | str) -> dict[str, Any]:
 
 def check_value(key: str, value: Any) -> None:
     """Raise ``ConfigError`` unless ``key`` is a known key and ``value`` has
-    the type of its default.
+    the type of its default and, for a number, sits inside ``BOUNDS[key]``.
 
-    The one type rule for every layer that carries config values (the
+    The one rule for every layer that carries config values (the
     ``config.toml`` overrides, and the crr-owned overlay in
     ``crr.core.config_overrides``), so a mistyped value fails loudly rather
-    than injecting e.g. a str where logic wants an int.
+    than injecting e.g. a str where logic wants an int, and a port of 0 or a
+    negative timeout is refused where it is typed, not where it breaks.
     """
     if key not in DEFAULTS:
         raise ConfigError(f"unknown config key(s): {[key]}")
@@ -555,6 +994,10 @@ def check_value(key: str, value: Any) -> None:
     # would put non-standard JSON (NaN, Infinity) in `--effective --json`.
     if isinstance(value, float) and not math.isfinite(value):
         raise ConfigError(f"config '{key}' must be a finite number, got {value!r}")
+    bounds = BOUNDS.get(key)
+    if bounds is not None and not (
+            bounds.min <= value <= bounds.max or (bounds.zero_ok and value == 0)):
+        raise ConfigError(f"config '{key}' must be {_range_text(bounds)}, got {value!r}")
     # Every list setting is a list of strings (all DEFAULTS lists are, and the
     # contracted `--effective --json` payload says so).
     if isinstance(value, list):
@@ -577,7 +1020,7 @@ def parse_config_value(key: str, text: str) -> Any:
     bool: ``true|false|yes|no|on|off|1|0`` in any case. int: ``int(text)``
     (``5.0`` is refused, not truncated). float: ``float(text)`` (``nan`` and
     ``inf`` are refused). str: as given. list: JSON, a list of strings.
-    The result has passed ``check_value``.
+    The result has passed ``check_value``, so a number is inside its range.
     """
     if key not in DEFAULTS:
         raise ConfigError(f"unknown config key(s): {[key]}")
@@ -674,17 +1117,26 @@ def _type_name(default: Any) -> str:
     return "str"
 
 
+def _range_payload(key: str) -> dict[str, Any] | None:
+    bounds = BOUNDS.get(key)
+    if bounds is None:
+        return None
+    return {"min": bounds.min, "max": bounds.max, "zero_ok": bounds.zero_ok}
+
+
 def effective_payload(
     config: Config, *, owned: Mapping[str, Any], degraded: bool
 ) -> dict[str, Any]:
-    """The `crr config --effective --json` body (``contracts`` v1).
+    """The `crr config --effective --json` body (``contracts`` v2).
 
     ``owned`` holds the values of the dashboard-owned keys that a dashboard
     store (settings.json, exclusions.json) overrides, already resolved by the
     caller: a key present in ``owned`` is reported with origin ``override``
     and that value; every other key is reported as ``config`` resolves it.
     ``degraded`` says some store could not be read, so some origin may be
-    wrong. Pure: it reads nothing.
+    wrong. Each numeric key carries its ``range`` (``BOUNDS``), so a consumer
+    can refuse a bad value before sending it; every other key has ``None``.
+    Pure: it reads nothing.
     """
     unknown = set(owned) - set(DEFAULTS)
     if unknown:
@@ -700,6 +1152,7 @@ def effective_payload(
             "origin": origin,
             "type": _type_name(default),
             "apply": APPLY_RULES[key],
+            "range": _range_payload(key),
         }
     return {
         "contract": contracts.CONFIG_CONTRACT_VERSION,

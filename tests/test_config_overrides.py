@@ -171,3 +171,16 @@ def test_set_refuses_to_overwrite_a_degraded_overlay(tmp_path, body):
     assert path.read_bytes() == before
     # Reads still degrade, so commands keep working.
     assert store.read() == {}
+
+
+def test_set_refuses_an_out_of_range_value_and_read_drops_one(tmp_path):
+    # #183: the range rule is check_value's, so the overlay shares it.
+    store = ConfigOverridesStore(tmp_path)
+    with pytest.raises(cfg.ConfigError, match="dashboard_port"):
+        store.set("dashboard_port", 0)
+    assert not (tmp_path / config_overrides.FILENAME).exists()
+    (tmp_path / config_overrides.FILENAME).write_text(json.dumps(
+        {"v": 1, "values": {"dashboard_port": 99999, "zombie_strikes": 7,
+                            "recall_per_session_cap": 0}}), encoding="utf-8")
+    assert store.read() == {"zombie_strikes": 7, "recall_per_session_cap": 0}
+    assert store.is_degraded() is False

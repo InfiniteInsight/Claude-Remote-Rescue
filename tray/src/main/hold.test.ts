@@ -13,6 +13,11 @@ describe('holds', () => {
       ['pause in the past', { v: 1, mode: 'pause', set_at: 1, until: 500 }, BOOT, false],
       ['until-reboot, boot 3 s away', { v: 1, mode: 'until-reboot', set_at: 1, boot: BOOT + 3 }, BOOT, true],
       ['until-reboot, boot 600 s away', { v: 1, mode: 'until-reboot', set_at: 1, boot: BOOT + 600 }, BOOT, false],
+      // The edges of BOOT_MATCH_TOLERANCE_SECONDS (5): the same boot within 5 s either way, a reboot beyond it (#188).
+      ['until-reboot, boot 5 s later', { v: 1, mode: 'until-reboot', set_at: 1, boot: BOOT + 5 }, BOOT, true],
+      ['until-reboot, boot 5 s earlier', { v: 1, mode: 'until-reboot', set_at: 1, boot: BOOT - 5 }, BOOT, true],
+      ['until-reboot, boot 6 s later', { v: 1, mode: 'until-reboot', set_at: 1, boot: BOOT + 6 }, BOOT, false],
+      ['until-reboot, boot 6 s earlier', { v: 1, mode: 'until-reboot', set_at: 1, boot: BOOT - 6 }, BOOT, false],
       ['until-reboot, unknown machine boot', { v: 1, mode: 'until-reboot', set_at: 1, boot: BOOT + 600 }, undefined, true],
       ['v:2', { v: 2, mode: 'stop', set_at: 1 }, BOOT, false],
       ['extra key', { v: 1, mode: 'stop', set_at: 1, x: 1 }, BOOT, false],

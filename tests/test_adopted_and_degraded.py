@@ -254,3 +254,30 @@ def test_two_crashed_cards_can_both_offer_take_over():
 
 def test_a_card_with_nothing_running_offers_no_take_over():
     assert _adopted_card(running_sids=set())["can_take_over"] is False
+
+
+# --- a conversation only its state file names: running, not stoppable (#160) ---
+#
+# Take over finds a process by the session id on its command line. A plain
+# `claude`, a `--continue` and an in-session `/resume` put none there, so
+# they are seen running (from Claude Code's own state file) and cannot be
+# stopped from here. The card must say the first and not offer the second.
+
+def test_a_conversation_take_over_cannot_find_is_still_running_elsewhere():
+    card = _adopted_card(running_sids={SID}, stoppable_sids=set())
+    assert card["running_elsewhere"] is True
+    assert card["can_take_over"] is False
+
+
+def test_a_conversation_take_over_can_find_still_offers_it():
+    assert _adopted_card(running_sids={SID}, stoppable_sids={SID})["can_take_over"] is True
+
+
+def test_a_caller_that_does_not_say_what_is_stoppable_changes_nothing():
+    # None is "not told": the answer from before this distinction existed.
+    assert _adopted_card(running_sids={SID}, stoppable_sids=None)["can_take_over"] is True
+
+
+def test_stoppable_alone_never_offers_take_over():
+    # Not running elsewhere, so there is no other copy to stop.
+    assert _adopted_card(running_sids=set(), stoppable_sids={SID})["can_take_over"] is False

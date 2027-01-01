@@ -25,7 +25,6 @@ Invoked only from crr.cli; no core port (core never spawns services).
 from __future__ import annotations
 
 import plistlib
-import re
 from typing import Callable
 
 DAEMON_LABEL = "com.claude-remote-rescue.web-daemon"

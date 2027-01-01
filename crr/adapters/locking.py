@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 _LOCK_NAME = ".crr.lock"
+_TRAY_LOCK_NAME = ".crr-tray.lock"
 
 # How long to nap between Windows acquisition attempts. Short enough that a
 # brief mutation is not perceptibly delayed, long enough that waiting costs
@@ -94,14 +95,14 @@ def _acquire_windows(
 
 
 @contextmanager
-def mutation_lock(state_dir: Path | str) -> Iterator[None]:
-    """Hold an exclusive lock on ``state_dir`` for the duration of the block.
+def _exclusive(lock_path: Path) -> Iterator[None]:
+    """Hold an exclusive lock on ``lock_path`` for the duration of the block.
 
     A fresh file descriptor per acquisition means the lock contends
     correctly both across threads (each gets its own open file description
-    / handle) and across processes.
+    / handle) and across processes. It is NOT re-entrant, for the same
+    reason: a thread that takes one it already holds waits on itself.
     """
-    lock_path = Path(state_dir) / _LOCK_NAME
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -112,3 +113,36 @@ def mutation_lock(state_dir: Path | str) -> Iterator[None]:
             _release(fd)
         finally:
             os.close(fd)
+
+
+@contextmanager
+def mutation_lock(state_dir: Path | str) -> Iterator[None]:
+    """Hold an exclusive lock on ``state_dir`` for the duration of the block.
+
+    A fresh file descriptor per acquisition means the lock contends
+    correctly both across threads (each gets its own open file description
+    / handle) and across processes.
+    """
+    with _exclusive(Path(state_dir) / _LOCK_NAME):
+        yield
+
+
+@contextmanager
+def tray_lock(state_dir: Path | str) -> Iterator[None]:
+    """Hold the tray queue's own lock for the duration of the block (#161).
+
+    The queue of tab requests for the Windows tray app cannot share the
+    mutation lock. Every op that opens a tab (reopen, untrack, un-tmux, the
+    watchdog's revival) runs inside ``mutation_lock`` and, through the
+    ``tray`` spawn tier, then waits for the app to claim its request. The
+    app claims with ``crr tray poll``: if that needed the mutation lock it
+    would sit behind the very wait it is meant to end, and the waiting op
+    could not queue its request at all (this lock is not re-entrant).
+
+    So the queue gets a lock of its own, held only for one short
+    read-modify-write at a time and never across a wait. It is taken inside
+    ``mutation_lock`` by the requester and on its own by the app; nothing
+    takes them in the other order, so the two cannot deadlock.
+    """
+    with _exclusive(Path(state_dir) / _TRAY_LOCK_NAME):
+        yield

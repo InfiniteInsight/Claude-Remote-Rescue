@@ -44,6 +44,11 @@ crr.core       pure core (stdlib only) — imports neither adapters nor cli.
   flagged.
 - Every `<script>` block served by the web page must pass `node --check`
   in CI (a served page is not verifiable by curl).
+- A change that moves a value on a session card (a threshold, a badge rule,
+  a model's context window) fails the golden baseline
+  (`tests/test_golden_sessions.py`). Regenerate it on purpose, never by
+  habit: `python tests/test_golden_sessions.py --regenerate`, then record
+  which input moved in `GOLDEN_PINS`.
 
 ## Provenance & honesty (the plumb-line principles)
 
@@ -85,15 +90,31 @@ the declaration codifies what the code already does.
   honest nulls (`degraded` source lists, "no journaled sessions").
 - **Priors (P5):** `crr/core/config.py` DEFAULTS (versioned;
   `crr config --effective` reports origins).
-- **Contracts (P7):** journal v1 · sessions v9 · diagnostics v3 · archive v1
-  · config_overrides v1 · config v1 · service v1 · qr v1 · `PAGE_VERSION` · `CONFIG_DEFAULTS_VERSION`. Each
+- **Contracts (P7):** journal · sessions · diagnostics · archive · dirs ·
+  pane · chat · config · service · qr · tray poll, and the stores read back
+  by later builds (config_overrides, tray queue, tray heartbeat, tab health,
+  pins, session ends, dashboard login) · `PAGE_VERSION` ·
+  `CONFIG_DEFAULTS_VERSION`. The current number of each is its constant in
+  `crr/core/contracts.py` (`crr/core/web.py` and `crr/core/config.py` for the
+  last two); this list names them and deliberately quotes no numbers. Each
   version constant in `crr/core/contracts.py` carries a per-version ledger
   comment saying what that bump changed; `tests/test_version_ledger.py` fails on a hole.
   **Dashboard-managed stores** — `exclusions.json`, `settings.json`,
-  `bridge_kicks.json` in the state dir — are read back by later crr builds
+  `bridge_kicks.json`, `pinned_folders.json` in the state dir — are read back by later crr builds
   and so need the same treatment; see #36.
-- **Golden baseline:** `planned` — contract validators currently serve as
-  behavioral pins; no frozen derived-output baseline yet.
+- **Golden baseline (P9):** adopted (#41) — `tests/test_golden_sessions.py`.
+  A frozen, made-up journal and the answer of every live probe
+  (`tests/golden/sessions_fixture.json`) go through `JournalStore.scan` and
+  `status.assemble_sessions` with the shipped config defaults, and the
+  resulting `/api/sessions` payloads must equal
+  `tests/golden/sessions_expected.json`. The contracts pin SHAPE; this pins
+  VALUE: a moved threshold, context window or badge rule fails the test and
+  names the cards that changed. If the change is meant, regenerate with
+  `python tests/test_golden_sessions.py --regenerate` and append the line it
+  prints to `GOLDEN_PINS`, saying which input moved. A new card state, badge
+  value or mapped model needs a fixture card (a test says so). Covers
+  `/api/sessions` only: diagnostics, the chat and terminal views and the
+  page's own rendering have no baseline.
 - **Guards:** `.claude/guards/` branch guard (+ CLI shim; bundled hook
   shipped without one) and pre-commit gate, wired via `.git/hooks/pre-commit`
   (local; re-wire after fresh clone); the gate runs `pytest -q` and

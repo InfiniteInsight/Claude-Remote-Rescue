@@ -43,6 +43,7 @@ from typing import Any, Callable, Mapping, Sequence
 from crr import __version__
 from crr.adapters import boot_identity  # composition root may import adapters
 from crr.adapters import claude_auth
+from crr.adapters import claude_settings
 from crr.adapters import cloudflared
 from crr.adapters import deploy as deploy_io
 from crr.adapters import diagnostics as diag_source
@@ -51,6 +52,8 @@ from crr.adapters import boot_linux, boot_macos, boot_windows
 from crr.adapters import launchd, process_probe, session_state, state_dir, systemd, tab_spawn, tailscale, tmux, transcript_source
 from crr.adapters import diagnostics_windows, host, scheduled_task, tab_spawn_linux, tab_spawn_windows
 from crr.adapters import interactive_path
+from crr.adapters import tray_queue
+from crr.adapters import claude_trust, dir_browser, dir_maker, git_clone
 from crr.adapters import (power_hold_linux, power_hold_macos,
                           power_hold_windows, power_source, power_state)
 from crr.adapters import harden_windows
@@ -62,7 +65,13 @@ from crr.core import deploy
 from crr.core import harden
 from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
-from crr.core import revive_path, terminal_reopen
+from crr.core import artifact_stamp, revive_path, terminal_reopen
+from crr.core import tray_handoff
+from crr.core import claude_hooks, session_end
+from crr.core import clone as clone_mod
+from crr.core import new_session, pins
+from crr.core import chat
+from crr.core import pane
 from crr.core import service as service_core
 from crr.core.service import UnitState
 from crr.core import diagnostics as diag_core
@@ -359,6 +368,162 @@ def _reachability_by_sid(
     return out
 
 
+class _KnownBoot:
+    """A boot identity already read once, for a caller that must not read it
+    again (`crr doctor`, which has reported whether the read worked)."""
+
+    def __init__(self, boot_id: str) -> None:
+        self._boot_id = boot_id
+
+    def current(self) -> str:
+        return self._boot_id
+
+
+def _autokick_coverage(
+    entries: Sequence[Mapping[str, Any]],
+    boot: ports.BootIdentity | None,
+    probe: ports.ProcessProbe,
+    config: cfg.Config,
+    *,
+    read_session_state: Callable[[], Mapping[str, Any]] | None = None,
+) -> tuple[bool | None, str]:
+    """doctor's `autokick coverage` line (#179): how many LIVE sessions read
+    Remote Control `unknown` right now, and why.
+
+    `unknown` is the one reading `_kick_dropped_bridges` never acts on. For a
+    month doctor printed `[ok] bridge drops observed — 63 ...` while 5 of 7
+    live sessions read it: a count from the past said nothing about whether
+    the watchdog could see anything today.
+
+    Counted from the watchdog's own facts, so the number is the number of
+    cards that read unknown: the sessions it would look at (journaled with a
+    conversation, classified LIVE), one `session_state.read_all`, one
+    `claude_pids` snapshot, and the `pid_matched` test of
+    `_reachability_by_sid`. A conversation journaled under two shells counts
+    once, by its best reading, as the card does.
+
+    Tri-state. None when the question cannot be asked: no boot identity to
+    tell live from crashed, or a `ps` that answered nothing (an empty
+    snapshot is "could not say", and counting it as pid-not-matched would
+    blame the state files). With `remote_control_watch` off nothing is read,
+    as everywhere else that flag gates, and the line says so under `[ok]`:
+    the setting is the owner's, and autokick is off with it.
+    """
+    # Call-time lookup, so patching `cli.session_state.read_all` works.
+    read_session_state = read_session_state or session_state.read_all
+    if not config.get("remote_control_watch"):
+        return True, ("remote_control_watch is off, so nothing is read and "
+                      "autokick acts on nothing")
+    if boot is None:
+        return None, ("cannot tell which sessions are live "
+                      "(the boot identity could not be read)")
+    live = [e for e in entries if e.get("claude") is not None
+            and classifier.classify(e, boot, probe) == classifier.LIVE]
+    warn_fraction = config.get("remote_control_unknown_warn_fraction")
+    if not live:
+        return reachability.coverage_check(0, {}, warn_fraction=warn_fraction)
+    claude_pids = probe.claude_pids([e["pid"] for e in live])
+    sids = {e["claude"]["session_id"] for e in live}
+    if not claude_pids:
+        return None, (f"{len(sids)} live session(s), but the process table could "
+                      "not be read (ps), so none could be matched to a state file")
+    states = read_session_state()
+    rank = {reason: i for i, reason in enumerate(reachability.UNKNOWN_REASONS)}
+    # Per sid, the reading furthest along: readable (None) beats any reason,
+    # and a later reason beats an earlier one.
+    best: dict[str, str | None] = {}
+    for entry in live:
+        sid = entry["claude"]["session_id"]
+        state = states.get(sid)
+        matched = (state is not None and state.pid is not None
+                   and state.pid in claude_pids.get(entry["pid"], ()))
+        reason = reachability.unknown_reason(
+            state is not None,
+            state.bridge_session_id if state is not None else None,
+            pid_matched=matched,
+            field_present=state.field_present if state is not None else False,
+        )
+        if sid not in best:
+            best[sid] = reason
+        elif best[sid] is not None and (reason is None or rank[reason] > rank[best[sid]]):
+            best[sid] = reason
+    unknown: dict[str, int] = {}
+    for reason in best.values():
+        if reason is not None:
+            unknown[reason] = unknown.get(reason, 0) + 1
+    return reachability.coverage_check(len(best), unknown, warn_fraction=warn_fraction)
+
+
+def _installed_revive_path() -> tuple[str | None, str]:
+    """The PATH the installed watchdog bakes for revivals, and where it was
+    read from (for `crr doctor`). `(None, "")` when no watchdog bakes one.
+
+    A systemd unit comes before a Scheduled Task record: both can exist on a
+    WSL host that turned systemd on later, and the unit is then the watchdog
+    that runs.
+    """
+    system = platform.system()
+    if system == "Linux":
+        path = systemd.installed_revive_path(Path.home())
+        if path is not None:
+            return path, systemd.SERVICE_NAME
+        path = scheduled_task.installed_revive_path(state_dir.state_dir())
+        if path is not None:
+            return path, f"the Scheduled Task install, {revive_path.TASK_FILENAME}"
+    elif system == "Darwin":
+        path = launchd.installed_revive_path(Path.home())
+        if path is not None:
+            return path, launchd.REVIVE_PLIST
+    return None, ""
+
+
+def _read_once(read: Callable[[], Any]) -> Callable[[], Any]:
+    """``read``, called at most once however many callers ask.
+
+    One poll's scan of ``~/.claude/sessions`` feeds two consumers (the
+    reachability badge and the version row); each asks through this so the
+    directory is read once.
+    """
+    cache: list[Any] = []
+
+    def once() -> Any:
+        if not cache:
+            cache.append(read())
+        return cache[0]
+
+    return once
+
+
+def _claude_versions(
+    entries: Sequence[Mapping[str, Any]],
+    owners: Mapping[int, Sequence[int]],
+    states: Mapping[str, Any],
+) -> dict[int, str]:
+    """``{journaled pid: Claude Code version}`` for ``assemble_sessions``.
+
+    The version is the one Claude Code writes into its own per-process state
+    file. It is believed under the rule ``_reachability_by_sid`` uses for the
+    bridge id, for the same reason: the file's pid must be one of this
+    entry's live claude processes, or the file is a leftover from a dead (or
+    recycled) pid and describes a version that is not running. Keyed by the
+    journaled pid so that of two entries sharing a session id, only the one
+    running it gets the version.
+
+    Not gated by ``remote_control_watch``: that switch turns off the
+    phone-link diagnosis, and this is not part of it.
+    """
+    out: dict[int, str] = {}
+    for entry in entries:
+        if entry.get("claude") is None:
+            continue
+        state = states.get(entry["claude"]["session_id"])
+        if state is None or not state.version:
+            continue
+        if state.pid is not None and state.pid in owners.get(entry["pid"], ()):
+            out[entry["pid"]] = state.version
+    return out
+
+
 def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
     """The tmux adapter, set to start sessions under the installed
     watchdog's PATH (#189). Every RealTmux in crr.cli is built here.
@@ -372,6 +537,13 @@ def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
     unit installed, or on another platform, the caller's PATH is used as
     before.
 
+    On WSL without systemd the watchdog is a Scheduled Task running
+    `wsl.exe -e crr revive` (#191). It has no unit to read a PATH from, and
+    the task itself starts from a fresh wsl.exe PATH that finds that same
+    Windows shim. `crr schtasks --install` records the PATH it resolved in
+    the state dir, and it is used here when no systemd unit has one. A task
+    installed before #191 recorded nothing and revives as it always did.
+
     The unit's PATH holds only crr's dir, the dirs of tmux/ps/claude and the
     system dirs, so the owner's other tools (gh in /snap/bin, ~/.bun/bin,
     ~/.npm-global/bin...) were missing in revived sessions (#205). The extra
@@ -383,17 +555,75 @@ def _real_tmux(config: cfg.Config) -> tmux.RealTmux:
     a Windows one included, can shadow it. No unit, no capture, or one this
     build cannot read: the unit's PATH alone, or the caller's, as before.
     """
-    system = platform.system()
-    if system == "Linux":
-        spawn_path = systemd.installed_revive_path(Path.home())
-    elif system == "Darwin":
-        spawn_path = launchd.installed_revive_path(Path.home())
-    else:
-        spawn_path = None
+    return tmux.RealTmux(config.get("interop_timeout_seconds"),
+                         spawn_path=_revival_spawn_path())
+
+
+def _revival_spawn_path() -> str | None:
+    """The PATH `_real_tmux` gives a new session, or None for the caller's.
+
+    Read from the installed unit FILE each time it is asked, never from the
+    unit systemd has loaded: the file is what a revival acts on. `crr doctor`
+    judges this same string (`_revival_claude_check`, #169).
+    """
+    spawn_path, _source = _installed_revive_path()
     if spawn_path is not None:
         spawn_path = revive_path.compose_revive_path(
             spawn_path, interactive_path.read(state_dir.state_dir()))
-    return tmux.RealTmux(config.get("interop_timeout_seconds"), spawn_path=spawn_path)
+    return spawn_path
+
+
+def _claude_shown(found: str) -> str:
+    """``found`` for a doctor line, with the file it resolves to when it is
+    a symlink (`~/.local/bin/claude` usually is)."""
+    real = os.path.realpath(found)
+    return found if real == found else f"{found} -> {real}"
+
+
+def _revival_claude_check() -> tuple[bool | None, str] | None:
+    """doctor's `revival claude` line (#169): does a revival run the same
+    `claude` as this shell? None where crr installs no unit with a PATH.
+
+    Nothing else notices a difference. `crr deploy` rewrites no unit, so a
+    host installed before #165 fixed the PATH order, or one where Claude Code
+    moved, keeps reviving into the old binary.
+
+    Judged on the unit FILE, unlike `_web_kill_mode` (#181), which reads the
+    unit systemd has loaded. Each reads what the action it guards acts on: a
+    stop or restart acts on the loaded unit, and a revival reads
+    `Environment=PATH` back from the file (`_revival_spawn_path`, #189),
+    whatever process starts it. The PATH is the whole one a revival gets,
+    captured dirs included (#205).
+
+    Compared as resolved files, so two names for one binary are the same
+    claude. Neither binary is run.
+    """
+    system = platform.system()
+    if system == "Linux":
+        adapter, unit = systemd, systemd.SERVICE_NAME
+        install, then = "crr systemd --install", _RESTART_WEB
+    elif system == "Darwin":
+        adapter, unit = launchd, launchd.REVIVE_PLIST
+        install, then = "crr launchd --install", ""
+    else:
+        return None
+    spawn_path = _revival_spawn_path()
+    revival = adapter.first_on_path("claude", spawn_path) if spawn_path else None
+    shell = shutil.which("claude")
+    same = False
+    if revival is not None and shell is not None:
+        same = os.path.realpath(revival) == os.path.realpath(shell)
+        if not same:
+            try:
+                same = os.path.samefile(revival, shell)  # hard links
+            except OSError:
+                same = False
+    return revive_path.claude_check(
+        path_known=spawn_path is not None,
+        revival=None if revival is None else _claude_shown(revival),
+        shell=None if shell is None else _claude_shown(shell),
+        same=same, unit=unit, install=install, then=then,
+    )
 
 
 def _live_tmux_sessions(config: cfg.Config) -> set[str] | None:
@@ -481,6 +711,22 @@ def _build_parser() -> argparse.ArgumentParser:
              "the watchdog revives them on its next pass")
     reo.set_defaults(func=_cmd_reopen)
 
+    new = sub.add_parser(
+        "new",
+        help="start a NEW claude session in a folder, in detached tmux "
+             "(the dashboard's New session)",
+    )
+    new.add_argument(
+        "dir", nargs="?", default=None,
+        help="folder to start in (default: the current directory)")
+    new.add_argument(
+        "--prompt", default=None, metavar="TEXT",
+        help="claude's first message, passed as one argument (never through a "
+             "shell). Refused if it begins with '-' (claude would read it as an "
+             "option) or is longer than new_session_prompt_max_bytes. Other "
+             "users on this host can see it in the process list")
+    new.set_defaults(func=_cmd_new)
+
     kick = sub.add_parser("kick", help="restart claude in place on the same conversation")
     kick.add_argument("pid", type=int)
     kick.set_defaults(func=_cmd_kick)
@@ -540,8 +786,25 @@ def _build_parser() -> argparse.ArgumentParser:
         "hook",
         help="[hooks] emit crr context for a Claude Code hook event",
     )
-    hk.add_argument("event", choices=["session-start"])
+    hk.add_argument("event", choices=["session-start", "session-end"])
+    # Written into the settings entry by `crr hooks --install`, which is how
+    # `crr hooks --uninstall` knows the entry is crr's. Read by nothing here.
+    hk.add_argument("--installed-by", default=None, help=argparse.SUPPRESS)
     hk.set_defaults(func=_cmd_hook)
+
+    hks = sub.add_parser(
+        "hooks",
+        help="report on (or --install/--uninstall) crr's opt-in Claude Code "
+             "SessionEnd hook in the user's ~/.claude/settings.json",
+    )
+    hks.add_argument("--install", action="store_true",
+                     help="add crr's one entry to ~/.claude/settings.json "
+                          "(printed first; a backup is kept beside the file)")
+    hks.add_argument("--uninstall", action="store_true",
+                     help="remove crr's entry and nothing else")
+    hks.add_argument("--crr-bin", default=None,
+                     help="absolute crr path to bake into the entry (default: this crr binary)")
+    hks.set_defaults(func=_cmd_hooks)
 
     adp = sub.add_parser(
         "adopt",
@@ -840,7 +1103,8 @@ def _build_parser() -> argparse.ArgumentParser:
     conf.set_defaults(func=_cmd_config)
 
     svc = sub.add_parser("service", help="report on or control crr's own background units")
-    svc_sub = svc.add_subparsers(dest="service_action", metavar="{status,start,stop}")
+    svc_sub = svc.add_subparsers(dest="service_action",
+                                 metavar="{status,start,stop,restart}")
     svc_status = svc_sub.add_parser(
         "status",
         help="which of the watchdog, dashboard and keep-awake units are "
@@ -862,6 +1126,17 @@ def _build_parser() -> argparse.ArgumentParser:
              "reboot or `crr service start`. Refused while the dashboard's loaded unit "
              "predates KillMode=process (run `crr systemd --install` first)",
     )
+    svc_restart = svc_sub.add_parser(
+        "restart",
+        help="restart the dashboard or keep-awake now, so it picks up changed "
+             "settings; running sessions are left alone. Restarting the dashboard "
+             "is refused while its loaded unit predates KillMode=process (run "
+             "`crr systemd --install` first)",
+    )
+    svc_restart.add_argument(
+        "--service", choices=list(systemd.RESTART_UNITS), required=True,
+        help="which service to restart: web (the dashboard) or awake (keep-awake)",
+    )
     svc.set_defaults(func=_cmd_service)
 
     logs = sub.add_parser(
@@ -881,6 +1156,48 @@ def _build_parser() -> argparse.ArgumentParser:
         help="keep following the journal as new lines arrive (Ctrl-C to stop)",
     )
     logs.set_defaults(func=_cmd_logs)
+
+    # Tray-app-facing commands (#161): run by the Windows tray app through
+    # wsl.exe, never by a person.
+    tray = sub.add_parser(
+        "tray",
+        help="[tray app] hand terminal tabs to the Windows tray app, which opens "
+             "them from the interactive Windows session",
+    )
+    tray_sub = tray.add_subparsers(dest="tray_action", metavar="{poll,done}")
+    tray_poll = tray_sub.add_parser(
+        "poll",
+        help="record the app's heartbeat and claim the pending tab requests; "
+             "each request is handed out exactly once",
+    )
+    tray_poll.add_argument(
+        "--json", action="store_true", required=True,
+        help="print the contracted JSON payload (the claimed requests and how "
+             "long to wait before the next poll); there is no other form",
+    )
+    tray_poll.add_argument("--app-version", required=True, metavar="VERSION",
+                           help="the tray app's own version, for the heartbeat")
+    tray_poll.add_argument("--pid", type=int, required=True,
+                           help="the tray app's Windows process id, for the heartbeat")
+    tray_done = tray_sub.add_parser(
+        "done",
+        help="report what became of a claimed request: the tab opened, it "
+             "certainly did not, or the app could not tell",
+    )
+    tray_done.add_argument("--id", required=True, help="the request's id, from `crr tray poll`")
+    tray_answer = tray_done.add_mutually_exclusive_group(required=True)
+    tray_answer.add_argument("--ok", action="store_true", help="the tab opened")
+    tray_answer.add_argument(
+        "--error", metavar="TEXT",
+        help="no tab opened, and why (a refused request, a launcher that failed); "
+             "crr then tries its own launchers",
+    )
+    tray_answer.add_argument(
+        "--unconfirmed", metavar="TEXT",
+        help="the launcher was started but the app cannot tell whether a tab "
+             "appeared; crr reports that and opens nothing itself",
+    )
+    tray.set_defaults(func=_cmd_tray)
 
     # Shim-facing commands (called by the shell hooks, by absolute path).
     reg = sub.add_parser("register", help="[shim] journal a shell at start")
@@ -1317,6 +1634,48 @@ def _power_report(sd: Path, config: cfg.Config) -> power.Report:
     return power.interpret(data, time.time(), pid_alive, max_age)
 
 
+def _fresh_config(fallback: cfg.Config) -> cfg.Config:
+    """The config as it is on disk now, for a "live" key read on the
+    dashboard's poll path (`crr web` otherwise keeps the one it started with).
+
+    ``_load_config`` with its stderr line left out: a bad config.toml falls
+    back to ``fallback`` silently here, because this runs every few seconds
+    and `crr doctor` and every CLI command already name the problem.
+    """
+    sd = state_dir.state_dir()
+    try:
+        return cfg.Config(cfg.load_toml_overrides(sd / "config.toml"),
+                          overlay=ConfigOverridesStore(sd).read())
+    except (cfg.ConfigError, ValueError, OSError):
+        return fallback
+
+
+def _keep_awake_view(sd: Path, fallback: cfg.Config,
+                     entries: Sequence[Mapping[str, Any]],
+                     owners: Mapping[int, Sequence[int]]) -> dict:
+    """The dashboard's ``keep_awake`` (sessions v21): what `crr power`
+    reports, from the same state file and the same decision.
+
+    The power_* keys are "live", so they are read fresh. The live decision is
+    only worked out when nothing is held, where it is the why-not; and its AC
+    probe (a subprocess on macOS) only when the answer could change it.
+    """
+    config = _fresh_config(fallback)
+    report = _power_report(sd, config)
+    withheld = None
+    if not report.unknown and not report.held:
+        live = _live_claude_count(entries, owners)
+        mode = str(config.get("power_block"))
+        requires_ac = bool(config.get("power_block_requires_ac"))
+        ac_matters = requires_ac and bool(power.MODES.get(mode)) and live > 0
+        on_ac = (_power_source(platform.system(),
+                               config.get("interop_timeout_seconds")).on_ac()
+                 if ac_matters else True)
+        withheld = power.decide(live_sessions=live, on_ac=on_ac, mode=mode,
+                                requires_ac=requires_ac).withheld
+    return power.keep_awake_view(report, _nothing_held_reason(report, withheld), _NO_REASON)
+
+
 def _nothing_held_reason(report: power.Report, withheld: str | None) -> str:
     """Why nothing is held, for the "holding: nothing" line.
 
@@ -1600,17 +1959,25 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
 
     if args.no_restart:
         print("skipping service restart (--no-restart)")
-    elif systemd.web_unit_spares_sessions(Path.home()) is False:
-        # #140: this unit predates KillMode=process — restarting it kills
-        # every session a dashboard Reopen/Restore started. Deployed, but
-        # the running dashboard keeps the old code until it's safe.
+        return 0
+    # #140: restarting a crr-web without KillMode=process kills every session
+    # a dashboard Reopen/Restore started. #181: decided from the unit systemd
+    # has LOADED, like `crr service stop`, because that is what a restart acts
+    # on; the unit file can be newer (no daemon-reload yet). Unknown is
+    # refused too: a restart crr cannot vouch for must not run. Deployed
+    # either way, but the running dashboard keeps the old code until it's safe.
+    kill_mode = _web_kill_mode(_load_config().get("interop_timeout_seconds"))
+    if kill_mode != "process":
         print(_web_unit_refusal("crr deploy", "restarting", "restart",
-                                "systemctl --user restart crr-web.service"),
+                                "systemctl --user restart crr-web.service",
+                                unknown=kill_mode is None),
               file=sys.stderr)
     else:
         err = deploy_io.restart_service()
         if err:
             print(f"crr deploy: {err}", file=sys.stderr)
+            # Only reached with the loaded KillMode just read as `process`,
+            # so this restart is as safe as the one that was attempted.
             print("restart it manually: "
                   "systemctl --user restart crr-web.service")
         else:
@@ -1983,7 +2350,8 @@ def _qr_json(config: cfg.Config, provider, port: int, degraded: bool) -> int:
     return 0
 
 
-def _resolved_dashboard_port(config: cfg.Config, who: str) -> int:
+def _resolved_dashboard_port(config: cfg.Config, who: str, *,
+                             say_unconfirmed: bool = False) -> int:
     """The port the dashboard actually answers on (R26).
 
     In order: the RUNNING crr-web's ``--port`` (its MainPID's argv), then the
@@ -1992,6 +2360,11 @@ def _resolved_dashboard_port(config: cfg.Config, who: str) -> int:
     does not restart a running crr-web, so the process can be on an older
     port than either. A disagreement with the config is noted on stderr
     (prefixed with the calling command ``who``).
+
+    With neither a running crr-web nor an installed unit to read (macOS, or
+    ``crr web`` started by hand), the config's port is all there is. A caller
+    that ACTS on the port passes ``say_unconfirmed`` so that is said on
+    stderr, not passed off as the dashboard's port (#182).
     """
     port = config.get("dashboard_port")
     actual = systemd.running_web_port(
@@ -2001,6 +2374,10 @@ def _resolved_dashboard_port(config: cfg.Config, who: str) -> int:
         actual = systemd.installed_web_port(Path.home())
         where, fix = "installed", ["crr systemd --install"]
     if actual is None:
+        if say_unconfirmed:
+            print(f"{who}: could not tell which port the dashboard is running "
+                  "on (no running or installed crr-web unit to read it from); "
+                  f"using dashboard_port {port} from settings", file=sys.stderr)
         return port
     if actual != port:
         print(f"{who}: dashboard_port is {port} in settings but the "
@@ -2067,10 +2444,12 @@ def _tunnel_provider(config: cfg.Config, sel: tunnel.TunnelSelection,
     return None
 
 
-def _tunnel_payload(config: cfg.Config, sd) -> dict:
+def _tunnel_payload(config: cfg.Config, sd, dashboard_port: int | None = None) -> dict:
     """The /api/tunnel GET payload. Never raises: a corrupt override renders
     provider="invalid" with the ValueError text as health_detail (the modal
-    must show the problem; a 500 would show nothing)."""
+    must show the problem; a 500 would show nothing). ``dashboard_port`` is
+    the port the calling dashboard serves on (#182), as for
+    ``_tunnel_provider``."""
     store = settings.SettingsStore(sd)
     override = store.read_tunnel()
     try:
@@ -2091,7 +2470,7 @@ def _tunnel_payload(config: cfg.Config, sd) -> dict:
             "health": "unknown", "health_detail": str(exc),
             "url": None, "degraded": store.is_degraded(),
         }
-    provider = _tunnel_provider(config, sel)
+    provider = _tunnel_provider(config, sel, dashboard_port=dashboard_port)
     if provider is None:
         health, detail, url = "none", "no tunnel provider selected", None
     else:
@@ -2111,22 +2490,27 @@ def _tunnel_payload(config: cfg.Config, sd) -> dict:
     }
 
 
-def _tunnel_action(config: cfg.Config, sd, action: str) -> dict:
+def _tunnel_action(config: cfg.Config, sd, action: str,
+                   dashboard_port: int | None = None) -> dict:
     """Dashboard tunnel lifecycle. A refused start/stop is ok=False with the
-    provider's message — a result the modal renders, never a 4xx/500."""
+    provider's message — a result the modal renders, never a 4xx/500.
+    ``dashboard_port`` is the port the calling dashboard serves on, which is
+    where ``up`` must point the tunnel (#182); the config's otherwise."""
+    port = dashboard_port if dashboard_port is not None else config.get("dashboard_port")
     try:
         sel = _tunnel_selection(config, sd)
     except ValueError as exc:
-        return {"ok": False, "message": str(exc), "tunnel": _tunnel_payload(config, sd)}
-    provider = _tunnel_provider(config, sel)
+        return {"ok": False, "message": str(exc),
+                "tunnel": _tunnel_payload(config, sd, port)}
+    provider = _tunnel_provider(config, sel, dashboard_port=port)
     if provider is None:
         return {"ok": False, "message": "tunnel provider is none — pick one first",
-                "tunnel": _tunnel_payload(config, sd)}
+                "tunnel": _tunnel_payload(config, sd, port)}
     if action == "up":
-        ok, msg = provider.start(config.get("dashboard_port"))
+        ok, msg = provider.start(port)
     else:
         ok, msg = provider.stop()
-    return {"ok": ok, "message": msg, "tunnel": _tunnel_payload(config, sd)}
+    return {"ok": ok, "message": msg, "tunnel": _tunnel_payload(config, sd, port)}
 
 
 def _machines_payload(config: cfg.Config, sd) -> dict:
@@ -2175,14 +2559,23 @@ def _cmd_tunnel(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"crr tunnel: {exc}", file=sys.stderr)
         return 2
-    provider = _tunnel_provider(config, sel)
+    # #182: the port the dashboard really answers on, not the one in settings
+    # (a changed dashboard_port only reaches the dashboard after a reinstall
+    # and a restart). One value for `up`, for health and for the URL, so they
+    # cannot disagree. `down` needs no port; `up` acts on it, so it says when
+    # the settings value is all it had.
+    port = None
+    if args.action == "status" or (args.action == "up" and sel.provider != "none"):
+        port = _resolved_dashboard_port(config, f"crr tunnel {args.action}",
+                                        say_unconfirmed=args.action == "up")
+    provider = _tunnel_provider(config, sel, dashboard_port=port)
     if provider is None:
         print(f"tunnel provider: none ({sel.origin}) — nothing to manage")
         if args.action == "status":
-            _warn_other_providers_still_up(config, sel)
+            _warn_other_providers_still_up(config, sel, port)
         return 0
     if args.action == "up":
-        ok, msg = provider.start(config.get("dashboard_port"))
+        ok, msg = provider.start(port)
         if not ok:
             print(f"crr tunnel up: {msg}", file=sys.stderr)
             return 2
@@ -2202,22 +2595,24 @@ def _cmd_tunnel(args: argparse.Namespace) -> int:
     print(f"health: {h.state} — {h.detail}")
     url = provider.advertise_url()
     print(f"url: {url}" if url else "url: (not derivable)")
-    _warn_other_providers_still_up(config, sel)
+    _warn_other_providers_still_up(config, sel, port)
     return 0
 
 
 def _warn_other_providers_still_up(config: cfg.Config,
-                                   sel: tunnel.TunnelSelection) -> None:
+                                   sel: tunnel.TunnelSelection,
+                                   dashboard_port: int | None = None) -> None:
     """Print a note for any tunnel provider OTHER than the active/selected
     one (including when the selection is "none") that is still healthy, so
     `crr tunnel status` never claims nothing is running while something
-    still is (spec 2026-09-02)."""
+    still is (spec 2026-09-02). ``dashboard_port`` as for ``_tunnel_provider``."""
     for other_name in ("tailscale", "cloudflare"):
         if other_name == sel.provider:
             continue
         other = _tunnel_provider(
             config, tunnel.TunnelSelection(other_name, sel.tunnel_name,
-                                           sel.hostname, sel.origin))
+                                           sel.hostname, sel.origin),
+            dashboard_port=dashboard_port)
         if other is not None and other.available() and other.health().state == "up":
             print(f"note: {other_name} is also up — `crr tunnel down` does not "
                   f"touch it; switch tunnel_provider and run down to stop it")
@@ -2294,8 +2689,9 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         # line below renders exactly as it does when boot identity isn't
         # available on this platform at all.
         pass
-    _check("tmux (revival substrate)", shutil.which("tmux") is not None,
-           shutil.which("tmux") or "MISSING — revival unavailable")
+    tmux_path = shutil.which("tmux")
+    _check("tmux (revival substrate)", tmux_path is not None,
+           tmux_path or "MISSING — revival unavailable")
     _check("journalctl (diagnose)", shutil.which("journalctl") is not None,
            "" if shutil.which("journalctl") else "absent — diagnose degrades")
 
@@ -2306,10 +2702,20 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     scan = store.scan()
     cards = [e for e in scan.entries if e.get("claude") is not None]
     _check("state dir", sd.exists(), str(sd))
+    archive_scan = archive.scan()
     print(f"         {len(scan.entries)} shell(s) journaled, {len(cards)} with a claude "
-          f"session, {len(archive.scan().records)} archived")
+          f"session, {len(archive_scan.records)} archived")
     for name, reason in scan.problems:
         _check(f"journal file {name}", False, reason)
+    # #100: pre-reboot sessions that sit in the archive waiting for a
+    # revival. With no tmux none can happen, and they are on no card; the
+    # tmux line above says tmux is missing, this one says what that costs
+    # right now. Tri-state: unknown without a boot identity, or when an
+    # archive file that could be one of them cannot be read.
+    _check(rescue.STRANDED_LABEL, *rescue.stranded_check(
+        archive_scan.records, current_boot=current_boot_id,
+        tmux_available=tmux_path is not None,
+        unreadable=len(archive_scan.problems)))
 
     # Tab-spawn health: which launcher tier last opened a tab. Read from the
     # store, never probed — probing wt.exe opens a GUI window (spec
@@ -2356,7 +2762,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
             _check("config.toml", False, f"{toml_path}: {exc}")
     else:
         config = cfg.Config(overlay=overlay)
-        print(f"  [ok  ] config.toml — none (using defaults); crr config --effective to view")
+        print("  [ok  ] config.toml — none (using defaults); crr config --effective to view")
     if overlay_store.is_degraded():
         _check("config_overrides.json", False,
                f"{overlay_path}: cannot be read; using config.toml and defaults "
@@ -2364,6 +2770,16 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     elif overlay_path.is_file():
         _check("config_overrides.json", True,
                f"{overlay_path}: {len(overlay)} setting(s) override config.toml")
+
+    # The opt-in SessionEnd hook (#170): whether crr's entry is in the user's
+    # Claude Code settings. Read-only, like everything doctor does.
+    _check(*_session_end_hook_line())
+
+    # The Windows tray app (#161): whether crr would hand it a tab right now.
+    # Needs `config`, so it sits here rather than beside the tab-spawn line.
+    # WSL only, like that line: nowhere else is there an app to hand to.
+    if is_wsl_host:
+        _check(*_tray_doctor_line(config))
 
     # Power hold (spec 2026-08-12, Task 6; state-file read fixed round 1,
     # 2026-08-13). Needs `config` (just resolved above), so this can't sit
@@ -2516,6 +2932,63 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
                 "this 0 is not evidence" if not seen else
                 " — remote_control_watch is off; nothing is adding to this count")
         _check("bridge drops observed", True, detail)
+    # The count above is history. This is now: how many live sessions the
+    # watchdog cannot read at all (#179). Printed whatever the line above
+    # said; a readable kick history says nothing about the state files.
+    _check(reachability.COVERAGE_LABEL, *_autokick_coverage(
+        cards, _KnownBoot(current_boot_id) if current_boot_id is not None else None,
+        process_probe.PsProcessProbe(config.get("interop_timeout_seconds")), config))
+
+    # The PATH revived sessions run with (#189, #191): which watchdog baked
+    # it, and the claude it finds. The dirs captured from the owner's shell
+    # (#205) come after it, so they only decide `claude` when the baked PATH
+    # holds none.
+    revival_path, revival_path_source = _installed_revive_path()
+    if revival_path is not None:
+        revival_full = revive_path.compose_revive_path(
+            revival_path, interactive_path.read(sd))
+        revival_extra = (len(revival_full.split(revive_path.PATH_SEP))
+                         - len(revival_path.split(revive_path.PATH_SEP)))
+        revival_claude = systemd.first_on_path("claude", revival_full)
+        _check("revival PATH", revival_claude is not None,
+               f"{revival_path} (from {revival_path_source})"
+               + (f", then {revival_extra} dir(s) from the last shell that ran claude"
+                  if revival_extra else "")
+               + ("; claude: " + revival_claude if revival_claude else
+                  "; no claude on it — revived sessions will exit at once"))
+    elif is_wsl_host and scheduled_task.crr_tasks_installed(
+            config.get("interop_timeout_seconds")):
+        # Installed before #191. It revives as it always did; say what that
+        # is, since the failure it risks is silent (#189).
+        _check("revival PATH", False,
+               "the Scheduled Task watchdog was installed without one, so it "
+               "revives with wsl.exe's own PATH, where `claude` can be the "
+               "Windows npm shim that exits at once; run crr schtasks --install "
+               "to record one")
+
+    # Which crr generated the installed artifacts (audit F10, #46). Each
+    # carries `generated by crr <ver> (config-defaults vN)`; a stamp from
+    # another crr, or none, is "cannot vouch for it" and not a failure.
+    stamp_sets: list[tuple[str, list | None, str]] = []
+    if power_system == "Linux":
+        stamp_sets.append(("systemd units", systemd.installed_stamps(Path.home()),
+                           "crr systemd --install"))
+    elif power_system == "Darwin":
+        stamp_sets.append(("launchd agents", launchd.installed_stamps(Path.home()),
+                           "crr launchd --install"))
+    if is_wsl_host:
+        stamp_sets.append(("Scheduled Tasks",
+                           scheduled_task.task_stamps(config.get("interop_timeout_seconds")),
+                           "crr schtasks --install"))
+    for stamp_kind, stamps, stamp_fix in stamp_sets:
+        if stamps is None:
+            _check(f"install stamp ({stamp_kind})", None,
+                   "schtasks.exe did not answer, so crr cannot tell whether its "
+                   "tasks exist or which crr generated them")
+            continue
+        stamp_verdict = artifact_stamp.verdict(stamps, artifact_stamp.current(), stamp_fix)
+        if stamp_verdict is not None:
+            _check(f"install stamp ({stamp_kind})", *stamp_verdict)
 
     # systemd units (installed? enabled?).
     ud = systemd.unit_dir(Path.home())
@@ -2534,11 +3007,33 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
                 enabled = "unknown"
         _check(f"unit {unit}", installed,
                f"{'enabled: ' + enabled if installed else 'not installed — run crr systemd --install'}")
+    # Which claude a revival runs, against this shell's (#169). Here because
+    # it reads the unit the lines above only count as installed.
+    claude_verdict = _revival_claude_check()
+    if claude_verdict is not None:
+        _check(revive_path.CLAUDE_CHECK_LABEL, *claude_verdict)
     # 2026-09-08: logind silently skipped linger at boot and every user
     # service above was down for three days. The system-level fallback unit
     # is what makes the next such boot survivable — doctor names its absence
     # (detect-only; the consented install lives in reachable-at-boot).
     if platform.system() == "Linux":
+        # Linger is the setting both lines around this one depend on: the
+        # units above only start at boot, and only outlive a logout, while
+        # it is on. The boot verdict further up can only report its absence
+        # after a reboot that did not come back; this reads the setting
+        # itself. Detect-only, and tri-state: loginctl failing (routine on
+        # WSL2 with no logind session) is "unknown", never "off".
+        linger_user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+        linger = boot_linux.linger_enabled(linger_user) if linger_user else None
+        _check(
+            "linger",
+            linger,
+            ("enabled" if linger else
+             "off — user services (dashboard, watchdog) stop at logout and "
+             "won't start at boot until someone logs in; run "
+             "loginctl enable-linger" if linger is False else
+             "state unreadable"),
+        )
         fb_state = systemd.user_manager_fallback_state(
             config.get("interop_timeout_seconds"))
         _check(
@@ -2573,6 +3068,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
     settings_store = settings.SettingsStore(sd)
     _owners = probe.claude_pids(
         [e["pid"] for e in scan.entries if e.get("claude") is not None])
+    _running = process_probe.PsProcessController(
+        config.get("interop_timeout_seconds")).running_sessions()
+    # Resolved here, at call time (see `_reachability_by_sid`).
+    read_states = _read_once(lambda: session_state.read_all())
     payload = status.assemble_sessions(
         scan.entries,
         boot,
@@ -2581,9 +3080,13 @@ def _cmd_status(args: argparse.Namespace) -> int:
         live_tmux_sessions=_live_tmux_sessions(config),
         attached_tmux_sessions=_attached_tmux_sessions(config),
         reachability_by_sid=_reachability_by_sid(
-            scan.entries, probe, config, owners=_owners),
-        running_sids=process_probe.PsProcessController(
-            config.get("interop_timeout_seconds")).resume_session_ids(),
+            scan.entries, probe, config, owners=_owners,
+            read_session_state=read_states),
+        claude_versions=_claude_versions(scan.entries, _owners, read_states()),
+        # (#160) Running is either source. Stoppable is the command line only:
+        # that is all Take over can find.
+        running_sids=set(_running.sids),
+        stoppable_sids=set(_running.named),
         claude_owners=_owners,
         context_tight_fraction=config.get("context_tight_fraction"),
         context_compact_fraction=config.get("context_compact_fraction"),
@@ -3138,6 +3641,18 @@ def _guessed_upgradable(store: JournalStore, now: str) -> bool:
     return False
 
 
+def _exit_log(sd: Path) -> session_end.CombinedExitLog:
+    """Every source of "the person ended this conversation" the sweeps read.
+
+    Claude Code's command history sees a typed ``/exit`` (#167). crr's own
+    record holds the ends its SessionEnd hook reported, which exists only
+    where the owner ran ``crr hooks --install`` (#170). Both feed the same
+    ``reviver.ended_by_exit`` rule.
+    """
+    return session_end.CombinedExitLog(
+        transcript_source.RealExitLog(), session_end.SessionEndStore(sd))
+
+
 def _cmd_revive(_args: argparse.Namespace) -> int:
     config = _load_config()
     try:
@@ -3195,11 +3710,13 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
                 transcripts=transcript_source.RealTranscriptSource(),
                 attached=tmux_spawner.attached_sessions(),
                 # (#153) Without this the sweep starts a second claude on a
-                # conversation already running outside crr.
+                # conversation already running outside crr. (#160) Whether its
+                # id is on a command line or only in claude's own state file.
                 running_sids=controller.resume_session_ids(),
                 # (#167) And without this it revives a conversation the user
-                # ended with /exit in a tab crr doesn't track.
-                exits=transcript_source.RealExitLog(),
+                # ended with /exit in a tab crr doesn't track. (#170) Or one
+                # the opt-in SessionEnd hook recorded as ended at the prompt.
+                exits=_exit_log(sd),
             )
     for name, reason in scan.problems:
         print(f"crr revive: skipped unreadable journal file {name}: {reason}", file=sys.stderr)
@@ -3222,7 +3739,7 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
     if outcome.gave_up:
         print(f"gave up: {outcome.gave_up}")
     if outcome.closed:
-        print(f"closed after /exit (won't revive): {outcome.closed}")
+        print(f"closed after /exit or an end at the prompt (won't revive): {outcome.closed}")
     if outcome.running_elsewhere:
         # #153: nothing is wrong with these, so name them apart from the
         # failures, and say when they'll be picked up.
@@ -3312,6 +3829,13 @@ def _kick_dropped_bridges(
          the pre-2026-09-17 file-only behaviour. ``credentials_path=None``
          (the default) skips this check entirely, matching every caller
          that predates this guard.
+
+         Asked only while ``remote_control_watch`` is on (#93). With the
+         watchdog off, guard 1 returns before anything could be kicked, so
+         there is nothing to suppress: the "suppressing auto-kicks" line
+         was noise on every timer tick, and resolving auth to decide
+         whether to print it cost a ``claude auth status`` start each time
+         on a host with no credentials file.
       1. ``remote_control_watch`` must be on — the whole step's gate.
       2. the session must classify LIVE — never CRASHED (that is the
          reviver's job, above), never GHOST (no controlling terminal to
@@ -3374,7 +3898,9 @@ def _kick_dropped_bridges(
     conversation. ``kicked_sids`` makes this pass kick each sid at most
     once per sweep.
     """
-    if credentials_path is not None:
+    watching = bool(config.get("remote_control_watch"))
+
+    if watching and credentials_path is not None:
         resolved = _resolve_auth_at(
             credentials_path, now=clock(), status_source=auth_status_source,
         )
@@ -3384,7 +3910,7 @@ def _kick_dropped_bridges(
                   file=sys.stderr)
             return
 
-    if not config.get("remote_control_watch"):
+    if not watching:
         return
 
     # Fail CLOSED on an unreadable settings file. A corrupt store reads as
@@ -3677,7 +4203,7 @@ def _post_reauth_recovery(
 
     states = session_state.read_all()
     running = controller.resume_session_ids()
-    exit_times = transcript_source.RealExitLog().last_exits()
+    exit_times = _exit_log(sd).last_exits()
     transcripts = transcript_source.RealTranscriptSource()
     kicked_sids: set[str] = set()
     for entry in entries:
@@ -3755,6 +4281,62 @@ def _cmd_dismiss(args: argparse.Namespace) -> int:
     return 0 if res.ok else 2
 
 
+def _tray_fresh_seconds(config: cfg.Config) -> float:
+    """How old the tray app's heartbeat may be while crr calls it alive; 0
+    when the tier is switched off (tray_heartbeat_fresh_polls = 0)."""
+    return tray_handoff.fresh_seconds(config.get("tray_poll_interval_seconds"),
+                                      config.get("tray_heartbeat_fresh_polls"))
+
+
+def _tray_tier(
+    config: cfg.Config, fallback: object | None, fallback_reason: str, distro: str | None,
+) -> tray_handoff.TraySpawner | None:
+    """The ``tray`` tab-spawn tier in front of ``fallback`` (#161), or None
+    while the Windows tray app is not alive: no fresh heartbeat, or the tier
+    switched off.
+
+    ``fallback`` is the WSL spawner crr runs itself (wt, aumid, console), or
+    None when there is none right now, with ``fallback_reason`` saying why.
+    The returned spawner asks the app first and checks its heartbeat again
+    at every spawn, so an app that quits mid-pass costs nothing.
+
+    The suite stubs this to None (tests/conftest.py): a test that reached a
+    developer's running tray app would have it open a real tab.
+    """
+    fresh = _tray_fresh_seconds(config)
+    if fresh <= 0:
+        return None
+    spawner = tray_handoff.TraySpawner(
+        _tray_queue(),
+        fallback=fallback,
+        fallback_reason=fallback_reason,
+        distro=distro,
+        profile=config.get("wt_profile"),
+        fresh_seconds=fresh,
+        claim_timeout=config.get("tray_claim_timeout_seconds"),
+        result_timeout=config.get("tray_result_timeout_seconds"),
+        wait_step=config.get("tray_wait_step_seconds"),
+        now=time.time,
+        clock=time.monotonic,
+        sleep=time.sleep,
+        new_id=lambda: uuid.uuid4().hex,
+    )
+    return spawner if spawner.tray_alive() else None
+
+
+def _tray_doctor_line(config: cfg.Config) -> tuple[str, bool | None, str]:
+    """`crr doctor`'s line about the tray app. Reads only; never probes the
+    Windows side."""
+    queue = _tray_queue()
+    queue_error = ""
+    try:
+        queue.get("0" * 32)   # any id: this only asks whether the file reads
+    except (OSError, contracts.ContractError) as exc:
+        queue_error = str(exc)
+    return tray_handoff.doctor_line(queue.heartbeat(), time.time(),
+                                    _tray_fresh_seconds(config), queue_error=queue_error)
+
+
 def _tab_spawner(config: cfg.Config, *, probe: bool = False) -> tuple[object | None, bool]:
     """Return ``(spawner, tabs_expected)`` for this host.
 
@@ -3779,8 +4361,9 @@ def _tab_spawner_with_reason(
     windowless checks (wt_path + interop_registered) still catch truly
     headless contexts.
 
-    macOS → Terminal.app / iTerm2. WSL → Windows Terminal (wt.exe). Other
-    Linux (desktop) → gnome-terminal / konsole / kitty / wezterm.
+    macOS → Terminal.app / iTerm2. WSL → Windows Terminal (wt.exe), with the
+    Windows tray app asked first while it is alive (#161, ``_tray_tier``).
+    Other Linux (desktop) → gnome-terminal / konsole / kitty / wezterm.
 
     ``tabs_expected`` says whether this host has a concept of visible tabs at
     all — independently of whether one can be opened right now. The two
@@ -3806,15 +4389,17 @@ def _tab_spawner_with_reason(
     if system == "Linux":
         # WSL first: reach the Windows side via wt.exe (crr runs in the distro).
         if host.is_wsl():
+            # Resolved now, not read from a value baked at install time: a
+            # renamed distro leaves the baked env pointing at one that no
+            # longer exists (#54). The env stays the fallback.
+            distro = host.distro_name(os.environ,
+                                      timeout=config.get("interop_timeout_seconds"))
             spawner = tab_spawn_windows.WindowsTerminalSpawner(
-                timeout, config.get("wt_profile"),
-                # Resolved now, not read from a value baked at install time:
-                # a renamed distro leaves the baked env pointing at one that
-                # no longer exists (#54). The env stays the fallback.
-                host.distro_name(os.environ, timeout=config.get("interop_timeout_seconds")),
-            )
+                timeout, config.get("wt_profile"), distro)
             if spawner.available(probe=probe):
-                return spawner, True, ""
+                # The tray app first while it is alive (#161); crr's own
+                # tiers stay behind it.
+                return _tray_tier(config, spawner, "", distro) or spawner, True, ""
             # No usable spawner, but this host still owes a tab.
             reason = (spawner.unavailable_reason()
                       or "the Windows launcher did not answer its probe")
@@ -3827,6 +4412,12 @@ def _tab_spawner_with_reason(
                         config.get("interop_timeout_seconds")) == "missing"):
                 reason += ("; run `crr wsl-repair --install` to have a root "
                            "timer repair this automatically")
+            # crr cannot start a Windows program from here, but the tray app
+            # runs on the Windows side and can: with it alive there is a
+            # spawner after all.
+            tray = _tray_tier(config, None, reason, distro)
+            if tray is not None:
+                return tray, True, ""
             return None, True, reason
         # A graphical session is the "should have tabs" signal on native
         # Linux; without one there is no display to draw a tab on.
@@ -4066,7 +4657,7 @@ def _untracked_view(record: dict, cap: int, model_tail_lines: int) -> dict:
     The wrapped journal entry never carries ``last_prompt`` itself (that's a
     status-CARD field, contracts.py), but the untracked session's transcript
     is still on disk, so we read the real last prompt from it — parity with
-    the discoverable panel (``_discoverable_rows``), so the user can tell one
+    the discoverable panel (``_enrich_discoverable``), so the user can tell one
     retrack candidate from another. One ``read_tail_facts`` per record; safe
     here because ``/api/untracked`` is a lazy panel (opened on demand, capped
     at 10 records), never the poll path. A gone/unreadable transcript degrades
@@ -4131,38 +4722,6 @@ def _cmd_retrack(args: argparse.Namespace) -> int:
         print(res.message, file=sys.stdout if res.ok else sys.stderr)
         ok_all = ok_all and res.ok
     return 0 if ok_all else 1
-
-
-def _discoverable_rows(
-    store: JournalStore, config: cfg.Config | None = None,
-) -> tuple[list[dict], list[tuple[str, str]]]:
-    """Untracked transcripts (T-C): everything on disk crr's journal doesn't
-    know about, enriched + recency-sorted (``crr.core.discovery.untracked``).
-
-    Filters against the journal BEFORE reading any transcript content
-    (``transcript_source.list_all_transcripts`` is glob+stat only), so a
-    mostly-already-tracked ``~/.claude/projects`` doesn't pay a
-    ``read_tail_facts``/``read_cwd`` read per already-journaled transcript
-    — only the (usually much smaller) untracked subset does. Acceptable
-    here (unlike the poll path) because every caller — `crr discover`, the
-    lazy `/api/discoverable` panel, and adopt's cwd resolution — is
-    on-demand, never the dashboard poll.
-
-    Returns ``(rows, problems)``: ``problems`` is the journal scan's
-    ``JournalScan.problems`` (corrupt/stale ``tabs/<pid>.json`` files) —
-    NOT silently dropped, because a corrupt file means its session_id never
-    entered the "journaled" exclusion set, so that already-tracked session
-    would otherwise appear as falsely "discoverable" (and adoptable into a
-    SECOND journal entry). The listing caller (`crr discover`) surfaces
-    these on stderr, mirroring `_cmd_retrack`/`_cmd_status`; a single-sid
-    caller (`_adopt`) and the web provider (which can't print) drop them —
-    same precedent as `_cmd_retrack --sid` not consulting the archive
-    scan's problems for a targeted lookup.
-    """
-    if config is None:
-        config = _load_config()
-    candidates, journaled, problems = _discoverable_candidates(store)
-    return discovery.untracked(journaled, _enrich_discoverable(candidates, config)), problems
 
 
 def _discoverable_candidates(store: JournalStore, config=None):
@@ -4251,11 +4810,10 @@ def _enrich_discoverable(candidates, config) -> list[dict]:
 def _discoverable_row(store: JournalStore, sid: str, config=None) -> dict | None:
     """One discoverable row by sid, enriching ONLY that transcript.
 
-    ``_adopt``/takeover need a single row's authoritative cwd. Going through
-    the full ``_discoverable_rows`` for that read every untracked transcript
-    on the machine (~10s here) just to use one of them — and, once the
-    dashboard paginates, would also have to be careful never to page. Filter
-    the cheap candidate list first, then enrich exactly one.
+    ``_adopt``/takeover need a single row's authoritative cwd. Enriching
+    every untracked transcript on the machine for that (~10s here) just to
+    use one of them is what the candidates/enrich split exists to avoid:
+    filter the cheap candidate list first, then enrich exactly one.
     """
     if config is None:
         config = _load_config()
@@ -4275,7 +4833,7 @@ def _adopt(store: JournalStore, sd: Path, sid: str, *, competing_note: bool = Tr
     NOT stopped any live process, so the "a second ``claude --resume`` may
     start" hazard is real and must be disclosed) and by ``_takeover`` (which
     passes ``competing_note=False`` — it just stopped the live process, so
-    that warning would be false there). The cwd resolution (``_discoverable_rows``)
+    that warning would be false there). The cwd resolution (``_discoverable_row``)
     reads transcript content and runs OUTSIDE any lock; only the final
     re-check + write happens under ``mutation_lock`` — holding the lock
     across N transcript reads would stall every other op (the revive timer
@@ -4356,6 +4914,40 @@ def _process_owner_check(config: cfg.Config, boot, probe) -> Callable[[Mapping[s
     return lambda entry: reviver.owns_a_process(entry, boot, probe, _live_tmux_sessions(config))
 
 
+def _nothing_to_take_over(
+    lead: str,
+    entries: Sequence[Mapping[str, Any]],
+    owns_process: Callable[[Mapping[str, Any]], bool],
+    config: cfg.Config,
+    boot_id: str,
+    sid: str,
+    unjournaled: str,
+) -> str:
+    """``_takeover``'s refusal when no live process is left to stop (#164).
+
+    ``unjournaled`` is the advice for a sid crr doesn't track: a plain adopt.
+    That can't work for one already journaled, so those get what actually
+    happens next instead.
+    """
+    if not entries:
+        return f"{lead}; {unjournaled}"
+    if any(owns_process(e) for e in entries):
+        return f"{lead}; crr already runs {sid[:8]} itself — nothing to take over"
+    return f"{lead}; nothing to take over — {_after_takeover(entries, config, boot_id)}"
+
+
+def _after_takeover(entries: Sequence[Mapping[str, Any]], config: cfg.Config, boot_id: str) -> str:
+    """What the next sweep does with a journaled sid nothing runs any more
+    (#164): revive it, unless it sits at the strike cap."""
+    cap = config.get("zombie_strikes")
+    if all(reviver.gives_up_next(e, cap, boot_id) for e in entries):
+        return (
+            f"it is at the revive strike limit ({cap}), so the next sweep archives "
+            "it as gave-up instead of reviving it; Reopen it now to keep it"
+        )
+    return "the watchdog revives it on its next sweep, or Reopen it now"
+
+
 def _takeover(
     store: JournalStore,
     sd: Path,
@@ -4377,7 +4969,10 @@ def _takeover(
     Ordering, each step load-bearing:
       1. Resolve the live process ONCE, up front. None -> refuse (the
          fresh-session / not-running home): no kill, no flag, no wait paid
-         for. This early resolve only confirms a target exists before the
+         for. A conversation seen running only through claude's state file
+         (#160) lands here too, with its own wording: its command line
+         names nothing, so there is no process to pick out.
+         This early resolve only confirms a target exists before the
          wait loop — it is NOT the tuple that gets killed (see step 3):
          the wait loop below can run up to ``max_wait`` seconds lock-free,
          long enough for this process to exit and its pid/ppid/pgid to be
@@ -4415,9 +5010,25 @@ def _takeover(
     """
     proc = controller.find_resume_process(sid)
     if proc is None:
-        return False, (
-            f"no live 'claude --resume {sid}' found; adopt without --takeover, "
-            "or exit it in its own terminal first"
+        if sid in controller.running_sessions().stated:
+            # (#160) Seen running, from claude's own state file, so "no live
+            # claude found" would contradict the row that offered this. But
+            # only a command line picks out a process to kill.
+            return False, (
+                f"{sid[:8]} is running, but its command line does not name the "
+                "conversation (a plain 'claude', a --continue, or an in-session "
+                "/resume), and crr only stops a process it can identify that way; "
+                "exit it in its own terminal first"
+            )
+        # A lock-free read, like ``_adopt``'s: it only picks the wording.
+        journaled = [
+            e for e in store.scan().entries
+            if (e.get("claude") or {}).get("session_id") == sid
+        ]
+        return False, _nothing_to_take_over(
+            f"no live 'claude --resume {sid}' found", journaled, owns_process,
+            config, boot_id, sid,
+            "adopt without --takeover, or exit it in its own terminal first",
         )
 
     idle_window = config.get("takeover_idle_seconds")
@@ -4458,8 +5069,9 @@ def _takeover(
         # the function.
         proc = controller.find_resume_process(sid)
         if proc is None:
-            return False, (
-                f"the live process for {sid[:8]} exited; adopt without --takeover"
+            return False, _nothing_to_take_over(
+                f"the live process for {sid[:8]} exited", entries, owns_process,
+                config, boot_id, sid, "adopt without --takeover",
             )
         flags.arm_close(proc.ppid, boot_id=boot_id)
         try:
@@ -4471,7 +5083,7 @@ def _takeover(
     sid8 = sid[:8]
     prefix = f"took over {sid8} (stopped live pid {proc.pid})"
     if already_journaled:
-        return True, f"{prefix}; the watchdog revives it once nothing else is running it"
+        return True, f"{prefix}; {_after_takeover(entries, config, boot_id)}"
     ok, msg = _adopt(store, sd, sid, competing_note=False)
     if ok:
         return True, f"{prefix}; {msg}"
@@ -4692,7 +5304,12 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     session context, so claude always knows which crr session it is and can
     answer without running a command. Silent no-op when this shell isn't
     tracked — a hook must never break session startup.
+
+    ``session-end`` is the command `crr hooks --install` registers (#170):
+    see ``_hook_session_end``.
     """
+    if args.event == "session-end":
+        return _hook_session_end()
     if args.event != "session-start":
         return 0
     try:
@@ -4708,13 +5325,247 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     return 0
 
 
+def _hook_session_end() -> int:
+    """[hooks] Claude Code's SessionEnd hook (#170): record a deliberate end.
+
+    Reads the hook's JSON on stdin and, when the reason is one the person
+    chose (``session_end.DELIBERATE_REASONS``), records that end in crr's
+    state dir, where the watchdog reads it like an ``/exit`` (#167). Every
+    other reason, and anything malformed, records nothing, so the session
+    still revives.
+
+    Always exits 0 and prints nothing on stdout: Claude Code reads a hook's
+    stdout and exit code, and crr's hook must never be the reason a session
+    ends badly. What happened goes to ``session_end_hook.log`` in the state
+    dir; a refusal also goes to stderr, which Claude Code shows only with
+    its debug logging on. It never waits: it takes no lock and starts no
+    process.
+    """
+    try:
+        sd = state_dir.state_dir()
+        config = _load_config()
+        now = time.time()
+        store = session_end.SessionEndStore(sd)
+        stdin = sys.stdin
+        if stdin is None:
+            outcome = session_end.Outcome(session_end.REFUSED, None, None, "no stdin")
+        elif stdin.isatty():
+            # Run by hand. Claude Code gives a hook a pipe.
+            outcome = session_end.Outcome(
+                session_end.REFUSED, None, None, "stdin is a terminal, not Claude Code's input")
+        else:
+            raw = stdin.buffer.read(session_end.MAX_INPUT_BYTES + 1)
+            outcome = session_end.handle(
+                raw, store, now=now,
+                # Asked only for an end that would be recorded: crr's own
+                # Kick stops claude too, and that is not the person's end.
+                restarting=lambda: session_end.restarting_sids(
+                    JournalStore(sd).scan().entries, FlagStore(sd)))
+        if outcome.kind == session_end.RECORDED:
+            store.prune(now, config.get("session_end_keep_days"))
+        session_end.log(sd, outcome, _now(),
+                        max_bytes=config.get("session_end_log_max_bytes"))
+        if outcome.kind == session_end.REFUSED:
+            print(f"crr hook session-end: refused ({outcome.detail}); nothing recorded",
+                  file=sys.stderr)
+    except Exception as exc:
+        try:
+            print(f"crr hook session-end: {type(exc).__name__}: {exc}; nothing recorded",
+                  file=sys.stderr)
+        except Exception:
+            pass
+    return 0
+
+
+def _claude_settings_path() -> Path:
+    return claude_settings.settings_path(os.environ, Path.home())
+
+
+_HOOKS_REMOVE = "remove it with: crr hooks --uninstall"
+
+
+def _session_end_hook_line() -> tuple[str, bool | None, str]:
+    """`crr doctor`'s line on the opt-in SessionEnd hook (#170): the
+    ``(label, ok, detail)`` ``_check`` takes. Read-only.
+
+    Tri-state. Not installed is ``ok``: the hook is optional. ``False`` is an
+    entry that is there but will not do its job as written. ``None`` is a
+    settings file crr could not read well enough to say.
+    """
+    label = "SessionEnd hook"
+    found = claude_settings.read(_claude_settings_path())
+    optional = "not installed (optional: crr hooks --install)"
+    if found.state == claude_settings.NO_DIR:
+        return label, True, f"{optional}; {found.detail}"
+    if found.state == claude_settings.UNUSABLE:
+        return label, None, f"unknown — {found.path}: {found.detail}"
+    try:
+        own = _resolve_service_bin(None)
+        wanted = claude_hooks.hook_command(own)
+        state = claude_hooks.status(found.data, own)
+    except ValueError as exc:            # ShapeError, or no absolute crr path
+        return label, None, f"unknown — {found.path}: {exc}"
+    if not state.installed:
+        return label, True, optional
+    runs = own if state.current else None
+    if runs is None and len(state.commands) == 1:
+        # Installed with --crr-bin, or before a deploy moved the default: a
+        # well-formed entry that names another crr is still a working one.
+        other = claude_hooks.command_bin(state.commands[0])
+        if other is not None and claude_hooks.status(found.data, other).current:
+            runs = other
+    if runs is None:
+        return label, False, (
+            f"installed in {found.path}, but not as this crr would write it "
+            f"(found: {'; '.join(state.commands)} — expected: {wanted}); "
+            "run crr hooks --install to replace it")
+    if not os.access(runs, os.X_OK):
+        return label, False, (
+            f"installed in {found.path}, but the crr it runs, {runs}, is not "
+            "there to run; run crr hooks --install to replace it")
+    if state.disabled:
+        return label, False, (
+            f"installed in {found.path}, but that file sets disableAllHooks, "
+            "so Claude Code will not run it")
+    return label, True, f"installed in {found.path} (runs {runs}); {_HOOKS_REMOVE}"
+
+
+def _cmd_hooks(args: argparse.Namespace) -> int:
+    """`crr hooks`: crr's one entry in the USER's Claude Code settings (#170).
+
+    Bare, it reports whether the SessionEnd hook is installed and prints the
+    entry ``--install`` would add; it changes nothing. ``--install`` and
+    ``--uninstall`` are the only two places crr writes
+    ``~/.claude/settings.json``, and nothing else in crr installs the hook.
+
+    The file is the user's. It is rewritten only when it is strict JSON
+    holding one object with ``hooks`` laid out as Claude Code documents;
+    every other key and every other hook is carried over; a backup of the
+    file as it was is kept beside it the first time; and the entry is
+    printed before anything is written (``crr.core.claude_hooks`` decides
+    the change, ``crr.adapters.claude_settings`` does the I/O).
+    """
+    if args.install and args.uninstall:
+        print("crr hooks: --install and --uninstall are mutually exclusive", file=sys.stderr)
+        return 2
+    found = claude_settings.read(_claude_settings_path())
+    path = found.path
+
+    def refuse(why: str) -> int:
+        print(f"crr hooks: not changing {path}: {why}; nothing was written", file=sys.stderr)
+        return 1
+
+    if args.uninstall:
+        if found.state in (claude_settings.NO_DIR, claude_settings.MISSING):
+            print(f"crr hooks: {path} does not exist; nothing to remove")
+            return 0
+        if found.state == claude_settings.UNUSABLE:
+            return refuse(found.detail)
+        try:
+            theirs = claude_hooks.owned_commands(found.data)
+            new, removed = claude_hooks.uninstall(found.data)
+        except claude_hooks.ShapeError as exc:
+            return refuse(str(exc))
+        if not removed:
+            print(f"crr hooks: no crr hook in {path}; nothing to remove, nothing changed")
+            return 0
+        print(f"crr hooks: removing from {path}, under \"hooks\" -> \"{claude_hooks.EVENT}\":")
+        for command in theirs:
+            print(f"  {command}")
+        try:
+            backup = claude_settings.write(found, new)
+        except claude_settings.SettingsError as exc:
+            print(f"crr hooks: {exc}; nothing was written", file=sys.stderr)
+            return 1
+        print(f"removed {removed} crr hook entr{'y' if removed == 1 else 'ies'}; "
+              "everything else in the file is as it was")
+        _say_backup(path, backup)
+        return 0
+
+    try:
+        crr_bin = _resolve_service_bin(args.crr_bin)
+        group = claude_hooks.hook_group(crr_bin)
+    except ValueError:
+        crr_bin, group = None, None
+    entry = json.dumps(group, indent=2) if group is not None else ""
+
+    if not args.install:
+        _check(*_session_end_hook_line())
+        print(f"  settings file: {path}")
+        if group is None:
+            print("  crr could not work out its own absolute path; "
+                  "pass --crr-bin /absolute/path/to/crr to --install")
+            return 0
+        print(f"`crr hooks --install` adds this under \"hooks\" -> \"{claude_hooks.EVENT}\" "
+              "(or replaces crr's own entry with it), and changes nothing else:")
+        print(entry)
+        print("It runs when a Claude Code session ends. crr then records an end that "
+              "Claude Code reports as prompt_input_exit (\"User exited while prompt "
+              "input was visible\") so the watchdog does not revive it; every other "
+              "end still revives.")
+        return 0
+
+    if group is None:
+        print("crr hooks: could not work out crr's own absolute path; "
+              "pass --crr-bin /absolute/path/to/crr", file=sys.stderr)
+        return 2
+    if found.state == claude_settings.NO_DIR:
+        print(f"crr hooks: {found.detail} — Claude Code has not been set up for this "
+              "user (or CLAUDE_CONFIG_DIR points somewhere else); nothing was written",
+              file=sys.stderr)
+        return 1
+    if found.state == claude_settings.UNUSABLE:
+        return refuse(found.detail)
+    try:
+        before = claude_hooks.status(found.data, crr_bin)
+        new, changed = claude_hooks.install(found.data, crr_bin)
+    except claude_hooks.ShapeError as exc:
+        return refuse(str(exc))
+    if not changed:
+        print(f"crr hooks: already installed in {path}; nothing changed")
+        if before.disabled:
+            print("  note: that file sets disableAllHooks, so Claude Code will not run it")
+        return 0
+    creating = found.state == claude_settings.MISSING
+    print(f"crr hooks: {'creating' if creating else 'adding to'} {path}, "
+          f"under \"hooks\" -> \"{claude_hooks.EVENT}\":")
+    print(entry)
+    for command in before.commands:
+        print(f"replacing crr's own earlier entry: {command}")
+    try:
+        backup = claude_settings.write(found, new)
+    except claude_settings.SettingsError as exc:
+        print(f"crr hooks: {exc}; nothing was written", file=sys.stderr)
+        return 1
+    print(f"created {path}" if creating else
+          "installed; everything else in the file is as it was")
+    _say_backup(path, backup)
+    if before.disabled:
+        print("note: that file sets disableAllHooks, so Claude Code will not run it")
+    print("Claude Code normally picks the change up in sessions that are already "
+          f"running. To take it out again, {_HOOKS_REMOVE}")
+    return 0
+
+
+def _say_backup(path: Path, made: Path | None) -> None:
+    """Where the owner's copy of the settings file is, after a write."""
+    kept = path.with_name(path.name + claude_settings.BACKUP_SUFFIX)
+    if made is not None:
+        print(f"the file as it was before crr first changed it is kept at {made}")
+    elif os.path.lexists(kept):
+        print(f"the file as it was before crr first changed it is still at {kept}")
+
+
 def _cmd_rescued(_args: argparse.Namespace) -> int:
     """List conversations the reviver restored into a live tmux session that
     you have not opened in a tab yet — parked-and-unattached (Phase-3
     restore-prompt UX; see crr.core.rescue)."""
     config = _load_config()
     try:
-        boot = boot_identity.detect()
+        # Called for its refusal only: the listing below never reads the boot
+        # id, but a platform with no boot-identity adapter is one crr cannot
+        # rescue on, and that must be said rather than "no rescued sessions".
+        boot_identity.detect()
     except NotImplementedError as exc:
         print(f"crr rescued: {exc}", file=sys.stderr)
         return 2
@@ -4762,6 +5613,11 @@ def _cmd_rescue_check(args: argparse.Namespace) -> int:
     empty line (Enter) defaults to yes. Headless (no tab spawner) degrades
     to a one-line notice instead of a prompt.
 
+    With tmux not installed there is nothing to restore and nothing to
+    offer. Then, at every interactive shell start, one line says how many
+    pre-reboot conversations wait in the archive and cannot be revived, and
+    names the command that lists them (#100; `rescue.stranded_notice`).
+
     Once-per-boot is enforced by `rescue.claim_prompt` — an atomic
     O_CREAT|O_EXCL marker claim taken AFTER candidates are found but
     BEFORE either visible outcome (the [Y/n] prompt or the headless
@@ -4803,11 +5659,23 @@ def _rescue_check(_args: argparse.Namespace) -> int:
         return 0
 
     tmux_spawner = _real_tmux(config)
+    if not tmux_spawner.available():
+        # #100's remaining gap: with no tmux nothing below can act (no
+        # revive pass, no live session to offer), and a pre-reboot session
+        # archived as superseded-on-register is on no card and in no
+        # `crr status`. Say so, on stdout (the shims drop stderr), at every
+        # shell start while it stays true: the restore prompt's per-boot
+        # marker is not claimed, because nothing was restored. One archive
+        # scan is the whole cost; the journal and `ps` are not read.
+        waiting = rescue.awaiting_revival(ArchiveStore(sd).scan().records, boot_id)
+        if waiting:
+            print(rescue.stranded_notice(len(waiting)))
+        return 0
     # #100: run a revive pass before scanning for rescued sessions so that
     # archived entries (superseded-on-register after reboot PID reuse) get
     # tmux sessions even when the watchdog has not run yet. Gated by a
     # dedicated per-boot marker so the sweep runs once, not every shell.
-    if tmux_spawner.available() and not rescue.already_revived(sd, boot_id):
+    if not rescue.already_revived(sd, boot_id):
         probe = process_probe.PsProcessProbe(config.get("interop_timeout_seconds"))
         store = JournalStore(sd)
         archive = ArchiveStore(sd)
@@ -4830,11 +5698,11 @@ def _rescue_check(_args: argparse.Namespace) -> int:
                 attached=tmux_spawner.attached_sessions(),
                 running_sids=process_probe.PsProcessController(
                     config.get("interop_timeout_seconds")).resume_session_ids(),
-                exits=transcript_source.RealExitLog(),
+                exits=_exit_log(sd),
             )
         rescue.mark_revived(sd, boot_id)
-    live = tmux_spawner.list_sessions() if tmux_spawner.available() else set()
-    attached = tmux_spawner.attached_sessions() if tmux_spawner.available() else set()
+    live = tmux_spawner.list_sessions()
+    attached = tmux_spawner.attached_sessions()
     if live is None or attached is None:
         # F16 tri-state: never prompt on an unconfirmed tmux state. Same
         # stderr note as `crr rescued`; the interactive shims redirect this
@@ -4922,6 +5790,108 @@ def _rescue_check(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _folder_trust() -> claude_trust.ClaudeFolderTrust:
+    """Claude Code's folder-trust record for this user (read-only)."""
+    return claude_trust.ClaudeFolderTrust(claude_trust.default_path(Path.home()))
+
+
+def _new_session_dirs(config: cfg.Config, store: JournalStore, archive: ArchiveStore,
+                      path: str, show_hidden: bool, *, sd: Path, tmux_spawner,
+                      login_on: bool, clone_state: str) -> dict:
+    """The ``/api/dirs`` body: one directory's subfolders, plus what the
+    picker offers around them (the recent folders conversations ran in, the
+    pinned folders, the limits, and whether a first prompt would be
+    accepted). Raises ``new_session.PathError`` for a path the picker
+    cannot show (the web layer turns it into its status).
+    """
+    browser = dir_browser.OsDirectoryBrowser()
+    entries = store.scan().entries
+    suggested = new_session.suggested_dirs(
+        entries, archive.scan().records,
+        cap=config.get("new_session_suggest_cap"),
+        # A folder that has since gone would only 404 on tap.
+        keep=lambda folder: folder.startswith("/") and browser.is_dir(folder) is True,
+    )
+    pinned, pinned_degraded = pins.listing(pins.PinStore(sd), browser)
+    # None when tmux could not say: the picker shows "unknown", never 0.
+    live = tmux_spawner.list_sessions()
+    limits = {
+        "prompt_max_bytes": config.get("new_session_prompt_max_bytes"),
+        "max_live": config.get("new_session_max_live"),
+        "live": None if live is None else new_session.live_new_sessions(entries, live),
+    }
+    return new_session.browse(
+        browser, path, home=str(Path.home()), show_hidden=show_hidden,
+        cap=config.get("new_session_dir_cap"), trust=_folder_trust(),
+        suggested=suggested, pinned=pinned, pinned_degraded=pinned_degraded,
+        limits=limits, prompt="available" if login_on else "login-required",
+        clone=clone_state,
+    )
+
+
+def _clone_state(config: cfg.Config, login_on: bool) -> str:
+    """Whether the picker may offer Clone, and if not, the first thing in
+    the way (a ``contracts.DIRS_CLONE_STATES`` member). "no-git" comes
+    before "login-required": logging in would not make it work."""
+    if not config.get("new_session_clone"):
+        return "off"
+    if not git_clone.SubprocessGitCloner().available():
+        return "no-git"
+    return "available" if login_on else "login-required"
+
+
+def _start_new_session(config: cfg.Config, sd: Path, cwd: str, *, boot,
+                       tmux_spawner, prompt: str | None = None) -> new_session.StartResult:
+    """Start a fresh claude in ``cwd`` — the one implementation behind the
+    dashboard's New session and ``crr new``. ``prompt`` is claude's first
+    message; it is validated in ``new_session.start`` and kept nowhere.
+
+    Two short critical sections with the settle wait between them, never
+    one lock held across the sleep: the spawn and its journal write are
+    atomic against the revive timer, and so is the later withdrawal of a
+    session that exited at once, but the wait itself blocks nothing.
+    """
+    store = JournalStore(sd)
+    with mutation_lock(sd):
+        res = new_session.start(
+            store, tmux_spawner, boot, dir_browser.OsDirectoryBrowser(),
+            cwd=cwd, sid=str(uuid.uuid4()), now=_now(), shell=host.login_shell(),
+            remote_control=config.get("remote_control"),
+            prompt=prompt,
+            prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
+            max_live=config.get("new_session_max_live"),
+            crr_bin=_resolve_service_bin(None), trust=_folder_trust(),
+        )
+    settle = config.get("new_session_settle_seconds")
+    if res.ok and settle > 0:
+        time.sleep(settle)
+        with mutation_lock(sd):
+            res = new_session.confirm_started(store, tmux_spawner, res)
+    return res
+
+
+def _cmd_new(args: argparse.Namespace) -> int:
+    """``crr new [DIR]``: the CLI twin of the dashboard's New session."""
+    try:
+        boot = boot_identity.detect()
+    except NotImplementedError as exc:
+        print(f"crr new: {exc}", file=sys.stderr)
+        return 2
+    config = _load_config()
+    tmux_spawner = _real_tmux(config)
+    if not tmux_spawner.available():
+        print("crr new: tmux is required to start a session but was not found",
+              file=sys.stderr)
+        return 2
+    # A relative DIR means "relative to where I am", which only the CLI can
+    # know; the web surface accepts absolute paths only.
+    cwd = os.path.abspath(args.dir) if args.dir else os.getcwd()
+    res = _start_new_session(config, state_dir.state_dir(), cwd, boot=boot,
+                             tmux_spawner=tmux_spawner, prompt=args.prompt)
+    print(res.message, file=sys.stdout if res.ok else sys.stderr)
+    return 0 if res.ok else 2
+
+
 def make_web_handler(
     sessions_provider: Callable[[], dict],
     allowed_hosts: set[str] | Callable[[], set[str]],
@@ -4944,6 +5914,16 @@ def make_web_handler(
     tunnel_provider_fn: Callable[[], dict] | None = None,
     tunnel_writer: Callable[[object], dict] | None = None,
     tunnel_action_provider: Callable[[str], dict] | None = None,
+    dirs_provider: Callable[[str, bool], dict] | None = None,
+    new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
+    mkdir_provider: Callable[[str, str], tuple[bool, str, str | None]] | None = None,
+    pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
+    clone_provider: Callable[[str, str, str | None], tuple[bool, str, str | None]] | None = None,
+    pane_provider: Callable[[int], dict] | None = None,
+    pane_input_provider: (
+        Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
+    ) = None,
+    chat_provider: Callable[[int, str | None, str | None], dict] | None = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode_fn: Callable[[], bool] | None = None,
@@ -4964,6 +5944,8 @@ def make_web_handler(
     longpress_ms: int | None = None,
     longpress_move_px: int | None = None,
     git_short: str = "",
+    session_view_poll_seconds: int | None = None,
+    session_view: bool | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Build an http.server handler bound to the given dependencies.
 
@@ -5019,6 +6001,14 @@ def make_web_handler(
                 tunnel_provider_fn=tunnel_provider_fn,
                 tunnel_writer=tunnel_writer,
                 tunnel_action_provider=tunnel_action_provider,
+                dirs_provider=dirs_provider,
+                new_session_provider=new_session_provider,
+                pane_provider=pane_provider,
+                pane_input_provider=pane_input_provider,
+                chat_provider=chat_provider,
+                mkdir_provider=mkdir_provider,
+                pins_provider=pins_provider,
+                clone_provider=clone_provider,
                 auth_enabled=auth_enabled and auth_check is not None,
                 auth_check=auth_check,
                 # web.handle_request's gate checks auth_enabled first (elif
@@ -5045,6 +6035,8 @@ def make_web_handler(
                 longpress_ms=longpress_ms,
                 longpress_move_px=longpress_move_px,
                 git_short=git_short,
+                session_view_poll_seconds=session_view_poll_seconds,
+                session_view=session_view,
             )
             self.send_response(resp.status)
             for key, value in resp.headers.items():
@@ -5108,6 +6100,7 @@ def _diagnostics_params(source, config: cfg.Config) -> dict:
             "event_cap": config.get("diagnose_event_cap"),
             "line_cap": config.get("diagnose_line_cap"),
             "scan_cap": config.get("diagnose_scan_cap"),
+            "window_minutes": config.get("diagnose_window_minutes"),
             "timeout_seconds": config.get("interop_timeout_seconds"),
         }
     # No implicit fallthrough: a future source falling through to
@@ -5187,8 +6180,15 @@ def _cmd_gc(_args: argparse.Namespace) -> int:
             if classifier.is_stale_shell(entry, current_boot):
                 store.remove(entry["pid"])
                 stale_pids.append(entry["pid"])
+    # (#170) Deliberate ends the SessionEnd hook recorded. The hook drops old
+    # ones itself each time it records; this is for a host where it has since
+    # been uninstalled.
+    keep_days = config.get("session_end_keep_days")
+    ends_removed = session_end.SessionEndStore(sd).prune(time.time(), keep_days)
     for name, reason in scan.problems:
         print(f"crr gc: skipped unreadable archive file {name}: {reason}", file=sys.stderr)
+    if ends_removed:
+        print(f"gc: removed {ends_removed} recorded session end(s) older than {keep_days} days")
     print(f"gc: removed {len(stale_pids)} stale shell entr{'y' if len(stale_pids) == 1 else 'ies'} "
           "(no conversation, from an earlier boot)")
     print(f"gc: removed {len(removed_sid8s)} archive record(s) older than {retention} days, "
@@ -5370,6 +6370,40 @@ def _write_session_autokick_locked(sd: Path, sid: str, value: bool) -> None:
         settings.SettingsStore(sd).write_session_autokick(sid, value)
 
 
+_LOGIN_NEEDED = ("new session: {what} needs the dashboard login. Turn it on in "
+                 "Settings (set a passphrase) and log in")
+
+
+def _login_enabled_with_passphrase(auth_store: dashboard_auth.DashboardAuthStore) -> bool:
+    """Is the dashboard login ENABLED: a passphrase is set AND login is on?
+
+    The one answer to that question for features that need a logged-in
+    user (a first prompt, cloning). True in exactly one of the store's
+    states:
+
+        fresh install / setup pending   -> False  (nothing decided yet)
+        setup dismissed ("continue without login") -> False
+        enabled, passphrase set         -> True
+        disabled again                  -> False  (disable clears the passphrase)
+        corrupt or unreadable store     -> False  (the gate is shut and
+                                           nobody can log in at all)
+        "enabled" flag with no passphrase, salt or signing secret behind it
+                                        -> False  (a hand-edited file; the
+                                           flag alone is not a login)
+
+    This is about the STORE. Whether a particular request is logged in is
+    ``web.handle_request``'s ``authenticated``, decided where that request's
+    cookie is checked; the routes use that, and use this for what to offer
+    and as a second check.
+
+    Not ``_dashboard_login_on`` (`crr service status`), which answers "does
+    a browser meet a login page?" and so counts a corrupt store as on.
+    """
+    # One reading for every login-only feature (typing into a session uses
+    # it too): the store's own strict answer.
+    return auth_store.passphrase_login_active()
+
+
 def _cmd_web(args: argparse.Namespace) -> int:
     config = _load_config()
     try:
@@ -5540,6 +6574,12 @@ def _cmd_web(args: argparse.Namespace) -> int:
             "bootstrap_dismissed": auth_store.bootstrap_dismissed(),
         }
 
+    # The port THIS process serves on (bound at the end of this function).
+    # The tunnel controls below start, judge and advertise the tunnel against
+    # it, not against `dashboard_port` in settings, which a unit that still
+    # passes the old `--port` does not follow (#182).
+    serving_port = args.port if args.port is not None else config.get("dashboard_port")
+
     def qr_svg_provider() -> str | None:
         # Lazy (real subprocess probes) — only runs when "Add a device"
         # is opened. Follows the ACTIVE tunnel provider (spec 2026-09-02).
@@ -5547,7 +6587,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
             sel = _tunnel_selection(config, sd)
         except ValueError:
             return None
-        provider = _tunnel_provider(config, sel)
+        provider = _tunnel_provider(config, sel, dashboard_port=serving_port)
         url = provider.advertise_url() if provider is not None else None
         return qr.to_svg(url) if url else None
 
@@ -5573,6 +6613,13 @@ def _cmd_web(args: argparse.Namespace) -> int:
     _reauth_lock = threading.Lock()
     _reauth_active = False
     _reauth_url: str | None = None
+    # (#94) When the flow last saw activity: its start, or a submitted
+    # code. None while no reauth is active. See `_reauth_abandoned`.
+    _reauth_last_activity: float | None = None
+    # (#94) The last flow was closed by the timeout. Served as
+    # `auth_reauth_state` so a modal still showing that flow's link learns
+    # it is gone; cleared by a new flow or a login that succeeds.
+    _reauth_timed_out = False
     _prev_auth_state = "unknown"
 
     def reauth_provider() -> tuple[bool, str, bool]:
@@ -5586,12 +6633,20 @@ def _cmd_web(args: argparse.Namespace) -> int:
         socket open for however long ``claude auth login`` takes to print
         its URL.
         """
-        nonlocal _reauth_active, _reauth_url
+        nonlocal _reauth_active, _reauth_url, _reauth_last_activity, _reauth_timed_out
         with _reauth_lock:
-            if _reauth_active:
+            if _reauth_active and not _reauth_abandoned():
                 return (False, "Reauth already in progress", False)
+            # Start from nothing. This closes an abandoned flow that no poll
+            # got to first (#94), and a crr-reauth pane left by an earlier
+            # `crr web` that was restarted mid-reauth: that process's flag
+            # died with it, its tmux session did not, and `tmux new-session`
+            # refuses a duplicate name — so every later Reauth failed with
+            # "is tmux installed?" until the session was killed by hand.
+            _cleanup_reauth()
             _reauth_active = True
-            _reauth_url = None
+            _reauth_timed_out = False
+            _reauth_last_activity = time.time()
         try:
             tmux_spawner.new_detached_session(
                 _REAUTH_SESSION, str(Path.home()), ["claude", "auth", "login"],
@@ -5599,8 +6654,22 @@ def _cmd_web(args: argparse.Namespace) -> int:
         except Exception:
             with _reauth_lock:
                 _reauth_active = False
+                _reauth_last_activity = None
             return (False, "Failed to start reauth — is tmux installed?", False)
         return (True, "Reauth started — URL will appear on next poll", False)
+
+    def _reauth_abandoned() -> bool:
+        """True when the active reauth has seen no activity for longer than
+        ``reauth_timeout_seconds`` (#94). Call with ``_reauth_lock`` held.
+
+        False when the timeout is off (0), and when the clock reads earlier
+        than the last activity (it was stepped back): an age crr cannot
+        measure is not an expiry.
+        """
+        timeout = config.get("reauth_timeout_seconds")
+        if timeout <= 0 or _reauth_last_activity is None:
+            return False
+        return time.time() - _reauth_last_activity > timeout
 
     def _poll_reauth_url_once() -> str | None:
         """One non-blocking capture-pane attempt against the reauth pane.
@@ -5625,8 +6694,16 @@ def _cmd_web(args: argparse.Namespace) -> int:
         ``auth_state`` to ``"valid"`` and fires ``_post_reauth_recovery``
         — happens on a LATER ``provider()`` poll, never here.
         """
-        if not _reauth_active:
-            return (False, "No reauth in progress", False)
+        nonlocal _reauth_last_activity
+        with _reauth_lock:
+            if not _reauth_active:
+                if _reauth_timed_out:
+                    return (False, "That sign-in timed out and was closed — "
+                                   "press Reauth for a new link", False)
+                return (False, "No reauth in progress", False)
+            # Someone is working on it: the abandonment clock starts over,
+            # so a code pasted late is not cut off mid-exchange (#94).
+            _reauth_last_activity = time.time()
         tmux_spawner.send_keys(_REAUTH_SESSION, code)
         return (True, "Code submitted — watching for credential refresh", False)
 
@@ -5634,21 +6711,22 @@ def _cmd_web(args: argparse.Namespace) -> int:
         """Idempotent: tear down the reauth pane and clear in-process
         state.
 
-        Called with ``_reauth_lock`` held by ``provider()``'s transition
-        check (below), except ``reauth_provider``'s own failure path, which
-        is lock-free but runs before anyone else could have observed
-        ``_reauth_active`` as True.
+        Called with ``_reauth_lock`` held: by ``provider()``'s transition
+        and timeout checks (below), and by ``reauth_provider`` before it
+        starts a new flow. The kill fails when there is no such session,
+        which is the usual case for that last caller.
         """
-        nonlocal _reauth_active, _reauth_url
+        nonlocal _reauth_active, _reauth_url, _reauth_last_activity
         try:
             tmux_spawner.kill_session(_REAUTH_SESSION)
         except Exception:
             pass
         _reauth_active = False
         _reauth_url = None
+        _reauth_last_activity = None
 
     def provider() -> dict:
-        nonlocal _prev_auth_state, _reauth_url
+        nonlocal _prev_auth_state, _reauth_url, _reauth_timed_out
         now = _now()
         if _guessed_upgradable(store, now):
             with mutation_lock(sd):
@@ -5680,13 +6758,34 @@ def _cmd_web(args: argparse.Namespace) -> int:
                     and auth_state_value in ("valid", "expiring")):
                 recovery_needed = True
                 _cleanup_reauth()
+                _reauth_timed_out = False
+            elif _reauth_active and _reauth_abandoned():
+                # (#94) Checked after the success transition on purpose: a
+                # login that finished while nobody was polling is a login,
+                # not an abandoned flow.
+                print("crr web: reauth abandoned — no activity for more than "
+                      f"{config.get('reauth_timeout_seconds')}s "
+                      "(reauth_timeout_seconds); closed its tmux session, "
+                      "a new reauth can be started from the dashboard",
+                      file=sys.stderr)
+                _cleanup_reauth()
+                _reauth_timed_out = True
             _prev_auth_state = auth_state_value
+            # Read together under the lock: a URL is only ever served beside
+            # "active" (the contract refuses any other pairing).
+            reauth_state_value = ("active" if _reauth_active
+                                  else "timed_out" if _reauth_timed_out else "none")
+            reauth_url_value = _reauth_url if _reauth_active else None
         if recovery_needed:
             _post_reauth_recovery(store, archive, boot, probe, controller, flags,
                                    config, sd, tmux_spawner)
 
         _owners = probe.claude_pids(
             [e["pid"] for e in entries if e.get("claude") is not None])
+        _running = controller.running_sessions()
+        # One scan of Claude Code's state files per poll, for both the
+        # reachability badge and the version row.
+        read_states = _read_once(lambda: session_state.read_all())
         payload = status.assemble_sessions(
             entries,
             boot,
@@ -5699,8 +6798,13 @@ def _cmd_web(args: argparse.Namespace) -> int:
             # Likewise re-asked each poll, and likewise ONE probe pair for
             # the whole page rather than one per card (see its docstring).
             reachability_by_sid=_reachability_by_sid(
-                entries, probe, config, owners=_owners),
-            running_sids=controller.resume_session_ids(),
+                entries, probe, config, owners=_owners,
+                read_session_state=read_states),
+            claude_versions=_claude_versions(entries, _owners, read_states()),
+            # (#160) As in `_cmd_status`: running is either source, stoppable
+            # is what Take over can find.
+            running_sids=set(_running.sids),
+            stoppable_sids=set(_running.named),
             claude_owners=_owners,
             context_tight_fraction=config.get("context_tight_fraction"),
             context_compact_fraction=config.get("context_compact_fraction"),
@@ -5710,8 +6814,10 @@ def _cmd_web(args: argparse.Namespace) -> int:
             autokick_session_overrides=settings_store.read_session_overrides(),
             auth_state=auth_state_value,
             auth_expires_in_seconds=auth_expires_in_seconds,
-            auth_reauth_url=_reauth_url,
+            auth_reauth_url=reauth_url_value,
             auth_source=auth_source_value,
+            auth_reauth_state=reauth_state_value,
+            keep_awake=_keep_awake_view(sd, config, entries, _owners),
         )
         contracts.validate_sessions_payload(payload)
         return payload
@@ -5812,7 +6918,9 @@ def _cmd_web(args: argparse.Namespace) -> int:
         # ALREADY running? Plain Adopt on a live one tracks a conversation crr
         # can't manage until it stops, and Reopen would start a second claude
         # on the same transcript — the row is tagged so the user takes over
-        # instead. Degrades to no tags if the probe is inconclusive.
+        # instead. Degrades to no tags if the probe is inconclusive. (#160) A
+        # plain `claude` is tagged too; Take over refuses that one and says
+        # to exit it in its own terminal.
         live = controller.resume_session_ids()
         for row in page["rows"]:
             row["sid8"] = row["session_id"][:8]
@@ -5906,7 +7014,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         return settings_provider()
 
     def tunnel_settings_provider() -> dict:
-        payload = _tunnel_payload(config, sd)
+        payload = _tunnel_payload(config, sd, serving_port)
         contracts.validate_tunnel_payload(payload)  # validate our own output
         return payload
 
@@ -5926,7 +7034,152 @@ def _cmd_web(args: argparse.Namespace) -> int:
         # Explicit up/down from the dashboard's Settings modal — see
         # _tunnel_action's docstring for why a refusal is ok=False, never
         # an exception/4xx.
-        return _tunnel_action(config, sd, action)
+        return _tunnel_action(config, sd, action, serving_port)
+
+    def dirs_provider(path: str, show_hidden: bool) -> dict:
+        # Lazy (only while the folder picker is open): one directory read,
+        # plus the journal and archive for the "recent folders" row.
+        login_on = _login_enabled_with_passphrase(auth_store)
+        return _new_session_dirs(
+            config, store, archive, path, show_hidden, sd=sd,
+            tmux_spawner=tmux_spawner, login_on=login_on,
+            clone_state=_clone_state(config, login_on))
+
+    def new_session_provider(cwd: str, prompt: str | None = None) -> tuple[bool, str, bool]:
+        # `_start_new_session` takes its own mutation_lock, twice, and sleeps
+        # between them — do NOT wrap it (the settle wait must not stall the
+        # revive timer or another handler thread).
+        # `prompt` arrives here only from a request the dashboard login
+        # accepted (web.handle_request's `authenticated`); it is not logged.
+        # Checked again against the store, so no path into this closure
+        # can hand claude a prompt while there is no passphrase.
+        if prompt is not None and not _login_enabled_with_passphrase(auth_store):
+            return False, _LOGIN_NEEDED.format(what="a first prompt"), False
+        res = _start_new_session(config, sd, cwd, boot=boot, tmux_spawner=tmux_spawner,
+                                 prompt=prompt)
+        return res.ok, res.message, res.degraded
+
+    def mkdir_provider(parent: str, name: str) -> tuple[bool, str, str | None]:
+        # The picker's "New folder": exactly one directory, inside a folder
+        # that exists, never over anything (new_session.make_folder).
+        res = new_session.make_folder(
+            dir_browser.OsDirectoryBrowser(), dir_maker.OsDirectoryMaker(),
+            parent=parent, name=name)
+        return res.ok, res.message, res.path
+
+    # One clone at a time. A clone holds a request open for up to
+    # new_session_clone_timeout_seconds and fills the disk while it runs, so
+    # a second one is refused at once, not queued behind the first.
+    clone_slot = threading.Lock()
+
+    def clone_provider(parent: str, url: str, name: str | None) -> tuple[bool, str, str | None]:
+        # The picker's "Clone": `git clone` of an allowlisted remote address
+        # into one new folder (crr.core.clone owns every rule; nothing here
+        # touches the address). The route has already required a logged-in
+        # request; the store is checked again so nothing can clone while
+        # there is no passphrase.
+        if not _login_enabled_with_passphrase(auth_store):
+            return False, _LOGIN_NEEDED.format(what="cloning a repository"), None
+        if not clone_slot.acquire(blocking=False):
+            return False, "clone: another clone is still running; wait for it to finish", None
+        try:
+            res = clone_mod.clone(
+                dir_browser.OsDirectoryBrowser(), git_clone.SubprocessGitCloner(),
+                parent=parent, url=url, name=name,
+                timeout_seconds=config.get("new_session_clone_timeout_seconds"),
+                error_chars=config.get("new_session_clone_error_chars"))
+        finally:
+            clone_slot.release()
+        return res.ok, res.message, res.path
+
+    # One writer at a time: pin and unpin each read the list and write it
+    # back. Only this process writes the file, so a thread lock is enough.
+    pins_lock = threading.Lock()
+
+    def pins_provider(op: str, path: str) -> tuple[bool, str, bool]:
+        pin_store = pins.PinStore(sd)
+        with pins_lock:
+            if op == "pin":
+                res = pins.pin(pin_store, dir_browser.OsDirectoryBrowser(), path,
+                               cap=config.get("new_session_pin_cap"))
+            else:
+                res = pins.unpin(pin_store, path)
+        return res.ok, res.message, False
+
+    # `new_session = false` removes EVERY picker endpoint: with no provider
+    # the listing is a 404 and each POST a 503, so the dashboard can neither
+    # read directory names, nor start anything new, nor create a folder, nor
+    # change the pins, nor clone. `new_session_clone = false` removes the
+    # clone endpoint alone.
+    new_session_on = config.get("new_session")
+
+    # --- Terminal and Chat views (crr.core.pane, crr.core.chat) -------------
+    # Lazy endpoints, never on the sessions poll. No mutation_lock: they read
+    # the journal and tmux, and typing changes nothing crr stores.
+    def _session_input_flags() -> dict:
+        # Re-read per request, like auth_enabled_fn: enabling or disabling
+        # the login takes effect on the very next call. `login_enabled` is
+        # the strict reading (passphrase_login_active): undecided, opted
+        # out and corrupt are all False.
+        return {
+            "input_enabled": config.get("session_input"),
+            "login_enabled": _login_enabled_with_passphrase(auth_store),
+            "input_max_chars": config.get("session_input_max_chars"),
+        }
+
+    def pane_provider(pid: int) -> dict:
+        return pane.read(
+            store, tmux_spawner, pid,
+            scrollback_lines=config.get("session_pane_scrollback_lines"),
+            max_chars=config.get("session_pane_max_chars"),
+            **_session_input_flags(),
+        )
+
+    chat_source = transcript_source.RealChatSource()
+
+    def chat_provider(pid: int, after: str | None, before: str | None) -> dict:
+        # The transcript read is the journaled session id's file under
+        # ~/.claude/projects (the same lookup as the last-prompt read);
+        # `after` / `before` only ever pick an offset inside that file.
+        return chat.page(
+            store, chat_source, tmux_spawner, pid, after=after, before=before,
+            limit=config.get("session_chat_page_messages"),
+            message_cap=config.get("session_chat_message_max_chars"),
+            tool_cap=config.get("session_chat_tool_summary_chars"),
+            **_session_input_flags(),
+        )
+
+    # One input at a time, so a "text then Enter" from one request is never
+    # interleaved with another request's keys. In-process only, and held
+    # across the pause between the text and the key; it guards no file, so
+    # it is not mutation_lock and never stalls the revive timer.
+    _pane_input_lock = threading.Lock()
+
+    def _session_input_log(line: str) -> None:
+        # The service log (stderr -> journald / the launchd log). pane.send
+        # builds the line: time, pid, sid8, the text's LENGTH or the key's
+        # name. Never the text.
+        print(f"crr web: {line}", file=sys.stderr, flush=True)
+
+    def pane_input_provider(pid: int, text: str | None, key: str | None,
+                            sid: str | None) -> tuple[bool, str]:
+        # web.handle_request has already required an authenticated request
+        # on a dashboard whose login is enabled. pane.send checks the login
+        # store again (`login_enabled` below is re-read now), then the
+        # config switch, the text, the key and the target, before it types.
+        with _pane_input_lock:
+            res = pane.send(
+                store, tmux_spawner, pid, text=text, key=key, expect_sid=sid,
+                key_delay_seconds=config.get("session_input_key_delay_seconds"),
+                sleep=time.sleep, log=_session_input_log, now=_now(),
+                **_session_input_flags(),
+            )
+        return res.ok, res.message
+
+    # `session_view = false` removes the whole surface: with no provider the
+    # reads are a 404 and the input a 503. Typing is not offered into a
+    # session the dashboard may not show.
+    session_view_on = config.get("session_view")
 
     def recall_provider(query: str, sid: str | None) -> dict:
         # Lazy GET (never the poll path): print-only transcript search, the
@@ -5982,6 +7235,15 @@ def _cmd_web(args: argparse.Namespace) -> int:
         tunnel_provider_fn=tunnel_settings_provider,
         tunnel_writer=tunnel_settings_writer,
         tunnel_action_provider=tunnel_action_provider,
+        dirs_provider=dirs_provider if new_session_on else None,
+        new_session_provider=new_session_provider if new_session_on else None,
+        pane_provider=pane_provider if session_view_on else None,
+        pane_input_provider=pane_input_provider if session_view_on else None,
+        chat_provider=chat_provider if session_view_on else None,
+        mkdir_provider=mkdir_provider if new_session_on else None,
+        pins_provider=pins_provider if new_session_on else None,
+        clone_provider=(clone_provider
+                        if new_session_on and config.get("new_session_clone") else None),
         # Fail-closed on a corrupt store (spec 2026-08-26 revision): the
         # gate must activate even though `login_enabled()` itself stays
         # False on corrupt (see dashboard_auth.DashboardAuthStore._read).
@@ -6015,6 +7277,8 @@ def _cmd_web(args: argparse.Namespace) -> int:
         longpress_ms=config.get("longpress_ms"),
         longpress_move_px=config.get("longpress_move_px"),
         git_short=_git_short(),
+        session_view_poll_seconds=config.get("session_view_poll_seconds"),
+        session_view=session_view_on,
     )
 
     # Snapshot the page template NOW ([lesson: template/code skew]) — a lazy
@@ -6022,7 +7286,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
     # skews the served page against this process's loaded code.
     web.load_page()
 
-    port = args.port if args.port is not None else config.get("dashboard_port")
+    port = serving_port
     # Bind loopback ONLY; the tailnet (or a user proxy) is the auth boundary.
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     print(f"crr web: serving on http://127.0.0.1:{port}/ (loopback only)")
@@ -6234,6 +7498,12 @@ def _cmd_launchd(args: argparse.Namespace) -> int:
 # hold running is the "succeeds loudly, protects nothing" defect wearing
 # an installer's clothes. An honest stated gap beats a half-working
 # installer, so the gap is stated everywhere this command speaks.
+#
+# It is printed on the SAME STREAM as the line it qualifies (#80): stdout
+# after a listing or a success, stderr after a failure or a refusal. On
+# stdout it was lost to anyone reading stderr alone (a redirect, a CI log
+# that splits the streams), who saw a failed install and nothing saying
+# keep-awake was never part of it.
 _SCHTASKS_NO_AWAKE = (
     "# NOTE: no keep-awake task is installed by this path — `crr awake` "
     "(the loop\n"
@@ -6260,29 +7530,61 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
         scheduled_task.create_revive_task_command(crr_bin, interval, distro),
         scheduled_task.create_web_task_command(crr_bin, port, distro),
     ]
+    sd = state_dir.state_dir()
+    path_record = sd / revive_path.TASK_FILENAME
 
     if args.uninstall:
         if shutil.which("schtasks.exe") is None:
             print("crr schtasks: schtasks.exe not found — not a Windows/WSL host; "
                   "nothing was removed", file=sys.stderr)
+            print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
             return 2
-        if not _run_commands(scheduled_task.delete_task_commands(), "schtasks"):
-            print("crr schtasks: task removal FAILED (see above)", file=sys.stderr)
+        removed = _run_commands(scheduled_task.delete_task_commands(), "schtasks")
+        # The recorded revival PATH (#191) goes whether or not the deletes
+        # worked, as `crr systemd --uninstall` removes its unit files either
+        # way: left behind it would keep steering revivals for an install
+        # the owner asked to be rid of. Tasks that survived a failed delete
+        # then revive as a pre-#191 install does.
+        forgot = True
+        try:
+            scheduled_task.forget_revive_path(sd)
+        except OSError as exc:
+            forgot = False
+            print(f"crr schtasks: could not remove {path_record}: {exc}", file=sys.stderr)
+        if not removed or not forgot:
+            if not removed:
+                print("crr schtasks: task removal FAILED (see above)", file=sys.stderr)
             # The note prints on the FAILURE path too. A half-removed
             # install is exactly when a user needs to know which pieces
             # this command was ever responsible for -- and the keep-awake
             # loop was never one of them, so they must not go hunting for
             # a task to remove that does not exist.
-            print(_SCHTASKS_NO_AWAKE)
+            print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
             return 1
         print("removed watchdog + dashboard Scheduled Tasks")
         print(_SCHTASKS_NO_AWAKE)
         return 0
 
+    # (#191) The task starts from wsl.exe's own PATH, so the PATH revived
+    # sessions should run with is resolved here, in the owner's shell, as
+    # `crr systemd --install` resolves the unit's. Only the usable dirs are
+    # recorded, so those are what is shown.
+    resolved_path, missing = systemd.resolve_service_path(crr_bin)
+    baked = revive_path.PATH_SEP.join(revive_path.dirs_from_path_env(resolved_path))
+    path_lines = [
+        f"  PATH:   {baked}",
+        f"  claude: {systemd.first_on_path('claude', baked) or 'none on it'}",
+    ]
+    if missing:
+        path_lines.append(
+            f"  WARNING — not found on PATH: {', '.join(missing)}; "
+            "revived sessions will fail on exec until these resolve")
+
     if args.install:
         if shutil.which("schtasks.exe") is None:
             print("crr schtasks: schtasks.exe not found — not a Windows/WSL host; "
                   "nothing was created", file=sys.stderr)
+            print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
             return 2
         if not _run_commands(cmds, "schtasks"):
             print("crr schtasks: task creation FAILED (see above)", file=sys.stderr)
@@ -6290,9 +7592,41 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
             # most: a PARTIAL install is the state in which a user is most
             # likely to assume the missing piece is the keep-awake one and
             # retry, rather than learning it was never offered here.
-            print(_SCHTASKS_NO_AWAKE)
+            print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
+            return 1
+        # (#46) The version stamp, in each task's Description. A separate
+        # step after the create: `schtasks /Create` cannot set one. A task
+        # it could not stamp is still the working task just created, so
+        # this is said and does not fail the install (as with linger in
+        # `crr systemd --install`).
+        stamp_text = artifact_stamp.current().text()
+        stamped = _run_commands(scheduled_task.stamp_task_commands(stamp_text), "schtasks")
+        if not stamped:
+            print("crr schtasks: the tasks were created and work, but their version "
+                  "stamp could not be written (see above); crr doctor will show "
+                  "them as unstamped", file=sys.stderr)
+        try:
+            recorded = scheduled_task.record_revive_path(sd, baked, _now())
+            problem = "" if recorded else "no usable directory to record"
+        except OSError as exc:
+            recorded, problem = False, str(exc)
+        if not recorded:
+            # Stated as the half that failed: the tasks exist and revive as
+            # a pre-#191 install does, which is not what was asked for.
+            print("crr schtasks: created watchdog + dashboard Scheduled Tasks, but "
+                  "could not record the PATH for revived sessions in "
+                  f"{path_record}: {problem}", file=sys.stderr)
+            print("crr schtasks: until it is recorded the watchdog revives with "
+                  "wsl.exe's own PATH; fix the cause and run crr schtasks --install "
+                  "again", file=sys.stderr)
+            print(_SCHTASKS_NO_AWAKE, file=sys.stderr)
             return 1
         print("created watchdog + dashboard Scheduled Tasks")
+        if stamped:
+            print(f"each task's Description says: {stamp_text}")
+        print(f"revived sessions will run with this PATH (recorded in {path_record}):")
+        for line in path_lines:
+            print(line)
         print(_SCHTASKS_NO_AWAKE)
         return 0
 
@@ -6303,6 +7637,15 @@ def _cmd_schtasks(args: argparse.Namespace) -> int:
     print("# Remove with:")
     for cmd in scheduled_task.delete_task_commands():
         print("#   " + " ".join(_quote(part) for part in cmd))
+    print("# --install also sets each task's Description to: "
+          + artifact_stamp.current().text())
+    print("# --install also records the PATH revived sessions run with (the task")
+    print(f"# itself starts from wsl.exe's own PATH), in {path_record}:")
+    for line in path_lines:
+        print("# " + line)
+    print("#   recorded now: "
+          + (scheduled_task.installed_revive_path(sd)
+             or "nothing (revivals run with the PATH of whatever starts them)"))
     print(_SCHTASKS_NO_AWAKE)
     return 0
 
@@ -6451,7 +7794,10 @@ def _reachable_at_boot_report(system: str, wsl: bool, config: cfg.Config) -> int
         _print_bool_fact("autologin enabled", facts.autologin)
     try:
         sel = _tunnel_selection(config, state_dir.state_dir())
-        provider = _tunnel_provider(config, sel)
+        # Health is judged against the port the dashboard really answers on (#182).
+        provider = _tunnel_provider(
+            config, sel,
+            dashboard_port=_resolved_dashboard_port(config, "crr reachable-at-boot"))
     except ValueError as exc:
         print(f"tunnel: misconfigured — {exc}")
     else:
@@ -7141,14 +8487,14 @@ def _cmd_holder(args: argparse.Namespace) -> int:
 # What to tell the user to run so a changed setting takes effect, by apply
 # kind (cfg.APPLY_RULES). "live" needs nothing. The stderr hint is a note, not
 # an action: `crr config set` never restarts anything itself.
-_RESTART_WEB = "systemctl --user restart crr-web"
+_RESTART_WEB = "crr service restart --service web"
 # dashboard_port: the install writes the new port into the unit, but its
 # `enable --now` leaves a running crr-web on the old one until a restart. The
 # restart is safe after the install, which writes KillMode=process (#140).
 _DASHBOARD_PORT_APPLY = ["crr systemd --install", _RESTART_WEB]
 _APPLY_COMMANDS = {
     "restart-web": [_RESTART_WEB],
-    "restart-awake": ["systemctl --user restart crr-awake"],
+    "restart-awake": ["crr service restart --service awake"],
     "reinstall": ["crr systemd --install"],
 }
 
@@ -7311,8 +8657,82 @@ def _cmd_service(args: argparse.Namespace) -> int:
         return _service_status(args.json)
     if action in ("start", "stop"):
         return _service_action(action)
-    print("usage: crr service {status|start|stop} ...", file=sys.stderr)
+    if action == "restart":
+        return _service_action(action, args.service)
+    print("usage: crr service {status|start|stop|restart} ...", file=sys.stderr)
     return 2
+
+
+def _tray_queue() -> tray_queue.FileTrayQueue:
+    """The tab-request queue shared with the Windows tray app (#161)."""
+    return tray_queue.FileTrayQueue(state_dir.state_dir())
+
+
+# Why `crr tray done` turned an answer away, by the state that refused it.
+_TRAY_DONE_REFUSALS = {
+    tray_handoff.MISSING: "there is no request with that id (it may have been cleared)",
+    tray_handoff.STATE_PENDING: "that request was never claimed by a poll",
+    tray_handoff.STATE_WITHDRAWN: "that request was withdrawn before it was claimed",
+    tray_handoff.STATE_DONE: "that request already has an answer; the first one stands",
+}
+
+
+def _cmd_tray(args: argparse.Namespace) -> int:
+    """`crr tray poll` / `crr tray done` (#161): the Windows tray app's side
+    of the tab handoff. See crr.core.tray_handoff for the protocol.
+
+    Neither takes crr's mutation lock: the op that asked for the tab is
+    holding it while it waits for exactly these two commands.
+    """
+    action = getattr(args, "tray_action", None)
+    if action not in ("poll", "done"):
+        print("usage: crr tray {poll|done} ...", file=sys.stderr)
+        return 2
+    config = _load_config()
+    queue = _tray_queue()
+    now = time.time()
+    if action == "poll":
+        beat = tray_handoff.heartbeat_document(args.app_version, args.pid, now)
+        try:
+            contracts.validate_tray_heartbeat(beat)
+        except contracts.ContractError as exc:
+            print(f"crr tray poll: {exc}", file=sys.stderr)
+            return 2
+        claim_timeout = config.get("tray_claim_timeout_seconds")
+        try:
+            claimed = queue.poll(
+                beat, now=now, claim_timeout=claim_timeout,
+                retention=tray_handoff.retention_seconds(
+                    claim_timeout, config.get("tray_result_timeout_seconds")))
+        except (OSError, contracts.ContractError) as exc:
+            # No heartbeat was recorded: crr goes on using its own launchers.
+            print(f"crr tray poll: cannot use {tray_handoff.QUEUE_FILENAME} in "
+                  f"{state_dir.state_dir()}: {exc}", file=sys.stderr)
+            return 1
+        payload = tray_handoff.poll_payload(claimed, config.get("tray_poll_interval_seconds"))
+        contracts.validate_tray_poll_payload(payload)
+        print(json.dumps(payload))
+        return 0
+    if not contracts.valid_tray_request_id(args.id):
+        print(f"crr tray done: {args.id!r} is not a request id", file=sys.stderr)
+        return 2
+    if args.ok:
+        ok, detail = True, ""
+    elif args.error is not None:
+        ok, detail = False, args.error
+    else:
+        ok, detail = None, args.unconfirmed
+    try:
+        outcome = queue.complete(args.id, ok=ok, detail=detail, now=now)
+    except (OSError, contracts.ContractError) as exc:
+        print(f"crr tray done: cannot use {tray_handoff.QUEUE_FILENAME} in "
+              f"{state_dir.state_dir()}: {exc}", file=sys.stderr)
+        return 1
+    if outcome != tray_handoff.RECORDED:
+        print(f"crr tray done: {_TRAY_DONE_REFUSALS.get(outcome, outcome)}", file=sys.stderr)
+        return 1
+    print("recorded")
+    return 0
 
 
 _SCHTASKS_INSTALL_REASON = (
@@ -7378,11 +8798,13 @@ def _cmd_logs(args: argparse.Namespace) -> int:
 _REPAIR_LINE = "run crr systemd --install to repair a partial install"
 
 
-def _service_action(action: str) -> int:
-    """``crr service start|stop``: a runtime action on crr's three units.
+def _service_action(action: str, service: str | None = None) -> int:
+    """``crr service start|stop``: a runtime action on crr's three units, or
+    ``crr service restart --service web|awake``: a restart of one of them.
 
     Stop only stops the units; running sessions keep running. The units come back at the next WSL restart, reboot
-    or ``crr service start``, because they stay enabled.
+    or ``crr service start``, because they stay enabled. Restart takes the
+    one ``service`` it is given, so the unit picks up changed settings.
     """
     config = _load_config()
     _, reason, units = _service_backend(config)
@@ -7395,17 +8817,24 @@ def _service_action(action: str) -> int:
               "units; run `crr systemd --install`", file=sys.stderr)
         return 1
     timeout = config.get("interop_timeout_seconds")
-    if action == "stop":
-        # Stopping an old crr-web (#140) ends the conversations in the tmux
-        # servers its cgroup holds. Unknown is refused too: a stop crr cannot
-        # vouch for must not run. Start is unaffected.
+    if action == "stop" or (action == "restart" and service == "web"):
+        # Stopping or restarting an old crr-web (#140) ends the conversations
+        # in the tmux servers its cgroup holds. Unknown is refused too: a stop
+        # crr cannot vouch for must not run. Start, and a restart of
+        # keep-awake (which holds no sessions), are unaffected.
         kill_mode = _web_kill_mode(timeout)
         if kill_mode != "process":
-            print(_web_unit_refusal("crr service stop", "stopping", "stop",
-                                    "crr service stop", unknown=kill_mode is None),
+            doing, then = (("stopping", "crr service stop") if action == "stop" else
+                           ("restarting", "crr service restart --service web"))
+            print(_web_unit_refusal(f"crr service {action}", doing, action,
+                                    then, unknown=kill_mode is None),
                   file=sys.stderr)
             return 1
-    argv = systemd.start_argv() if action == "start" else systemd.stop_argv()
+    if action == "restart":
+        unit = systemd.RESTART_UNITS[service]
+        argv = systemd.restart_argv(unit)
+    else:
+        argv = systemd.start_argv() if action == "start" else systemd.stop_argv()
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -7427,6 +8856,8 @@ def _service_action(action: str) -> int:
     if action == "stop":
         print("stopped; crr comes back at the next WSL restart or reboot, "
               "or with crr service start")
+    elif action == "restart":
+        print(f"restarted {unit}")
     return 0
 
 

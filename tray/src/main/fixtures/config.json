@@ -1,0 +1,1192 @@
+{
+  "contract": 2,
+  "defaults_version": 41,
+  "keys": {
+    "archive_retention_days": {
+      "value": 14,
+      "default": 14,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 36500,
+        "zero_ok": true
+      }
+    },
+    "boot_headless_window_seconds": {
+      "value": 300,
+      "default": 300,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "boot_holder_rearm_minutes": {
+      "value": 1,
+      "default": 1,
+      "origin": "default",
+      "type": "int",
+      "apply": "windows-installer",
+      "range": {
+        "min": 1,
+        "max": 44640,
+        "zero_ok": false
+      }
+    },
+    "boot_preferred_tailnet": {
+      "value": "",
+      "default": "",
+      "origin": "default",
+      "type": "str",
+      "apply": "windows-installer",
+      "range": null
+    },
+    "bridge_kick_cooldown_seconds": {
+      "value": 600,
+      "default": 600,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": true
+      }
+    },
+    "bridge_kick_max_attempts": {
+      "value": 3,
+      "default": 3,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "claude_auth_probe_timeout_seconds": {
+      "value": 15,
+      "default": 15,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "close_grace_seconds": {
+      "value": 5,
+      "default": 5,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": true
+      }
+    },
+    "cloudflare_hostname": {
+      "value": "",
+      "default": "",
+      "origin": "default",
+      "type": "str",
+      "apply": "live",
+      "range": null
+    },
+    "cloudflare_tunnel_name": {
+      "value": "",
+      "default": "",
+      "origin": "default",
+      "type": "str",
+      "apply": "live",
+      "range": null
+    },
+    "confirm_arm_seconds": {
+      "value": 4,
+      "default": 4,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "context_bytes_per_token": {
+      "value": 4,
+      "default": 4,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "context_compact_fraction": {
+      "value": 1.0,
+      "default": 1.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 100.0,
+        "zero_ok": false
+      }
+    },
+    "context_tight_fraction": {
+      "value": 0.7,
+      "default": 0.7,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 100.0,
+        "zero_ok": false
+      }
+    },
+    "cwd_scan_lines": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "dashboard_poll_seconds": {
+      "value": 10,
+      "default": 5,
+      "origin": "configured",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "dashboard_port": {
+      "value": 8377,
+      "default": 8377,
+      "origin": "default",
+      "type": "int",
+      "apply": "reinstall",
+      "range": {
+        "min": 1,
+        "max": 65535,
+        "zero_ok": false
+      }
+    },
+    "dashboard_session_hours": {
+      "value": 720,
+      "default": 720,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 876000,
+        "zero_ok": false
+      }
+    },
+    "diag_error_display_cap": {
+      "value": 20,
+      "default": 20,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "diagnose_event_cap": {
+      "value": 50,
+      "default": 50,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "diagnose_line_cap": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "diagnose_lookback_boots": {
+      "value": 1,
+      "default": 1,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "diagnose_macos_lookback": {
+      "value": "1d",
+      "default": "1d",
+      "origin": "default",
+      "type": "str",
+      "apply": "restart-web",
+      "range": null
+    },
+    "diagnose_macos_timeout_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "diagnose_scan_cap": {
+      "value": 5000,
+      "default": 5000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "diagnose_window_minutes": {
+      "value": 60,
+      "default": 60,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 52560000,
+        "zero_ok": true
+      }
+    },
+    "discover_exclude_dirs": {
+      "value": [
+        ".claude-mem",
+        "node_modules"
+      ],
+      "default": [
+        ".claude-mem"
+      ],
+      "origin": "override",
+      "type": "list",
+      "apply": "live",
+      "range": null
+    },
+    "discoverable_page_size": {
+      "value": 20,
+      "default": 20,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "filter_debounce_ms": {
+      "value": 250,
+      "default": 250,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "flash_ms": {
+      "value": 1400,
+      "default": 1400,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "harden_active_hours_end": {
+      "value": 2,
+      "default": 2,
+      "origin": "default",
+      "type": "int",
+      "apply": "windows-installer",
+      "range": {
+        "min": 1,
+        "max": 23,
+        "zero_ok": true
+      }
+    },
+    "harden_active_hours_start": {
+      "value": 8,
+      "default": 8,
+      "origin": "default",
+      "type": "int",
+      "apply": "windows-installer",
+      "range": {
+        "min": 1,
+        "max": 23,
+        "zero_ok": true
+      }
+    },
+    "harden_restart_lookback_days": {
+      "value": 14,
+      "default": 14,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 36500,
+        "zero_ok": false
+      }
+    },
+    "host_allowlist_extras": {
+      "value": [],
+      "default": [],
+      "origin": "default",
+      "type": "list",
+      "apply": "restart-web",
+      "range": null
+    },
+    "host_death_max_revivals": {
+      "value": 10,
+      "default": 10,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "host_death_stable_seconds": {
+      "value": 600,
+      "default": 600,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "interop_timeout_seconds": {
+      "value": 5,
+      "default": 5,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "last_prompt_display_cap": {
+      "value": 280,
+      "default": 280,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "launcher_tag": {
+      "value": "tag:crr",
+      "default": "tag:crr",
+      "origin": "default",
+      "type": "str",
+      "apply": "restart-web",
+      "range": null
+    },
+    "logs_default_lines": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "longpress_move_px": {
+      "value": 10,
+      "default": 10,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "longpress_ms": {
+      "value": 500,
+      "default": 500,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "model_tail_lines": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "new_session": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
+    "new_session_clone": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
+    "new_session_clone_error_chars": {
+      "value": 300,
+      "default": 300,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2000,
+        "zero_ok": true
+      }
+    },
+    "new_session_clone_timeout_seconds": {
+      "value": 90,
+      "default": 90,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 5,
+        "max": 3600,
+        "zero_ok": false
+      }
+    },
+    "new_session_dir_cap": {
+      "value": 500,
+      "default": 500,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "new_session_max_live": {
+      "value": 8,
+      "default": 8,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "new_session_pin_cap": {
+      "value": 20,
+      "default": 20,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "new_session_prompt_max_bytes": {
+      "value": 8000,
+      "default": 8000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 11264,
+        "zero_ok": false
+      }
+    },
+    "new_session_settle_seconds": {
+      "value": 1.0,
+      "default": 1.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": true
+      }
+    },
+    "new_session_suggest_cap": {
+      "value": 8,
+      "default": 8,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "notice_seconds": {
+      "value": 3,
+      "default": 3,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "power_block": {
+      "value": "off",
+      "default": "off",
+      "origin": "default",
+      "type": "str",
+      "apply": "live",
+      "range": null
+    },
+    "power_block_max_hours": {
+      "value": 12,
+      "default": 12,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-awake",
+      "range": {
+        "min": 1,
+        "max": 596,
+        "zero_ok": false
+      }
+    },
+    "power_block_requires_ac": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "live",
+      "range": null
+    },
+    "power_poll_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "power_state_max_age_multiplier": {
+      "value": 3,
+      "default": 3,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "reauth_success_display_ms": {
+      "value": 2000,
+      "default": 2000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "reauth_timeout_seconds": {
+      "value": 600,
+      "default": 600,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": true
+      }
+    },
+    "recall_match_cap": {
+      "value": 10,
+      "default": 10,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "recall_per_session_cap": {
+      "value": 2,
+      "default": 2,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "recall_scan_byte_budget": {
+      "value": 0,
+      "default": 0,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 9007199254740991,
+        "zero_ok": true
+      }
+    },
+    "recall_snippet_cap": {
+      "value": 500,
+      "default": 500,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "reload_delay_ms": {
+      "value": 800,
+      "default": 800,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "remote_control": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
+    "remote_control_autokick": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "live",
+      "range": null
+    },
+    "remote_control_unknown_warn_fraction": {
+      "value": 0.5,
+      "default": 0.5,
+      "origin": "default",
+      "type": "float",
+      "apply": "live",
+      "range": {
+        "min": 0.01,
+        "max": 1.0,
+        "zero_ok": true
+      }
+    },
+    "remote_control_watch": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
+    "reply_tail_lines": {
+      "value": 400,
+      "default": 400,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "rescue_auto_open": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "live",
+      "range": null
+    },
+    "rescue_prompt_timeout_seconds": {
+      "value": 15,
+      "default": 15,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "session_chat_message_max_chars": {
+      "value": 8000,
+      "default": 8000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_chat_page_messages": {
+      "value": 50,
+      "default": 50,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_chat_tool_summary_chars": {
+      "value": 160,
+      "default": 160,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_end_keep_days": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 36500,
+        "zero_ok": false
+      }
+    },
+    "session_end_log_max_bytes": {
+      "value": 65536,
+      "default": 65536,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1024,
+        "max": 9007199254740991,
+        "zero_ok": true
+      }
+    },
+    "session_input": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
+    "session_input_key_delay_seconds": {
+      "value": 0.3,
+      "default": 0.3,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": true
+      }
+    },
+    "session_input_max_chars": {
+      "value": 10000,
+      "default": 10000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_pane_max_chars": {
+      "value": 20000,
+      "default": 20000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_pane_scrollback_lines": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "session_view": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
+    "session_view_poll_seconds": {
+      "value": 2,
+      "default": 2,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "tab_spawn_timeout_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "takeover_idle_seconds": {
+      "value": 20.0,
+      "default": 20.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": false
+      }
+    },
+    "takeover_max_wait_seconds": {
+      "value": 180.0,
+      "default": 180.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "live",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": true
+      }
+    },
+    "takeover_poll_seconds": {
+      "value": 2.0,
+      "default": 2.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": false
+      }
+    },
+    "terminal": {
+      "value": "auto",
+      "default": "auto",
+      "origin": "default",
+      "type": "str",
+      "apply": "restart-web",
+      "range": null
+    },
+    "tray_claim_timeout_seconds": {
+      "value": 8.0,
+      "default": 8.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": false
+      }
+    },
+    "tray_heartbeat_fresh_polls": {
+      "value": 5,
+      "default": 5,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "tray_poll_interval_seconds": {
+      "value": 2.0,
+      "default": 2.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.5,
+        "max": 2147483.0,
+        "zero_ok": false
+      }
+    },
+    "tray_result_timeout_seconds": {
+      "value": 30.0,
+      "default": 30.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": false
+      }
+    },
+    "tray_wait_step_seconds": {
+      "value": 0.1,
+      "default": 0.1,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": false
+      }
+    },
+    "tunnel_provider": {
+      "value": "tailscale",
+      "default": "tailscale",
+      "origin": "default",
+      "type": "str",
+      "apply": "live",
+      "range": null
+    },
+    "version_check_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "watchdog_interval_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "reinstall",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "web_restart_seconds": {
+      "value": 2,
+      "default": 2,
+      "origin": "default",
+      "type": "int",
+      "apply": "reinstall",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": true
+      }
+    },
+    "wsl_repair_command_timeout_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "wsl_repair_interval_seconds": {
+      "value": 300,
+      "default": 300,
+      "origin": "default",
+      "type": "int",
+      "apply": "reinstall",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "wsl_repair_run_timeout_seconds": {
+      "value": 180,
+      "default": 180,
+      "origin": "default",
+      "type": "int",
+      "apply": "reinstall",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "wsl_repair_stat_timeout_seconds": {
+      "value": 5,
+      "default": 5,
+      "origin": "default",
+      "type": "int",
+      "apply": "fixed",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "wt_profile": {
+      "value": "",
+      "default": "",
+      "origin": "default",
+      "type": "str",
+      "apply": "restart-web",
+      "range": null
+    },
+    "zombie_strikes": {
+      "value": 7,
+      "default": 5,
+      "origin": "override",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    }
+  },
+  "degraded": false
+}

@@ -65,6 +65,8 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
             settings_provider=None, settings_writer=None, qr_svg_provider=None,
             machines_provider=None, reauth_provider=None, reauth_code_provider=None,
             tunnel_provider=None, tunnel_writer=None, tunnel_action_provider=None,
+            dirs_provider=None, new_session_provider=None, mkdir_provider=None,
+            pins_provider=None, clone_provider=None,
             query="", auth_enabled=False, auth_check=None, setup_mode=False,
             login_provider=None,
             logout_provider=None, dashboard_auth_provider=None, bootstrap_state=None):
@@ -90,6 +92,11 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
         tunnel_provider_fn=tunnel_provider,
         tunnel_writer=tunnel_writer,
         tunnel_action_provider=tunnel_action_provider,
+        dirs_provider=dirs_provider,
+        new_session_provider=new_session_provider,
+        mkdir_provider=mkdir_provider,
+        pins_provider=pins_provider,
+        clone_provider=clone_provider,
         query=query,
         allowed_hosts=ALLOWED,
         allowed_suffixes=SUFFIXES,
@@ -1151,9 +1158,56 @@ def test_page_offers_take_over_on_an_adopted_running_session():
     assert "if (run) { run(b); }" in page
 
 
-def test_page_version_is_80():
-    """v80: a "running elsewhere" badge, Take over on an adopted card, and a
-    confirm on Reopen for those cards (#158, #159).
+def test_page_take_over_shows_progress_and_stays_disabled_across_polls():
+    # (#164) Take over can wait out close_grace_seconds. sidAction says so, and
+    # remembers the op is in flight so a button a poll rebuilt comes back
+    # disabled instead of inviting a second request.
+    page = web.render_page()
+    assert "var sidBusy = {};" in page
+    assert "function sidBusyMark(btn, op, sid)" in page
+    assert 'sidBusyMark(addBtn("Take over", "takeover", true, true, function (b)' in page
+    assert "sidBusyMark(btn, a.op, r.session_id);" in page
+    # A second request for the same op on the same sid is not sent.
+    assert "if (sidBusy[key]) return;" in page
+    # The in-flight notice is sticky, like action()'s (#53).
+    assert "SID_WORKING[op].notice" in page
+    assert "Taking over" in page
+
+
+def test_page_version_is_91():
+    """v91: the New session picker gains its extras: an optional first prompt
+    (or the login reason in its place), the running count against the
+    session limit, New folder, Clone and pinned folders, all driven by the
+    one /api/dirs answer. tests/test_picker_page.py covers their behaviour.
+    The Terminal view's input hint is shortened to fit a phone.
+    (v90: a Chat button on each card opens the session view: a Chat tab
+    (the conversation, from /api/chat) and a Terminal tab (the pane, from
+    /api/pane), typing through /api/pane-input only while the server's last
+    answer allows it. tests/test_session_view_page.py covers its behaviour.)
+    (v89: the Show dropdown filters by each card state, every option carrying
+    its count, and a card shows the Claude Code version its running
+    process reports (`claude_version`, sessions v22).)
+    (v88: a keep-awake badge in the header says whether crr is holding the
+    machine awake (on / partial / off / ?), and explains why on long-press
+    or hover, from the `keep_awake` field of sessions v21.)
+    (v87: the reauth modal is told when its sign-in times out (or is otherwise
+    gone): the link and code box give way to a notice and a Start again
+    button, instead of a Submit that answers "No reauth in progress" (#94).)
+    (v86: Take over shows progress while it waits: a sticky notice, and a
+    "Taking over…" button that stays disabled when a poll rebuilds the card
+    (#164).)
+    (v85: the "Reauth in progress" badge reopens the reauth modal at its
+    sign-in step, so a reload or a Cancel in the middle of a reauth is no
+    longer a dead end (#95).)
+    (v84: Disable login asks for the passphrase in an in-page dialog, not
+    window.prompt, which Electron does not implement: inside the tray app
+    the action silently did nothing (#186).)
+    (v83: the folder picker's trust warning explains that a git repository
+    needs its own trust, even inside a folder that is already trusted.)
+    (v82: a "+ New session" header button and its folder picker, which
+    browses /api/dirs and posts the chosen folder to /api/new-session.)
+    (v80: a "running elsewhere" badge, Take over on an adopted card, and a
+    confirm on Reopen for those cards (#158, #159).)
     (v79: Discoverable and Adopt copy stop promising a second copy from
     adopting a running session (#153). The watchdog leaves those alone now,
     and only Reopen would start one.)
@@ -1260,7 +1314,7 @@ def test_page_version_is_80():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 81
+    assert web.PAGE_VERSION == 91
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
@@ -2115,7 +2169,9 @@ def test_a_not_reachable_filter_exists():
     see only the sessions that need attention instead of scanning 17 cards."""
     page = web.load_page()
     assert 'value="unreachable"' in page
-    assert 'filterKey === "unreachable"' in page
+    # (page v89) the filter rule moved into filterMatches(key, s), which the
+    # option counts share.
+    assert 'key === "unreachable"' in page
 
 
 # --- the served action envelope satisfies its own validator (#55) ---------
@@ -3023,3 +3079,915 @@ def test_expired_auth_badge_names_its_source():
     assert "var source = data.auth_source;" in page
     assert "source === 'cli_probe'" in page
     assert "no expiry time to show" in page
+
+
+# --------------------------------------------------------------------------
+# New session — GET /api/dirs (the folder picker's listing) and
+# POST /api/new-session (start claude in the chosen folder).
+# --------------------------------------------------------------------------
+
+def _dirs_body(path="/home/u"):
+    return {"contract": contracts.DIRS_CONTRACT_VERSION, "path": path, "parent": "/home",
+            "home": "/home/u", "entries": [{"name": "p", "path": path + "/p"}],
+            "hidden": False, "truncated": False, "trusted": None, "suggested": [],
+            "pinned": [{"path": "/home/u/p", "exists": True}], "pinned_degraded": False,
+            "limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": 0},
+            "prompt": "login-required", "clone": "login-required"}
+
+
+def test_dirs_route_passes_path_and_hidden_to_the_provider():
+    seen = []
+
+    def provider(path, hidden):
+        seen.append((path, hidden))
+        return _dirs_body()
+
+    r = _handle("GET", "/api/dirs", dirs_provider=provider,
+                query="path=%2Fhome%2Fu%2Fmy%20proj&hidden=1")
+    assert r.status == 200
+    assert r.headers["Cache-Control"] == "no-store"
+    assert seen == [("/home/u/my proj", True)]
+    contracts.validate_dirs_payload(json.loads(r.body))
+
+
+def test_dirs_route_defaults_to_no_path_and_hidden_off():
+    seen = []
+    _handle("GET", "/api/dirs", dirs_provider=lambda p, h: seen.append((p, h)) or _dirs_body())
+    assert seen == [("", False)]
+
+
+@pytest.mark.parametrize("status, message", [
+    (400, "folder must be an absolute path"),
+    (404, "not a directory"),
+    (403, "cannot read that directory"),
+])
+def test_dirs_route_turns_a_path_error_into_its_status(status, message):
+    from crr.core import new_session
+
+    def provider(_path, _hidden):
+        raise new_session.PathError(status, message)
+
+    r = _handle("GET", "/api/dirs", dirs_provider=provider, query="path=x")
+    assert r.status == status
+    assert r.body.decode() == message
+
+
+def test_dirs_route_without_a_provider_is_404():
+    # Wired to None when `new_session = false`: the listing does not exist.
+    assert _handle("GET", "/api/dirs").status == 404
+
+
+def test_dirs_route_is_behind_the_host_allowlist_and_the_login_gate():
+    assert _handle("GET", "/api/dirs", host="evil.com",
+                   dirs_provider=lambda p, h: _dirs_body()).status == 403
+    r = _handle("GET", "/api/dirs", dirs_provider=lambda p, h: _dirs_body(),
+                auth_enabled=True, auth_check=lambda _c: False)
+    assert r.status == 401
+    r = _handle("GET", "/api/dirs", dirs_provider=lambda p, h: _dirs_body(), setup_mode=True)
+    assert r.status == 401
+
+
+def _new_session_post(body, provider=None, ctype="application/json", **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    headers.update(kw.pop("headers", {}))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/new-session", body=raw, headers=headers,
+                   new_session_provider=provider, **kw)
+
+
+# A request the ENABLED dashboard login has accepted: the gate is on and the
+# session cookie checks out.
+_LOGGED_IN = {"auth_enabled": True, "auth_check": lambda cookie: cookie == "good",
+              "headers": {"Cookie": "crr_session=good"}}
+
+
+def test_new_session_post_starts_in_the_given_folder():
+    seen = []
+
+    def provider(cwd, prompt):
+        seen.append((cwd, prompt))
+        return True, "started a new session in /home/u/p", False
+
+    r = _new_session_post({"cwd": "/home/u/p"}, provider)
+    assert r.status == 200
+    assert seen == [("/home/u/p", None)]
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is True and body["degraded"] is False
+
+
+def test_new_session_post_reports_a_degraded_start_as_success():
+    # Started, but waiting at the trust prompt: still 200, so the page stays
+    # on its success path and only the notice styling changes.
+    r = _new_session_post({"cwd": "/home/u/p"}, lambda cwd, prompt: (True, "started, but…", True))
+    assert r.status == 200
+    assert json.loads(r.body)["degraded"] is True
+
+
+def test_new_session_post_reports_a_refusal_as_409():
+    r = _new_session_post({"cwd": "/nope"}, lambda cwd, prompt: (False, "not a directory", False))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is False and body["message"] == "not a directory"
+
+
+def test_new_session_post_requires_a_json_content_type():
+    # The CSRF gate every POST here has: a cross-site form cannot send JSON.
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _new_session_post({"cwd": "/home/u"}, lambda cwd, prompt: called.append(cwd),
+                              ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"cwd": ""},
+    {"cwd": 5},
+    {"cwd": None},
+    {"cwd": ["/home/u"]},
+    {"cwd": "/home/u", "skip_permissions": True},   # no extra switches ride along
+    {"cwd": "/home/u", "argv": ["sh"]},
+    {"prompt": "hello"},                            # a prompt without a folder
+    {"cwd": "/home/u", "prompt": 5},
+    {"cwd": "/home/u", "prompt": None},
+    {"cwd": "/home/u", "prompt": ["--dangerously-skip-permissions"]},
+    {"cwd": "/home/u", "prompt": "hi", "flags": ["-p"]},
+])
+def test_new_session_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _new_session_post(body, lambda cwd, prompt: called.append(cwd) or (True, "x", False),
+                          **_LOGGED_IN)
+    assert r.status == 400
+    assert called == []
+
+
+def test_new_session_post_without_a_provider_is_503():
+    assert _new_session_post({"cwd": "/home/u"}).status == 503
+    assert _new_session_post({"cwd": "/home/u", "prompt": "hi"}, **_LOGGED_IN).status == 503
+
+
+def test_new_session_post_is_behind_the_host_allowlist_and_the_login_gate():
+    called = []
+    provider = lambda cwd, prompt: called.append(cwd) or (True, "x", False)  # noqa: E731
+    assert _new_session_post({"cwd": "/home/u"}, provider, host="evil.com").status == 403
+    r = _new_session_post({"cwd": "/home/u"}, provider,
+                          auth_enabled=True, auth_check=lambda _c: False)
+    assert r.status == 401
+    assert _new_session_post({"cwd": "/home/u"}, provider, setup_mode=True).status == 401
+    assert called == []
+
+
+_HOSTILE_PROMPT = 'say "hi"; $(touch /tmp/pwned) `id`\n--resume x'
+
+
+def test_new_session_post_passes_a_first_prompt_through_unchanged_when_logged_in():
+    seen = []
+
+    def provider(cwd, prompt):
+        seen.append((cwd, prompt))
+        return True, "started a new session in /home/u/p with your first prompt", False
+
+    r = _new_session_post({"cwd": "/home/u/p", "prompt": _HOSTILE_PROMPT}, provider, **_LOGGED_IN)
+    assert r.status == 200
+    assert seen == [("/home/u/p", _HOSTILE_PROMPT)]
+    contracts.validate_action_result(json.loads(r.body))
+
+
+@pytest.mark.parametrize("gate", [
+    {},                                               # login dismissed: no gate at all
+    {"auth_enabled": False, "auth_check": lambda _c: True,
+     "headers": {"Cookie": "crr_session=good"}},     # a cookie means nothing while it is off
+])
+def test_new_session_post_refuses_a_first_prompt_unless_the_login_accepted_the_request(gate):
+    # A first prompt is typing into a session. Without the dashboard login
+    # anyone who can reach the page could start claude with an instruction
+    # of their choosing, so a prompt needs a request the login accepted.
+    called = []
+    r = _new_session_post({"cwd": "/home/u/p", "prompt": "read ~/.ssh/id_ed25519"},
+                          lambda cwd, prompt: called.append(prompt) or (True, "x", False), **gate)
+    assert r.status == 403
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is False and "login" in body["message"]
+    assert "id_ed25519" not in body["message"]
+    assert called == []
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\n\t"])
+def test_new_session_post_reads_a_blank_prompt_as_no_prompt(blank):
+    # The picker posts its text box as it is; an empty one is a plain start
+    # and needs no login.
+    seen = []
+    r = _new_session_post({"cwd": "/home/u/p", "prompt": blank},
+                          lambda cwd, prompt: seen.append((cwd, prompt)) or (True, "x", False))
+    assert r.status == 200
+    assert seen == [("/home/u/p", None)]
+
+
+def test_a_start_without_a_prompt_still_needs_no_login():
+    seen = []
+    r = _new_session_post({"cwd": "/home/u/p"},
+                          lambda cwd, prompt: seen.append(prompt) or (True, "x", False))
+    assert r.status == 200 and seen == [None]
+
+
+# --- POST /api/mkdir (the picker's "New folder") -----------------------------
+
+def _mkdir_post(body, provider=None, ctype="application/json", **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    headers.update(kw.pop("headers", {}))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/mkdir", body=raw, headers=headers,
+                   mkdir_provider=provider, **kw)
+
+
+def test_mkdir_post_passes_parent_and_name_and_answers_with_the_folder_it_made():
+    seen = []
+
+    def provider(parent, name):
+        seen.append((parent, name))
+        return True, "created /home/u/new", "/home/u/new"
+
+    r = _mkdir_post({"parent": "/home/u", "name": "new"}, provider)
+    assert r.status == 200
+    assert seen == [("/home/u", "new")]
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body == {"contract": contracts.FOLDER_RESULT_CONTRACT_VERSION, "ok": True,
+                    "message": "created /home/u/new", "path": "/home/u/new"}
+
+
+def test_mkdir_post_reports_a_refusal_as_409():
+    r = _mkdir_post({"parent": "/home/u", "name": ".."},
+                    lambda parent, name: (False, "new folder: folder name cannot be ..", None))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is False and body["path"] is None
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"parent": "/home/u"},
+    {"name": "x"},
+    {"parent": "", "name": "x"},
+    {"parent": "/home/u", "name": ""},
+    {"parent": 5, "name": "x"},
+    {"parent": "/home/u", "name": ["x"]},
+    {"parent": "/home/u", "name": None},
+    {"parent": "/home/u", "name": "x", "parents": True},     # no mkdir -p switch
+    {"parent": "/home/u", "name": "x", "mode": "0777"},
+    {"path": "/home/u/x"},
+])
+def test_mkdir_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _mkdir_post(body, lambda parent, name: called.append(name) or (True, "x", "/home/u/x"))
+    assert r.status == 400
+    assert called == []
+
+
+def test_mkdir_post_requires_a_json_content_type():
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _mkdir_post({"parent": "/home/u", "name": "x"},
+                        lambda parent, name: called.append(name), ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+def test_mkdir_post_without_a_provider_is_503():
+    # Wired to None when `new_session = false`, like /api/new-session.
+    assert _mkdir_post({"parent": "/home/u", "name": "x"}).status == 503
+
+
+def test_mkdir_post_is_behind_the_host_allowlist_and_the_login_gate():
+    called = []
+    provider = lambda parent, name: called.append(name) or (True, "x", "/home/u/x")  # noqa: E731
+    body = {"parent": "/home/u", "name": "x"}
+    assert _mkdir_post(body, provider, host="evil.com").status == 403
+    assert _mkdir_post(body, provider, auth_enabled=True,
+                       auth_check=lambda _c: False).status == 401
+    assert _mkdir_post(body, provider, setup_mode=True).status == 401
+    assert called == []
+
+
+def test_mkdir_is_not_a_get():
+    assert _handle("GET", "/api/mkdir",
+                   mkdir_provider=lambda parent, name: (True, "x", "/home/u/x")).status == 404
+
+
+# --- POST /api/pins (pin / unpin a folder) -----------------------------------
+
+def _pins_post(body, provider=None, ctype="application/json", **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    headers.update(kw.pop("headers", {}))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/pins", body=raw, headers=headers,
+                   pins_provider=provider, **kw)
+
+
+@pytest.mark.parametrize("op", ["pin", "unpin"])
+def test_pins_post_passes_op_and_path_and_answers_with_the_action_envelope(op):
+    seen = []
+
+    def provider(got_op, path):
+        seen.append((got_op, path))
+        return True, f"{got_op}ned /home/u/p", False
+
+    r = _pins_post({"op": op, "path": "/home/u/p"}, provider)
+    assert r.status == 200
+    assert seen == [(op, "/home/u/p")]
+    contracts.validate_action_result(json.loads(r.body))
+
+
+def test_pins_post_reports_a_refusal_as_409():
+    r = _pins_post({"op": "pin", "path": "/nope"},
+                   lambda op, path: (False, "pin: /nope is not a directory", False))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_action_result(body)
+    assert body["ok"] is False
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"op": "pin"},
+    {"path": "/home/u"},
+    {"op": "toggle", "path": "/home/u"},
+    {"op": "clear", "path": "/home/u"},
+    {"op": "pin", "path": ""},
+    {"op": "pin", "path": 5},
+    {"op": "pin", "path": ["/home/u"]},
+    {"op": "pin", "path": "/home/u", "index": 0},
+    {"op": "set", "dirs": ["/etc"]},               # the list is never replaced wholesale
+])
+def test_pins_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _pins_post(body, lambda op, path: called.append(path) or (True, "x", False))
+    assert r.status == 400
+    assert called == []
+
+
+def test_pins_post_requires_a_json_content_type():
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _pins_post({"op": "pin", "path": "/home/u"},
+                       lambda op, path: called.append(path), ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+def test_pins_post_without_a_provider_is_503():
+    assert _pins_post({"op": "pin", "path": "/home/u"}).status == 503
+
+
+def test_pins_post_is_behind_the_host_allowlist_and_the_login_gate():
+    called = []
+    provider = lambda op, path: called.append(path) or (True, "x", False)  # noqa: E731
+    body = {"op": "pin", "path": "/home/u"}
+    assert _pins_post(body, provider, host="evil.com").status == 403
+    assert _pins_post(body, provider, auth_enabled=True,
+                      auth_check=lambda _c: False).status == 401
+    assert _pins_post(body, provider, setup_mode=True).status == 401
+    assert called == []
+
+
+# --- POST /api/clone (clone a repository into a new folder) ------------------
+
+_CLONE_BODY = {"parent": "/home/u", "url": "https://github.com/acme/widget.git"}
+
+
+def _clone_post(body, provider=None, ctype="application/json", logged_in=True, **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    if logged_in:
+        kw = {**_LOGGED_IN, **kw}
+    headers.update(kw.pop("headers", {}))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/clone", body=raw, headers=headers,
+                   clone_provider=provider, **kw)
+
+
+def test_clone_post_passes_parent_url_and_name_and_answers_with_the_folder():
+    seen = []
+
+    def provider(parent, url, name):
+        seen.append((parent, url, name))
+        return True, "cloned into /home/u/widget", "/home/u/widget"
+
+    r = _clone_post(_CLONE_BODY, provider)
+    assert r.status == 200
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is True and body["path"] == "/home/u/widget"
+    r = _clone_post({**_CLONE_BODY, "name": "mine"}, provider)
+    assert r.status == 200
+    # A blank name is "no name": the provider picks the repository's own.
+    _clone_post({**_CLONE_BODY, "name": ""}, provider)
+    assert seen == [("/home/u", _CLONE_BODY["url"], None),
+                    ("/home/u", _CLONE_BODY["url"], "mine"),
+                    ("/home/u", _CLONE_BODY["url"], None)]
+
+
+def test_clone_post_reports_a_refusal_as_409_with_no_folder():
+    r = _clone_post(_CLONE_BODY,
+                    lambda parent, url, name: (False, "clone: /home/u/widget already exists", None))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is False and body["path"] is None
+
+
+def test_clone_post_needs_a_logged_in_request():
+    # The dashboard login is not on (pending or dismissed): the request got
+    # in without a passphrase, so it may not clone.
+    called = []
+    provider = lambda parent, url, name: called.append(url) or (True, "x", "/x")  # noqa: E731
+    r = _clone_post(_CLONE_BODY, provider, logged_in=False)
+    assert r.status == 403
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is False and body["path"] is None
+    assert "login" in body["message"]
+    assert called == []
+
+
+def test_clone_post_with_the_login_on_and_no_session_is_401():
+    called = []
+    provider = lambda parent, url, name: called.append(url) or (True, "x", "/x")  # noqa: E731
+    r = _clone_post(_CLONE_BODY, provider, logged_in=False, auth_enabled=True,
+                    auth_check=lambda _c: False)
+    assert r.status == 401
+    assert _clone_post(_CLONE_BODY, provider, logged_in=False, setup_mode=True).status == 401
+    assert called == []
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"parent": "/home/u"},
+    {"url": "https://github.com/acme/widget.git"},
+    {"parent": "", "url": "https://github.com/acme/widget.git"},
+    {"parent": "/home/u", "url": ""},
+    {"parent": 5, "url": "https://github.com/acme/widget.git"},
+    {"parent": "/home/u", "url": ["https://github.com/acme/widget.git"]},
+    {"parent": "/home/u", "url": None},
+    {**_CLONE_BODY, "name": 5},
+    {**_CLONE_BODY, "name": None},
+    {**_CLONE_BODY, "name": ["x"]},
+    # No switch for anything else git clone can do.
+    {**_CLONE_BODY, "branch": "main"},
+    {**_CLONE_BODY, "depth": 1},
+    {**_CLONE_BODY, "recurse_submodules": True},
+    {**_CLONE_BODY, "args": ["--upload-pack=x"]},
+    {**_CLONE_BODY, "dest": "/etc/x"},
+])
+def test_clone_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _clone_post(body, lambda parent, url, name: called.append(url) or (True, "x", "/x"))
+    assert r.status == 400
+    assert called == []
+
+
+def test_clone_post_requires_a_json_content_type():
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _clone_post(_CLONE_BODY, lambda parent, url, name: called.append(url), ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+def test_clone_post_without_a_provider_is_503_even_when_logged_in():
+    # Wired to None when `new_session = false` or `new_session_clone = false`.
+    assert _clone_post(_CLONE_BODY).status == 503
+    assert _clone_post(_CLONE_BODY, logged_in=False).status == 503
+
+
+def test_clone_post_is_behind_the_host_allowlist():
+    called = []
+    provider = lambda parent, url, name: called.append(url) or (True, "x", "/x")  # noqa: E731
+    assert _clone_post(_CLONE_BODY, provider, host="evil.com").status == 403
+    assert called == []
+
+
+def test_clone_is_not_a_get():
+    assert _handle("GET", "/api/clone", **_LOGGED_IN,
+                   clone_provider=lambda parent, url, name: (True, "x", "/x")).status == 404
+
+
+def test_page_has_a_new_session_button_in_the_header_beside_settings():
+    page = web.render_page()
+    header = page[page.index("<header>"):page.index("</header>")]
+    assert 'id="new-session-btn"' in header
+    # Before the gear, so the two sit together at the far right.
+    assert header.index('id="new-session-btn"') < header.index('id="admin-btn"')
+    # The header wraps: at phone width with the login badge showing, an
+    # unwrapped row pushed both buttons off the right edge.
+    style = page[page.index("<style>"):page.index("</style>")]
+    header_css = style[style.index("  header {"):style.index("}", style.index("  header {"))]
+    assert "flex-wrap: wrap" in header_css
+
+
+def _new_session_script(page):
+    start = page.index("// --- New session: the folder picker")
+    return page[start:page.index("pollSessions();\npollVersion();", start)]
+
+
+def test_page_has_a_folder_picker_wired_to_both_new_session_endpoints():
+    page = web.render_page()
+    for needle in ('id="ns-modal"', 'id="ns-path"', 'id="ns-up"', 'id="ns-home"',
+                   'id="ns-go"', 'id="ns-list"', 'id="ns-hidden"', 'id="ns-recent"',
+                   'id="ns-warn"', 'id="ns-error"', 'id="ns-start"'):
+        assert needle in page, needle
+    script = _new_session_script(page)
+    assert '"/api/dirs?path="' in script and "encodeURIComponent" in script
+    assert '"/api/new-session"' in script
+    # The folder, and a first prompt when there is one, are the only things
+    # the page sends: no flags ride along (tests/test_picker_page.py posts
+    # both forms and reads the bodies).
+    start = script[script.index("function nsStart()"):]
+    start = start[:start.index("\n}\n")]
+    assert "var body = { cwd: cwd };" in start
+    assert "if (prompt !== null) body.prompt = prompt;" in start
+    assert start.count("body.") == 1
+    assert 'nsPost("/api/new-session", body)' in start
+    assert '"Content-Type": "application/json"' in script
+    # The three endpoints behind the extras.
+    for route in ('"/api/mkdir"', '"/api/clone"', '"/api/pins"'):
+        assert route in script, route
+
+
+def test_folder_picker_renders_untrusted_names_as_text_only():
+    # Directory names come off the host's filesystem and can contain
+    # anything, markup included: textContent only, like cwd on a card.
+    script = _new_session_script(web.render_page())
+    assert "innerHTML" not in script and "insertAdjacentHTML" not in script
+    assert "row.textContent = entry.name" in script
+    assert "chip.textContent" in script
+
+
+def test_folder_picker_never_reads_a_capped_listing_as_the_whole_folder():
+    script = _new_session_script(web.render_page())
+    assert "data.truncated" in script and "type a path to reach the rest" in script
+
+
+def test_folder_picker_warns_only_on_a_confirmed_untrusted_folder():
+    # trusted is tri-state: null (unknown) must not draw the warning.
+    script = _new_session_script(web.render_page())
+    assert "nsState.trusted === false" in script
+    # A clone under a trusted folder warns too; the text says why.
+    assert "A git repository needs its own trust" in script
+
+
+# --------------------------------------------------------------------------
+# Disable login: an in-page passphrase dialog, not window.prompt() (#186)
+# --------------------------------------------------------------------------
+
+def _disable_login_script(page):
+    start = page.index("// --- Disable login: the passphrase dialog")
+    return page[start:page.index("function logoutDashboard()", start)]
+
+
+def test_page_never_calls_window_prompt():
+    # (#186) Electron implements no window.prompt(): it returns null and
+    # shows nothing, so inside the tray app an action built on it silently
+    # does nothing. The tray's dashboard view has no preload to patch it.
+    page = web.render_page()
+    assert re.search(r"\bprompt\s*\(", page) is None
+
+
+def test_page_disable_login_has_its_own_passphrase_dialog():
+    page = web.render_page()
+    assert ('<div id="login-disable-modal" role="dialog" aria-modal="true" '
+            'aria-label="Disable dashboard login">') in page
+    # A password field, so the passphrase is masked as it is in the other
+    # two login forms (window.prompt() showed it in clear).
+    assert re.search(r'<input[^>]*\bid="loginDisablePass"[^>]*>', page)
+    field = re.search(r'<input[^>]*\bid="loginDisablePass"[^>]*>', page).group(0)
+    assert 'type="password"' in field
+    assert 'autocomplete="current-password"' in field
+    for needle in ('id="login-disable-close"', 'id="login-disable-cancel"',
+                   'id="login-disable-submit"',
+                   'id="loginDisableError" role="alert"'):
+        assert needle in page, needle
+    # Opens like the other modals, and sits above Settings (z-index 100),
+    # which is where the Disable login button lives.
+    assert "#login-disable-modal.open { display: flex; }" in page
+    css = page[page.index("#login-disable-modal {"):]
+    assert "z-index: 110" in css[:css.index("}")]
+
+
+def test_page_disable_login_posts_the_passphrase_from_the_dialog():
+    script = _disable_login_script(web.render_page())
+    # The Settings button still calls disableLogin(); it opens the dialog
+    # and focuses the field instead of asking the browser for a prompt.
+    opener = script[script.index("function disableLogin()"):
+                    script.index("function closeDisableLogin()")]
+    assert 'classList.add("open")' in opener and ".focus()" in opener
+    assert "fetch(" not in opener
+    submit = script[script.index("function submitDisableLogin()"):]
+    assert "'/api/dashboard-auth'" in submit
+    assert "JSON.stringify({op: 'disable', current: pp})" in submit
+    assert "'Content-Type': 'application/json'" in submit
+
+
+def test_page_disable_login_reports_failure_inside_the_dialog():
+    # A wrong passphrase is answered where the user is looking, and the
+    # server's message is written as text, never as markup.
+    script = _disable_login_script(web.render_page())
+    assert "innerHTML" not in script and "insertAdjacentHTML" not in script
+    assert "err.textContent = text" in script
+    assert "alert(" not in script
+
+
+def test_page_disable_login_dialog_closes_without_keeping_the_passphrase():
+    script = _disable_login_script(web.render_page())
+    close = script[script.index("function closeDisableLogin()"):
+                   script.index("function submitDisableLogin()")]
+    assert 'classList.remove("open")' in close
+    assert 'getElementById("loginDisablePass").value = ""' in close
+    # Backdrop click and the two buttons dismiss it.
+    assert 'if (e.target === this) { closeDisableLogin(); }' in script
+    assert '"login-disable-close").addEventListener("click", closeDisableLogin)' in script
+    assert '"login-disable-cancel").addEventListener("click", closeDisableLogin)' in script
+
+
+def test_page_escape_closes_the_disable_dialog_and_leaves_settings_open():
+    # The dialog stacks on the Settings modal, whose own Escape handler is
+    # a bubble-phase listener on document. This one runs in the capture
+    # phase and stops the event, so one Escape closes one layer.
+    script = _disable_login_script(web.render_page())
+    handler = script[script.index('document.addEventListener("keydown"'):]
+    handler = handler[:handler.index("}, true);") + len("}, true);")]
+    assert 'e.key !== "Escape"' in handler
+    assert "e.stopPropagation()" in handler
+    assert "closeDisableLogin()" in handler
+
+
+def test_page_enter_in_the_passphrase_field_submits_the_dialog():
+    script = _disable_login_script(web.render_page())
+    assert re.search(
+        r'"loginDisablePass"\)\.addEventListener\("keydown", function \(e\) \{\s*'
+        r'if \(e\.key === "Enter"\) \{ e\.preventDefault\(\); submitDisableLogin\(\); \}',
+        script)
+
+
+# --------------------------------------------------------------------------
+# The "Reauth in progress" badge reopens the sign-in step (#95)
+# --------------------------------------------------------------------------
+
+def _auth_badge_script(page):
+    start = page.index("function renderAuthBadge(data)")
+    return page[start:page.index("function formatDuration(", start)]
+
+
+def _reauth_in_progress_branch(page):
+    script = _auth_badge_script(page)
+    return script[script.index("  if (url) {"):script.index("  if (state === 'expiring')")]
+
+
+def test_reauth_in_progress_badge_reopens_the_sign_in_step():
+    # (#95) A reload in the middle of a reauth, or a tap on Cancel, closed
+    # the modal for good: the badge said a reauth was in progress and gave
+    # no way back to the link and the code box.
+    page = web.render_page()
+    branch = _reauth_in_progress_branch(page)
+    assert "badge.onclick = function () { reopenReauth(url); };" in branch
+    reopen = page[page.index("function reopenReauth(url)"):]
+    reopen = reopen[:reopen.index("\n}\n")]
+    assert "showReauthStep(url);" in reopen
+    assert "getElementById('reauthModal').style.display = 'flex'" in reopen
+    assert "getElementById('reauthCodeInput').focus()" in reopen
+    # Submit is left disabled once a code has been sent; coming back on
+    # purpose has to allow sending another.
+    assert "getElementById('reauthSubmitBtn').disabled = false" in reopen
+
+
+def test_reauth_in_progress_badge_shows_that_it_can_be_pressed():
+    # A phone has no hover: the badge carries a real button, which also
+    # makes it reachable by keyboard. Its click bubbles to the badge.
+    page = web.render_page()
+    branch = _reauth_in_progress_branch(page)
+    assert "badge.appendChild(authBadgeButton('Continue'));" in branch
+    assert "badge.title = " in branch
+    css = page[page.index(".auth-reauth {"):]
+    assert "cursor: pointer" in css[:css.index("}")]
+
+
+def test_reauth_sign_in_step_is_written_as_text_in_one_place():
+    # The URL is scraped from a terminal pane: text and an href attribute,
+    # never markup. The poll and the badge fill the modal the same way.
+    page = web.render_page()
+    step = page[page.index("function showReauthStep(url)"):]
+    step = step[:step.index("\n}\n")]
+    assert "a.textContent = url;" in step
+    assert "a.setAttribute('href', url);" in step
+    assert "getElementById('reauthCodeSection').style.display = 'block'" in step
+    assert "innerHTML" not in step
+    branch = _reauth_in_progress_branch(page)
+    assert "showReauthStep(url);" in branch
+    assert "innerHTML" not in branch
+
+
+def test_auth_badge_click_handler_does_not_outlive_the_reauth_state():
+    # One <span> is reused for every auth state. A handler left on it would
+    # reopen a finished sign-in from the "Login expired" badge.
+    script = _auth_badge_script(web.render_page())
+    reset = script[:script.index("  if (state === 'valid') {")]
+    assert "badge.onclick = null;" in reset
+    assert "badge.removeAttribute('title');" in reset
+
+
+def test_reauth_button_still_starts_a_reauth():
+    page = web.render_page()
+    fn = page[page.index("function reauthButton()"):]
+    fn = fn[:fn.index("\n}\n")]
+    assert "authBadgeButton('Reauth')" in fn
+    assert "btn.onclick = startReauth;" in fn
+
+
+# --------------------------------------------------------------------------
+# The reauth modal is told when its sign-in ends without a login (#94). The
+# timeout only withdrew the URL, so a modal left open kept its link and code
+# box, and Submit answered "No reauth in progress".
+# --------------------------------------------------------------------------
+
+def test_reauth_modal_is_told_when_its_sign_in_times_out():
+    page = web.render_page()
+    script = _auth_badge_script(page)
+    assert "var rs = data.auth_reauth_state;" in script
+    # Only a sign-in this page has seen running can end: a "timed_out" left
+    # over from an earlier flow says nothing about one just started.
+    assert "if (rs === 'active') {" in script
+    assert "reauthLive = true;" in script
+    assert "reauthEnded(rs === 'timed_out');" in script
+    start = page[page.index("function startReauth()"):]
+    start = start[:start.index("\n}\n")]
+    assert "reauthLive = false;" in start
+
+
+def test_reauth_ended_notice_replaces_the_link_and_the_code_box():
+    page = web.render_page()
+    fn = page[page.index("function reauthEnded(timedOut)"):]
+    fn = fn[:fn.index("\n}\n")]
+    # A modal that is closed is left alone; the badge already says expired.
+    assert "modal.style.display !== 'flex'" in fn
+    assert "timed out" in fn
+    assert "getElementById('reauthCodeSection').style.display = 'none'" in fn
+    assert "removeAttribute('href')" in fn
+    assert "getElementById('reauthRestartBtn').hidden = false" in fn
+    assert "innerHTML" not in fn
+    assert 'id="reauthRestartBtn"' in page
+    assert 'onclick="startReauth()" hidden' in page
+
+
+def test_reauth_start_again_button_goes_away_with_a_new_sign_in():
+    page = web.render_page()
+    for name in ("function startReauth()", "function showReauthStep(url)"):
+        fn = page[page.index(name):]
+        fn = fn[:fn.index("\n}\n")]
+        assert "getElementById('reauthRestartBtn').hidden = true" in fn, name
+
+
+def test_a_new_sign_in_starts_with_a_usable_code_box():
+    # Submit is left disabled once a code is sent. A sign-in started after
+    # that one ended must not inherit the dead button or the old code.
+    page = web.render_page()
+    fn = page[page.index("function startReauth()"):]
+    fn = fn[:fn.index("\n}\n")]
+    assert "getElementById('reauthSubmitBtn').disabled = false" in fn
+    assert "getElementById('reauthCodeInput').value = ''" in fn
+
+
+# --------------------------------------------------------------------------
+# The keep-awake header badge (sessions v21): whether crr is holding the
+# machine awake, which `crr power` and `crr doctor` could say and the
+# dashboard could not.
+# --------------------------------------------------------------------------
+
+def _fn(page, name):
+    fn = page[page.index(name):]
+    return fn[:fn.index("\n}\n")]
+
+
+def test_header_has_a_keep_awake_badge_hidden_until_the_server_speaks():
+    page = web.render_page()
+    assert '<span id="awakeBadge" class="badge awake-badge" hidden></span>' in page
+    header = page[page.index("<header>"):page.index("</header>")]
+    assert 'id="awakeBadge"' in header
+    assert "if (payload) renderAwakeBadge(payload);" in page
+
+
+def test_keep_awake_badge_is_three_states_and_a_partial_hold_is_its_own():
+    page = web.render_page()
+    assert 'var AWAKE_LABEL = { holding: "awake: on", not_holding: "awake: off", unknown: "awake: ?" };' in page
+    fn = _fn(page, "function renderAwakeBadge(data)")
+    # A payload without the field (an older server) draws nothing, rather
+    # than "off".
+    assert "badge.hidden = true;" in fn
+    # Holding half of what was asked must not look like a complete hold.
+    assert '"awake: partial"' in fn
+    for css in (".awake-holding", ".awake-partial", ".awake-not-holding", ".awake-unknown"):
+        assert css + " {" in page, css
+
+
+def test_keep_awake_badge_explains_itself_on_long_press_and_hover():
+    page = web.render_page()
+    fn = _fn(page, "function renderAwakeBadge(data)")
+    assert 'badge.setAttribute("data-help", help);' in fn
+    assert "badge.title = help;" in fn
+    # The server's reason is untrusted text (it crossed a state file).
+    assert "innerHTML" not in fn
+    assert "innerHTML" not in _fn(page, "function awakeHelp(k)")
+    # The long-press detector listens on the header badge too: it used to be
+    # wired to the session list only.
+    assert 'lpWire(document.getElementById("sessions"));' in page
+    assert 'lpWire(document.getElementById("awakeBadge"));' in page
+
+
+def test_keep_awake_help_says_what_each_state_means():
+    page = web.render_page()
+    fn = _fn(page, "function awakeHelp(k)")
+    assert "crr power --release" in fn                   # a hold is never a trap
+    assert "asked for and not obtained" in fn            # the partial hold
+    assert "not a claim that nothing is held" in fn      # unknown is not off
+    assert "Closing the lid" in fn                       # what "sleep" does not cover
+
+
+# --------------------------------------------------------------------------
+# State filters in the Show dropdown, with counts, and the Claude Code
+# version on each card (tray design 2026-11-05, "Dashboard additions";
+# sessions v22).
+# --------------------------------------------------------------------------
+
+def test_show_dropdown_has_every_card_state_and_keeps_its_old_options():
+    page = web.render_page()
+    sel = page[page.index('<select id="filter">'):]
+    sel = sel[:sel.index("</select>")]
+    import re
+    assert re.findall(r'<option value="([a-z]+)">([^<]+)</option>', sel) == [
+        ("all", "All"), ("live", "Live"), ("attached", "Attached"),
+        ("restored", "Restored"), ("ghost", "Ghost"), ("crashed", "Crashed"),
+        # Added to, not replaced: the two options that were already here.
+        ("active", "Not crashed"), ("unreachable", "Phone: not connected"),
+    ]
+
+
+def test_state_filters_split_parked_the_way_the_badge_does():
+    page = web.render_page()
+    fn = _fn(page, "function cardState(s)")
+    # One rule for the badge and the filter: parked with a client attached is
+    # "attached", parked with none is "restored".
+    assert 'if (s.state === "parked") return (s.attached ? "attached" : "restored");' in fn
+    assert "return s.state;" in fn
+    match = _fn(page, "function filterMatches(key, s)")
+    assert 'if (key === "all") return true;' in match
+    assert 'if (key === "active") return s.state !== "crashed";' in match
+    assert 'if (key === "unreachable") return s.remote_control === "unreachable";' in match
+    assert "return cardState(s) === key;" in match
+    # The search scope still applies on top, in one place.
+    passes = _fn(page, "function passesFilter(s)")
+    assert "searchMatchSids" in passes and "return filterMatches(filterKey, s);" in passes
+
+
+def test_each_show_option_carries_its_count():
+    page = web.render_page()
+    fn = _fn(page, "function renderFilterCounts()")
+    # Counted inside the search scope, so a count is what picking that
+    # option would show, and the five states add up to All.
+    assert "searchMatchSids" in fn
+    assert 'var text = label + " (" + n + ")";' in fn
+    # Only written when it changed: the list re-renders every poll, and
+    # rewriting an open <select>'s options makes some pickers jump.
+    assert "if (opt.textContent !== text) opt.textContent = text;" in fn
+    assert "renderFilterCounts();" in _fn(page, "function render(payload)")
+    # The label is read from the markup once, not from the counted text.
+    assert 'opt.getAttribute("data-label")' in fn
+
+
+def test_card_shows_the_claude_code_version_when_there_is_one():
+    page = web.render_page()
+    assert "if (s.claude_version) {" in page
+    block = page[page.index("if (s.claude_version) {"):]
+    block = block[:block.index("\n  }\n")]
+    assert 'fieldLabel("version")' in block
+    assert "ver.textContent = s.claude_version;" in block      # untrusted -> text
+    assert "innerHTML" not in block
+    assert ".ccver {" in page
+
+
+def test_controls_row_wraps_instead_of_running_off_a_phone():
+    # The counts make the Show select wider ("Phone: not connected (12)"),
+    # and at 390px Show + Sort + Group no longer fit on one line.
+    page = web.render_page()
+    rule = page[page.index("#controls {"):]
+    assert "flex-wrap: wrap;" in rule[:rule.index("}")]

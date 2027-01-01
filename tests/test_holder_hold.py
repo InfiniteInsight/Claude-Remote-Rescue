@@ -70,3 +70,22 @@ def test_validator_rejects_malformed_records():
                 {"v": 1, "mode": "stop", "set_at": "x"}):
         with pytest.raises(contracts.ContractError):
             contracts.validate_holder_hold(bad)
+
+
+@pytest.mark.parametrize("version", [True, 1.0, "1", None, [1]])
+def test_the_version_must_be_the_integer_itself(version):
+    # `True == 1` and `1.0 == 1` in Python, so a bare `!=` let both through
+    # where the tray app's reader (tray/src/main/hold.ts, `v !== 1`) refuses
+    # `true`. Two readers of one file must agree on whether it holds.
+    rec = {"v": version, "mode": "stop", "set_at": _NOW}
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_holder_hold(rec)
+    assert hh.holds(rec, now=_NOW, machine_boot=_BOOT) is False
+    assert "unrecognized" in hh.describe(rec, now=_NOW, machine_boot=_BOOT)
+
+
+def test_exact_version_is_the_one_strict_comparison():
+    assert contracts.exact_version(1, 1) is True
+    assert contracts.exact_version(2, 1) is False
+    for not_an_int in (True, False, 1.0, "1", None, [1], {"v": 1}):
+        assert contracts.exact_version(not_an_int, 1) is False

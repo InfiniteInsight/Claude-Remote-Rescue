@@ -196,3 +196,136 @@ code {
 .message {
   overflow-wrap: anywhere;
 }
+
+/* ---- Logs ---- */
+
+.log {
+  box-sizing: border-box;
+  /* The window below the tab bar, less the panel's padding and the picker row. */
+  height: calc(100vh - var(--tab-bar-height) - 6.5rem);
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-family: 'Cascadia Mono', Consolas, ui-monospace, monospace;
+  font-size: 0.8rem;
+  line-height: 1.35;
+  white-space: pre;
+  user-select: text;
+}
+
+/* ---- Settings ---- */
+
+.notice {
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  margin: 0 0 0.75rem;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+/* crr's refusals can be two lines; keep the break. */
+#settings-banner {
+  white-space: pre-line;
+}
+
+.setting-group {
+  margin: 0 0 1.25rem;
+  padding: 0;
+  border: none;
+}
+
+.setting-group legend {
+  padding: 0;
+  margin-bottom: 0.25rem;
+  font-weight: 600;
+  text-transform: capitalize;
+}
+
+.setting {
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.setting-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+}
+
+.setting-head label {
+  font-weight: 500;
+}
+
+.setting-origin {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 0.85rem;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.setting-origin.changed {
+  color: var(--accent);
+}
+
+.setting-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.35rem;
+}
+
+.setting-controls input[type='text'],
+.setting-controls input[type='number'],
+.setting-controls textarea {
+  flex: 1;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 0.35rem 0.5rem;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font: inherit;
+}
+
+.setting-controls textarea {
+  min-height: 3.5rem;
+  resize: vertical;
+  font-family: 'Cascadia Mono', Consolas, ui-monospace, monospace;
+  font-size: 0.85rem;
+}
+
+.setting-controls .switch {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.setting-controls button {
+  padding: 0.3rem 0.75rem;
+  flex: none;
+}
+
+.setting-controls input:disabled,
+.setting-controls textarea:disabled {
+  opacity: 0.6;
+}
+
+.setting-note {
+  margin: 0.3rem 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.setting-error {
+  margin: 0.3rem 0 0;
+  color: var(--off);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}

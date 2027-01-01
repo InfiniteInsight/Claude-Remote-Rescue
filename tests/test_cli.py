@@ -12,6 +12,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -29,7 +30,7 @@ from crr.core import dashboard_auth
 from crr.core import discovery
 from crr.core.archive import ArchiveStore
 from crr.core.journal import JournalStore, new_entry
-from crr.core.ports import ResumeProcess
+from crr.core.ports import ResumeProcess, RunningSessions
 
 
 @pytest.mark.skipif(platform.system() != "Linux", reason="journald source is Linux-selected")
@@ -49,7 +50,8 @@ def test_diagnose_degrades_cleanly_when_journald_absent(monkeypatch, capsys):
     # F11: params carries the generating caps/lookback/timeout even when the
     # source degraded — the lineage is about what was ASKED, not just answered.
     assert set(payload["params"]) == {
-        "lookback_boots", "event_cap", "line_cap", "scan_cap", "timeout_seconds"}
+        "lookback_boots", "event_cap", "line_cap", "scan_cap", "window_minutes",
+        "timeout_seconds"}
 
 
 def test_select_diag_source_uses_windows_wsl_source_when_journald_absent(monkeypatch):
@@ -90,6 +92,7 @@ def test_diagnostics_params_named_per_source_semantics():
         "event_cap": config.get("diagnose_event_cap"),
         "line_cap": config.get("diagnose_line_cap"),
         "scan_cap": config.get("diagnose_scan_cap"),
+        "window_minutes": config.get("diagnose_window_minutes"),
         "timeout_seconds": config.get("interop_timeout_seconds"),
     }
     assert cli._diagnostics_params(cli.diagnostics_macos, config) == {
@@ -1418,6 +1421,31 @@ def test_set_bad_value_exits_2_with_a_message(tmp_path, monkeypatch, capsys):
     assert not (sd / "config_overrides.json").exists()
 
 
+@pytest.mark.parametrize("key,value", [
+    ("dashboard_port", "0"), ("dashboard_port", "99999"),
+    ("zombie_strikes", "-1"), ("watchdog_interval_seconds", "0"),
+    ("logs_default_lines", "-5"), ("takeover_poll_seconds", "0"),
+])
+def test_set_refuses_an_out_of_range_value_like_a_bad_type(
+        tmp_path, monkeypatch, capsys, key, value):
+    # #183: exit 2 with a message and nothing written, as for a wrong type.
+    sd = _config_sd(tmp_path, monkeypatch)
+    assert cli.main(["config", "set", "--", key, value]) == 2
+    cap = capsys.readouterr()
+    assert key in cap.err
+    assert "must be" in cap.err
+    assert "Traceback" not in cap.err
+    assert cap.out == ""
+    assert not (sd / "config_overrides.json").exists()
+
+
+def test_set_accepts_a_zero_that_means_off(tmp_path, monkeypatch, capsys):
+    sd = _config_sd(tmp_path, monkeypatch)
+    assert cli.main(["config", "set", "recall_per_session_cap", "0"]) == 0
+    assert json.loads((sd / "config_overrides.json").read_text())["values"] == {
+        "recall_per_session_cap": 0}
+
+
 def test_set_refuses_a_fixed_key(tmp_path, monkeypatch, capsys):
     sd = _config_sd(tmp_path, monkeypatch)
     for action in (["set", "reply_tail_lines", "10"], ["unset", "reply_tail_lines"]):
@@ -1473,7 +1501,7 @@ def test_set_names_the_restart_for_a_web_key(tmp_path, monkeypatch, capsys):
     assert cli.main(["config", "set", "zombie_strikes", "7"]) == 0
     cap = capsys.readouterr()
     assert "(takes effect: restart-web)" in cap.out
-    assert "systemctl --user restart crr-web" in cap.err
+    assert "crr service restart --service web" in cap.err
 
 
 @pytest.mark.parametrize("web_props", [
@@ -1489,7 +1517,7 @@ def test_restart_web_hint_reinstalls_first_unless_the_restart_spares_sessions(
     assert cli.main(["config", "set", "zombie_strikes", "7"]) == 0
     assert capsys.readouterr().err == (
         "crr config: run `crr systemd --install`, then "
-        "`systemctl --user restart crr-web` for this to take effect\n")
+        "`crr service restart --service web` for this to take effect\n")
 
 
 def test_restart_web_hint_is_the_bare_restart_when_it_spares_sessions(
@@ -1499,13 +1527,13 @@ def test_restart_web_hint_is_the_bare_restart_when_it_spares_sessions(
                         lambda timeout: {"LoadState": "loaded", "KillMode": "process"})
     assert cli.main(["config", "set", "zombie_strikes", "7"]) == 0
     assert capsys.readouterr().err == (
-        "crr config: run `systemctl --user restart crr-web` for this to take effect\n")
+        "crr config: run `crr service restart --service web` for this to take effect\n")
 
 
 def test_set_names_the_command_for_each_apply_kind(tmp_path, monkeypatch, capsys):
     _config_sd(tmp_path, monkeypatch)
     assert cli.main(["config", "set", "power_block_max_hours", "5"]) == 0
-    assert "systemctl --user restart crr-awake" in capsys.readouterr().err
+    assert "crr service restart --service awake" in capsys.readouterr().err
     assert cli.main(["config", "set", "dashboard_port", "9000"]) == 0
     assert "crr systemd --install" in capsys.readouterr().err
     assert cli.main(["config", "set", "power_block", "off"]) == 0
@@ -1683,6 +1711,61 @@ def test_a_bad_list_in_config_toml_does_not_crash_effective(tmp_path, monkeypatc
     assert payload["keys"]["host_allowlist_extras"]["origin"] == "default"
 
 
+@pytest.mark.parametrize("toml", [
+    "dashboard_port = 0\n",
+    "dashboard_port = 99999\n",
+    "logs_default_lines = -5\n",
+    "watchdog_interval_seconds = 0\n",
+])
+def test_an_out_of_range_value_in_config_toml_falls_back_like_a_bad_type(
+        tmp_path, monkeypatch, capsys, toml):
+    # #183: the same handling as a wrong-typed entry. The file is set aside
+    # with a warning, every command keeps running on the defaults, and the
+    # payload says it is degraded.
+    _config_sd(tmp_path, monkeypatch, toml=toml + "zombie_strikes = 4\n")
+    key = toml.split(" =")[0]
+    config = cli._load_config()                      # never raises
+    assert config.get(key) == cfg.DEFAULTS[key]
+    assert config.get("zombie_strikes") == cfg.DEFAULTS["zombie_strikes"]
+    cap = capsys.readouterr()
+    assert "ignoring bad config" in cap.err
+    assert key in cap.err and "must be" in cap.err
+    assert cli.main(["config", "--effective", "--json"]) == 0
+    cap = capsys.readouterr()
+    assert "Traceback" not in cap.err
+    payload = json.loads(cap.out)
+    contracts.validate_config_payload(payload)
+    assert payload["degraded"] is True
+    assert payload["keys"][key]["origin"] == "default"
+    assert payload["keys"][key]["value"] == cfg.DEFAULTS[key]
+
+
+def test_an_out_of_range_value_in_the_overlay_is_dropped_alone(
+        tmp_path, monkeypatch, capsys):
+    # The overlay drops bad values one at a time (as for a wrong type).
+    sd = _config_sd(tmp_path, monkeypatch, toml=None)
+    (sd / "config_overrides.json").write_text(
+        '{"v": 1, "values": {"dashboard_port": 0, "zombie_strikes": 7}}',
+        encoding="utf-8")
+    assert cli._load_config().get("dashboard_port") == cfg.DEFAULTS["dashboard_port"]
+    assert cli.main(["config", "--effective", "--json"]) == 0
+    cap = capsys.readouterr()
+    payload = json.loads(cap.out)
+    contracts.validate_config_payload(payload)
+    assert payload["keys"]["dashboard_port"]["origin"] == "default"
+    assert payload["keys"]["zombie_strikes"]["origin"] == "override"
+    assert "Traceback" not in cap.err
+
+
+def test_doctor_reports_an_out_of_range_config_toml_and_carries_on(
+        tmp_path, monkeypatch, capsys):
+    _config_sd(tmp_path, monkeypatch, toml="dashboard_port = 0\n")
+    cli.main(["doctor"])
+    cap = capsys.readouterr()
+    assert "dashboard_port" in cap.out and "between 1 and 65535" in cap.out
+    assert "Traceback" not in cap.err
+
+
 def _strict_json(text):
     """json.loads that refuses NaN and Infinity, as the tray's JSON.parse does."""
     def refuse(constant):
@@ -1840,6 +1923,7 @@ def _live_entry(pid, boot_id):
         "revived_boot": None,
         "revived_at": None,
         "host_deaths": 0,
+        "origin": None,
     }
 
 
@@ -1870,8 +1954,8 @@ def test_status_json_says_when_a_crashed_session_is_running_elsewhere(tmp_path, 
     JournalStore(tmp_path).write(cli.discovery.build_adopted_entry(
         sid, "/home/u/proj", "2026-08-03T00:00:00+00:00", shell="fish"))
     monkeypatch.setattr(cli, "_live_tmux_sessions", lambda config: set())
-    monkeypatch.setattr(cli.process_probe.PsProcessController, "resume_session_ids",
-                        lambda self: {sid})
+    monkeypatch.setattr(cli.process_probe.PsProcessController, "running_sessions",
+                        lambda self: RunningSessions(frozenset({sid}), frozenset()))
     assert cli.main(["status", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["sessions"][0]["running_elsewhere"] is True
@@ -2014,6 +2098,109 @@ def test_status_json_remote_control_is_unknown_when_watch_is_disabled(tmp_path, 
 
     assert cli.main(["status", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["sessions"][0]["remote_control"] == "unknown"
+
+
+# --- the Claude Code version per card (sessions contract v22) ---------------
+
+def _vstate(version, *, pid):
+    return session_state.SessionState(
+        pid=pid, bridge_session_id="bridge-abc", field_present=True,
+        status="idle", waiting_for="", version=version)
+
+
+def test_claude_versions_needs_the_same_pid_match_as_reachability():
+    entries = [
+        {"pid": 1, "claude": {"session_id": "a"}},     # state pid is its claude
+        {"pid": 2, "claude": {"session_id": "b"}},     # state pid is a stranger's
+        {"pid": 3, "claude": {"session_id": "c"}},     # no state file
+        {"pid": 4, "claude": {"session_id": "d"}},     # matched, version unreadable
+        {"pid": 5, "claude": None},                    # a plain shell
+    ]
+    states = {"a": _vstate("2.1.358", pid=77), "b": _vstate("2.0.1", pid=88),
+              "d": _vstate(None, pid=99)}
+    owners = {1: [77], 2: [55], 4: [99]}
+    assert cli._claude_versions(entries, owners, states) == {1: "2.1.358"}
+
+
+def test_claude_versions_of_two_entries_sharing_a_sid_goes_to_the_one_that_runs_it():
+    entries = [{"pid": 1, "claude": {"session_id": "a"}},
+               {"pid": 2, "claude": {"session_id": "a"}}]
+    assert cli._claude_versions(
+        entries, {2: [77]}, {"a": _vstate("2.1.358", pid=77)}) == {2: "2.1.358"}
+
+
+@pytest.mark.skipif(platform.system() not in ("Linux", "Darwin"), reason="needs the boot-identity adapter (Linux or macOS)")
+def test_status_json_reports_the_claude_code_version_of_a_matched_process(tmp_path, monkeypatch, capsys):
+    boot_id = boot_identity.detect().current()
+    shell_pid = os.getpid()
+    JournalStore(tmp_path).write(_live_entry(pid=shell_pid, boot_id=boot_id))
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    _no_tail_facts(monkeypatch)
+    reads = []
+    monkeypatch.setattr(cli.session_state, "read_all",
+                        lambda: (reads.append(1), {_SID: _vstate("2.1.358", pid=4242)})[1])
+    monkeypatch.setattr(process_probe.PsProcessProbe, "claude_pids",
+                        lambda self, pids: {shell_pid: [4242]})
+
+    assert cli.main(["status", "--json"]) == 0
+    card = json.loads(capsys.readouterr().out)["sessions"][0]
+    assert card["claude_version"] == "2.1.358"
+    assert card["remote_control"] == "reachable"
+    # ONE directory scan feeds both the version and the reachability badge.
+    assert len(reads) == 1
+
+
+@pytest.mark.skipif(platform.system() not in ("Linux", "Darwin"), reason="needs the boot-identity adapter (Linux or macOS)")
+def test_status_json_claude_version_is_null_for_a_state_file_that_is_not_ours(tmp_path, monkeypatch, capsys):
+    boot_id = boot_identity.detect().current()
+    JournalStore(tmp_path).write(_live_entry(pid=os.getpid(), boot_id=boot_id))
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    _no_tail_facts(monkeypatch)
+    monkeypatch.setattr(cli.session_state, "read_all",
+                        lambda: {_SID: _vstate("2.1.358", pid=4242)})
+    monkeypatch.setattr(process_probe.PsProcessProbe, "claude_pids",
+                        lambda self, pids: {})
+
+    assert cli.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["sessions"][0]["claude_version"] is None
+
+
+@pytest.mark.skipif(platform.system() not in ("Linux", "Darwin"), reason="needs the boot-identity adapter (Linux or macOS)")
+def test_status_json_reports_the_version_with_the_remote_control_watch_off(tmp_path, monkeypatch, capsys):
+    # The watch switch turns off the phone-link diagnosis. Which Claude Code
+    # a session runs is not part of it.
+    boot_id = boot_identity.detect().current()
+    shell_pid = os.getpid()
+    JournalStore(tmp_path).write(_live_entry(pid=shell_pid, boot_id=boot_id))
+    (tmp_path / "config.toml").write_text("remote_control_watch = false\n", encoding="utf-8")
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    _no_tail_facts(monkeypatch)
+    monkeypatch.setattr(cli.session_state, "read_all",
+                        lambda: {_SID: _vstate("2.1.358", pid=4242)})
+    monkeypatch.setattr(process_probe.PsProcessProbe, "claude_pids",
+                        lambda self, pids: {shell_pid: [4242]})
+
+    assert cli.main(["status", "--json"]) == 0
+    card = json.loads(capsys.readouterr().out)["sessions"][0]
+    assert card["claude_version"] == "2.1.358"
+    assert card["remote_control"] == "unknown"
+
+
+def test_web_provider_reports_the_claude_code_version_from_one_read(tmp_path, monkeypatch):
+    captured = _web_captured(monkeypatch, tmp_path)
+    boot_id = boot_identity.detect().current()
+    shell_pid = os.getpid()
+    JournalStore(tmp_path).write(_live_entry(pid=shell_pid, boot_id=boot_id))
+    _no_tail_facts(monkeypatch)
+    reads = []
+    monkeypatch.setattr(cli.session_state, "read_all",
+                        lambda: (reads.append(1), {_SID: _vstate("2.1.358", pid=4242)})[1])
+    monkeypatch.setattr(process_probe.PsProcessProbe, "claude_pids",
+                        lambda self, pids: {shell_pid: [4242]})
+
+    card = captured["provider"]()["sessions"][0]
+    assert card["claude_version"] == "2.1.358"
+    assert len(reads) == 1
 
 
 def test_reachability_lookup_is_skipped_entirely_when_watch_is_off():
@@ -2862,7 +3049,9 @@ def test_revive_reads_the_exit_log(tmp_path, monkeypatch):
     _revive_with_stub_tmux(monkeypatch, tmp_path)
     monkeypatch.setattr(cli.reviver, "revive_crashed", spy)
     assert cli.main(["revive"]) == 0
-    assert isinstance(seen["exits"], cli.transcript_source.RealExitLog)
+    # (#170) The history file, and crr's own record of SessionEnd hook ends.
+    assert [type(s) for s in seen["exits"].sources] == [
+        cli.transcript_source.RealExitLog, cli.session_end.SessionEndStore]
 
 
 def test_revive_omits_the_left_alone_line_when_none(tmp_path, monkeypatch, capsys):
@@ -4093,6 +4282,27 @@ def test_rescued_reports_none(tmp_path, monkeypatch, capsys):
     assert "no rescued sessions" in capsys.readouterr().out
 
 
+def test_rescued_refuses_loudly_on_a_platform_without_boot_identity(
+        tmp_path, monkeypatch, capsys):
+    # `crr rescued` never reads the boot id, but it still asks for the
+    # adapter: on a platform crr cannot identify a boot on, every "restored
+    # after the last reboot" claim is unfounded, so it exits 2 with the
+    # adapter's own message instead of printing "no rescued sessions".
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+
+    def _unsupported():
+        raise NotImplementedError("no boot-identity adapter for 'Plan9' yet")
+
+    monkeypatch.setattr(cli.boot_identity, "detect", _unsupported)
+    monkeypatch.setattr(cli.tmux, "RealTmux", _FakeTmuxRescued)
+
+    rc = cli.main(["rescued"])
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert "crr rescued: no boot-identity adapter for 'Plan9' yet" in err
+    assert "no rescued sessions" not in out
+
+
 class _FakeTmuxUnknown:
     """F16: available() but list_sessions() can't determine liveness."""
 
@@ -4807,6 +5017,105 @@ def test_rescue_check_revives_archived_sessions_before_scanning(tmp_path, monkey
     assert "reopened 99" in out
 
 
+class _FakeTmuxReviveWithPane(_FakeTmuxRevive):
+    """Like the real adapter once a session is up: the pane pid is known."""
+
+    def session_pid(self, name):
+        return 7000 if name in self._live else None
+
+
+def test_reboot_pid_reuse_without_the_watchdog_ends_visible_everywhere(
+        tmp_path, monkeypatch, capsys):
+    """#100 and #101 as one chain, driven through the real commands and with
+    NO `crr revive` (the watchdog) anywhere in it:
+
+    1. before the reboot a conversation is journaled on pid 4242;
+    2. after it, a new shell comes up on the SAME pid and registers, which
+       archives the old entry as superseded-on-register;
+    3. that shell's startup `crr rescue-check` is the only thing that runs.
+
+    The conversation must come back in tmux, get a journal entry of its own
+    (beside the new shell's, not over it), leave the archive, and be offered —
+    which is what puts it on the dashboard and in `crr rescued`."""
+    monkeypatch.setattr(cli.transcript_source, "RealTranscriptSource", _UnknownTranscripts)
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.boot_identity, "detect", lambda: _FakeBoot())
+    fake_tmux = _FakeTmuxReviveWithPane()
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda *a, **k: fake_tmux)
+    monkeypatch.setattr(cli.process_probe, "PsProcessProbe",
+                        lambda t: type("P", (), {
+                            "is_alive": lambda s, pid: pid == 4242,
+                            "has_controlling_tty": lambda s, pid: pid == 4242,
+                            "controlling_ttys": lambda s, pids: {4242} & set(pids),
+                            "claude_pids": lambda s, pids: {},
+                        })())
+    monkeypatch.setattr(cli.process_probe, "PsProcessController",
+                        lambda t: type("C", (), {
+                            "resume_session_ids": lambda s: set(),
+                            "running_sessions": lambda s: RunningSessions(frozenset(), frozenset()),
+                        })())
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    sid = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    store, archive = JournalStore(tmp_path), ArchiveStore(tmp_path)
+    store.write(new_entry(
+        pid=4242, cwd="/home/u/proj", host="tab", shell="zsh",
+        boot_id="pre-reboot-boot", now="2026-07-23T00:00:00Z",
+        claude=_claude_field(sid),
+    ))
+
+    # 2. The new shell registers on the reused pid.
+    assert cli.main(["register", "--pid", "4242", "--cwd", "/home/u/other",
+                     "--shell", "zsh", "--host", "tab"]) == 0
+    assert archive.read(sid)["reason"] == "superseded-on-register"
+    assert store.read(4242)["claude"] is None
+
+    # 3. Its startup check — no watchdog has run, and none will.
+    class _FakeTab:
+        def available(self):
+            return True
+
+    monkeypatch.setattr(cli, "_tab_spawner", lambda config, **k: (_FakeTab(), True))
+    reopen_calls = []
+
+    def fake_reopen(store, archive, tmux_spawner, controller, flags, boot, probe,
+                    pid, now, *, grace, remote_control, tab_spawner, tabs_expected,
+                    crr_bin=None, tab_health=None, restart=True):
+        reopen_calls.append(pid)
+        return SimpleNamespace(ok=True, degraded=False, message=f"reopened {pid}")
+
+    monkeypatch.setattr(cli.ops, "reopen", fake_reopen)
+    assert cli.main(["rescue-check"]) == 0
+    capsys.readouterr()
+
+    name = f"crr-{sid}"
+    assert [c[0] for c in fake_tmux.created] == [name]  # revived, once
+    revived = store.read(7000)  # journaled on its own live pane pid
+    assert revived["claude"]["session_id"] == sid
+    assert revived["tmux_session"] == name
+    assert revived["boot_id"] == "current-boot"
+    assert revived["cwd"] == "/home/u/proj"
+    fresh = store.read(4242)  # the shell that reused the pid is untouched
+    assert fresh["claude"] is None and fresh["cwd"] == "/home/u/other"
+    with pytest.raises(KeyError):
+        archive.read(sid)  # one home, not two
+    assert reopen_calls == [7000]  # the rescue prompt offered it
+
+    # `crr rescued` lists it (same journal scan the dashboard reads) ...
+    assert cli.main(["rescued"]) == 0
+    assert f"#7000 · {sid[:8]} /home/u/proj → {name}" in capsys.readouterr().out
+    # ... and so does the status payload the dashboard is built from.
+    monkeypatch.setattr(cli, "_live_tmux_sessions", lambda config: {name})
+    monkeypatch.setattr(cli, "_attached_tmux_sessions", lambda config: set())
+    _no_tail_facts(monkeypatch)
+    assert cli.main(["status", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    contracts.validate_sessions_payload(payload)
+    cards = {c["pid"]: c for c in payload["sessions"]}
+    assert cards[7000]["sid8"] == sid[:8]
+
+
 def test_rescue_check_fires_after_deregister_clears_markers(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli.transcript_source, "RealTranscriptSource", _UnknownTranscripts)
     """End-to-end: a claude-bearing shell exits (deregister), clearing rescue
@@ -4940,7 +5249,8 @@ def test_rescue_check_revive_pass_knows_what_is_already_running(tmp_path, monkey
     monkeypatch.setattr(cli.reviver, "revive_crashed", spy)
     cli.main(["rescue-check"])
     assert seen["running_sids"] == {"a-running-sid"}
-    assert isinstance(seen["exits"], cli.transcript_source.RealExitLog)  # (#167)
+    assert isinstance(seen["exits"].sources[0], cli.transcript_source.RealExitLog)  # (#167)
+    assert isinstance(seen["exits"].sources[1], cli.session_end.SessionEndStore)    # (#170)
 
 
 def test_exec_seam_is_forbidden_unless_a_test_stubs_it():
@@ -5281,6 +5591,10 @@ class _FakeResumeController:
         if isinstance(self._proc, list):
             return self._proc.pop(0) if len(self._proc) > 1 else self._proc[0]
         return self._proc
+
+    def running_sessions(self):
+        # Asked only when nothing was found, to word the refusal (#160).
+        return RunningSessions(frozenset(), frozenset())
 
     def terminate_group(self, pgid, grace_seconds):
         self._calls.append(("terminate_group", pgid, grace_seconds))
@@ -5690,6 +6004,123 @@ def test_takeover_reaches_a_crashed_session_crr_really_tracked(tmp_path, monkeyp
     assert ok, msg
     assert _killed(calls)
     assert store.read(4242)["claude"]["session_id"] == _TAKEOVER_SID
+
+
+def test_takeover_of_a_session_at_the_strike_cap_says_it_will_be_archived(tmp_path, monkeypatch):
+    # (#164) "Revives once nothing else is running it" is wrong for an entry
+    # sitting at the cap: the next sweep archives it gave-up instead.
+    calls: list = []
+    store = JournalStore(tmp_path)
+    entry = _adopted_placeholder(store)
+    entry["revive_strikes"] = cfg.Config().get("zombie_strikes")
+    store.write(entry)
+
+    ok, msg = _take_over(store, tmp_path, _running_controller(calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert ok, msg
+    assert _killed(calls)
+    assert "revives it" not in msg
+    assert "gave-up" in msg
+    assert "Reopen" in msg
+
+
+def test_takeover_below_the_strike_cap_still_promises_a_revival(tmp_path, monkeypatch):
+    calls: list = []
+    store = JournalStore(tmp_path)
+    entry = _adopted_placeholder(store)
+    entry["revive_strikes"] = cfg.Config().get("zombie_strikes") - 1
+    store.write(entry)
+
+    ok, msg = _take_over(store, tmp_path, _running_controller(calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert ok, msg
+    assert "revives it" in msg
+    assert "gave-up" not in msg
+
+
+def test_takeover_at_the_cap_after_a_host_death_still_promises_a_revival(tmp_path, monkeypatch):
+    # (#138) A revival that died with its host is revived again whatever its
+    # strikes say, so the message must not threaten an archive.
+    calls: list = []
+    store = JournalStore(tmp_path)
+    entry = _adopted_placeholder(store)
+    entry["revive_strikes"] = cfg.Config().get("zombie_strikes")
+    entry["revived_boot"] = "an-earlier-boot"
+    store.write(entry)
+
+    ok, msg = _take_over(store, tmp_path, _running_controller(calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert ok, msg
+    assert "revives it" in msg
+    assert "gave-up" not in msg
+
+
+def test_takeover_refusal_for_a_journaled_session_does_not_say_adopt(tmp_path, monkeypatch):
+    # (#164) Nothing is running it any more. "Adopt without --takeover" can't
+    # work for a session that is already journaled.
+    calls: list = []
+    store = JournalStore(tmp_path)
+    _adopted_placeholder(store)
+
+    ok, msg = _take_over(store, tmp_path, _FakeResumeController(None, calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert not ok
+    assert "adopt" not in msg
+    assert "revives it" in msg
+    assert not _killed(calls)
+
+
+def test_takeover_refusal_after_the_live_process_exits_first(tmp_path, monkeypatch):
+    # (#164) The race itself: running at the first look, gone under the lock.
+    calls: list = []
+    store = JournalStore(tmp_path)
+    _adopted_placeholder(store)
+    proc = ResumeProcess(pid=100, ppid=50, pgid=100)
+
+    ok, msg = _take_over(store, tmp_path, _FakeResumeController([proc, None], calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert not ok
+    assert "exited" in msg
+    assert "adopt" not in msg
+    assert "revives it" in msg
+    assert not _killed(calls)
+    assert not any(c[0] == "arm_close" for c in calls)
+
+
+def test_takeover_refusal_at_the_strike_cap_does_not_promise_a_revival(tmp_path, monkeypatch):
+    calls: list = []
+    store = JournalStore(tmp_path)
+    entry = _adopted_placeholder(store)
+    entry["revive_strikes"] = cfg.Config().get("zombie_strikes")
+    store.write(entry)
+    proc = ResumeProcess(pid=100, ppid=50, pgid=100)
+
+    ok, msg = _take_over(store, tmp_path, _FakeResumeController([proc, None], calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert not ok
+    assert "adopt" not in msg
+    assert "revives it" not in msg
+    assert "gave-up" in msg and "Reopen" in msg
+
+
+def test_takeover_refusal_for_an_unjournaled_session_still_says_adopt(tmp_path, monkeypatch):
+    # Not journaled, so a plain adopt is exactly what is left to do.
+    calls: list = []
+    proc = ResumeProcess(pid=100, ppid=50, pgid=100)
+
+    ok, msg = _take_over(JournalStore(tmp_path), tmp_path,
+                         _FakeResumeController([proc, None], calls),
+                         _FakeTakeoverFlags(calls), monkeypatch)
+
+    assert not ok
+    assert "exited" in msg
+    assert "adopt without --takeover" in msg
 
 
 def test_takeover_refuses_when_a_live_shell_sits_beside_the_placeholder(tmp_path, monkeypatch):
@@ -6326,7 +6757,7 @@ def test_web_provider_passes_claude_owners_from_single_snapshot(tmp_path, monkey
             return {1687: [5001], 1957: [5002]}
 
     class FakeController:
-        def resume_session_ids(self): return {sid}
+        def running_sessions(self): return RunningSessions(frozenset({sid}), frozenset())
 
     monkeypatch.setattr(cli.process_probe, "PsProcessProbe", lambda *_a, **_k: FakeProbe())
     monkeypatch.setattr(cli.process_probe, "PsProcessController", lambda *_a, **_k: FakeController())
@@ -6602,8 +7033,8 @@ def test_the_dashboard_poll_says_when_a_session_is_running_elsewhere(tmp_path, m
     JournalStore(tmp_path).write(cli.discovery.build_adopted_entry(
         sid, "/home/u/proj", "2026-08-03T00:00:00+00:00", shell="fish"))
     monkeypatch.setattr(cli, "_live_tmux_sessions", lambda config: set())
-    monkeypatch.setattr(cli.process_probe.PsProcessController, "resume_session_ids",
-                        lambda self: {sid})
+    monkeypatch.setattr(cli.process_probe.PsProcessController, "running_sessions",
+                        lambda self: RunningSessions(frozenset({sid}), frozenset()))
     assert captured["provider"]()["sessions"][0]["running_elsewhere"] is True
 
 
@@ -6648,6 +7079,229 @@ def test_post_reauth_recovery_fires_once_on_expired_to_valid_transition(tmp_path
     assert calls == [1]
     # The pane is torn down as part of cleanup.
     assert "crr-reauth" in fake_tmux.kill_session_calls
+
+
+# --------------------------------------------------------------------------
+# An abandoned reauth times out (#94). Before this, a reauth nobody finished
+# left `_reauth_active` True for the life of the web process: every later
+# attempt answered "already in progress" and its tmux session stayed.
+# --------------------------------------------------------------------------
+
+_REAUTH_PANE = (
+    "If the browser didn't open, visit: "
+    "https://claude.com/cai/oauth/authorize?code=true&client_id=FAKE\n"
+)
+
+
+def _expired_reauth_web(tmp_path, monkeypatch, fake_tmux):
+    """A `crr web` whose host login reads expired, on a clock the test
+    moves. Returns (captured, clock): set ``clock[0]`` to move time."""
+    captured = _web_captured(monkeypatch, tmp_path, fake_tmux)
+    start = 1_700_000_000.0
+    clock = [start]
+    creds_path = tmp_path / ".credentials.json"
+    # Expired for the whole test, however far the clock is moved.
+    _write_creds(creds_path, start, expired=True)
+    monkeypatch.setattr(cli, "_credentials_path", lambda _cfg: creds_path)
+    monkeypatch.setattr("time.time", lambda: clock[0])
+    return captured, clock
+
+
+def test_reauth_timeout_default_is_ten_minutes():
+    assert cfg.Config().get("reauth_timeout_seconds") == 600
+
+
+def test_an_abandoned_reauth_times_out_on_a_later_poll(tmp_path, monkeypatch, capsys):
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    t0 = clock[0]
+
+    assert captured["reauth_provider"]()[0] is True
+    kills_at_start = len(fake_tmux.kill_session_calls)
+
+    # Inside the window nothing changes: the URL is served and a second
+    # attempt is still refused.
+    clock[0] = t0 + 599
+    assert captured["provider"]()["auth_reauth_url"] is not None
+    ok, msg, _deg = captured["reauth_provider"]()
+    assert ok is False and "already in progress" in msg.lower()
+    assert len(fake_tmux.kill_session_calls) == kills_at_start
+    capsys.readouterr()
+
+    # Past it, the next poll gives the flow up: the pane is closed, the URL
+    # is withdrawn, and the skip is said out loud.
+    clock[0] = t0 + 601
+    payload = captured["provider"]()
+    assert payload["auth_reauth_url"] is None
+    assert payload["auth_state"] == "expired"
+    assert fake_tmux.kill_session_calls[kills_at_start:] == ["crr-reauth"]
+    err = capsys.readouterr().err
+    assert "reauth abandoned" in err and "600" in err
+
+    # Said once, not on every poll after.
+    captured["provider"]()
+    assert "reauth abandoned" not in capsys.readouterr().err
+
+    # And a new attempt is accepted.
+    ok, _msg, _deg = captured["reauth_provider"]()
+    assert ok is True
+    assert len(fake_tmux.new_session_calls) == 2
+
+
+def test_the_payload_says_when_a_reauth_timed_out(tmp_path, monkeypatch):
+    """(#94) A modal left open has to be told its sign-in is gone. The state
+    stays "timed_out" on later polls, so every device showing that modal
+    sees it, until a new reauth starts."""
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+
+    assert captured["provider"]()["auth_reauth_state"] == "none"
+    assert captured["reauth_provider"]()[0] is True
+    assert captured["provider"]()["auth_reauth_state"] == "active"
+
+    clock[0] += 601
+    assert captured["provider"]()["auth_reauth_state"] == "timed_out"
+    assert captured["provider"]()["auth_reauth_state"] == "timed_out"
+
+    assert captured["reauth_provider"]()[0] is True
+    assert captured["provider"]()["auth_reauth_state"] == "active"
+
+
+def test_a_code_sent_to_a_timed_out_reauth_is_told_why(tmp_path, monkeypatch):
+    """(#94) "No reauth in progress" says nothing to someone looking at a
+    link and a code box."""
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    assert captured["reauth_provider"]()[0] is True
+    clock[0] += 601
+    captured["provider"]()
+
+    ok, msg, _deg = captured["reauth_code_provider"]("abc123")
+    assert ok is False
+    assert "timed out" in msg and "Reauth" in msg
+    assert fake_tmux.send_keys_calls == []
+
+
+def test_a_code_with_no_reauth_ever_started_keeps_the_plain_refusal(tmp_path, monkeypatch):
+    captured, _clock = _expired_reauth_web(tmp_path, monkeypatch, FakeReauthTmux())
+    ok, msg, _deg = captured["reauth_code_provider"]("abc123")
+    assert ok is False and msg == "No reauth in progress"
+
+
+def test_a_finished_login_reports_no_reauth_state(tmp_path, monkeypatch):
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    monkeypatch.setattr(cli, "_post_reauth_recovery", lambda *a, **kw: None)
+    assert captured["provider"]()["auth_state"] == "expired"
+    assert captured["reauth_provider"]()[0] is True
+    assert captured["provider"]()["auth_reauth_state"] == "active"
+
+    _write_creds(tmp_path / ".credentials.json", clock[0], expired=False)
+    payload = captured["provider"]()
+    assert payload["auth_state"] == "valid"
+    assert payload["auth_reauth_state"] == "none"
+
+
+def test_a_stale_reauth_does_not_refuse_a_new_one_before_any_poll(tmp_path, monkeypatch):
+    """The poll is what normally notices, but an attempt that arrives first
+    must not be told "already in progress" about a flow that has timed out."""
+    fake_tmux = FakeReauthTmux()
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    assert captured["reauth_provider"]()[0] is True
+
+    clock[0] += 601
+    ok, _msg, _deg = captured["reauth_provider"]()
+    assert ok is True
+    assert len(fake_tmux.new_session_calls) == 2
+
+
+def test_a_submitted_code_restarts_the_reauth_clock(tmp_path, monkeypatch):
+    """The timeout is for a flow nobody is working on. A code pasted late
+    must not have its pane closed while claude is still exchanging it."""
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    t0 = clock[0]
+    assert captured["reauth_provider"]()[0] is True
+    kills_at_start = len(fake_tmux.kill_session_calls)
+
+    clock[0] = t0 + 500
+    assert captured["reauth_code_provider"]("abc123")[0] is True
+
+    clock[0] = t0 + 700          # 700s after the start, 200s after the code
+    assert captured["provider"]()["auth_reauth_url"] is not None
+    assert len(fake_tmux.kill_session_calls) == kills_at_start
+
+    clock[0] = t0 + 500 + 601    # now the code is the stale one
+    assert captured["provider"]()["auth_reauth_url"] is None
+    assert fake_tmux.kill_session_calls[kills_at_start:] == ["crr-reauth"]
+
+
+def test_a_login_that_finished_is_never_counted_as_abandoned(tmp_path, monkeypatch, capsys):
+    """Nobody polled for longer than the timeout, and the login succeeded
+    meanwhile. The poll that sees both must run the recovery, not drop it."""
+    fake_tmux = FakeReauthTmux()
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    calls = []
+    monkeypatch.setattr(cli, "_post_reauth_recovery", lambda *a, **kw: calls.append(1))
+
+    assert captured["provider"]()["auth_state"] == "expired"
+    assert captured["reauth_provider"]()[0] is True
+    capsys.readouterr()
+
+    clock[0] += 3600
+    _write_creds(tmp_path / ".credentials.json", clock[0], expired=False)
+    assert captured["provider"]()["auth_state"] == "valid"
+    assert calls == [1]
+    assert "reauth abandoned" not in capsys.readouterr().err
+
+
+def test_reauth_timeout_zero_never_gives_up(tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text("reauth_timeout_seconds = 0\n")
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    assert captured["reauth_provider"]()[0] is True
+    kills_at_start = len(fake_tmux.kill_session_calls)
+
+    clock[0] += 30 * 86400
+    assert captured["provider"]()["auth_reauth_url"] is not None
+    assert len(fake_tmux.kill_session_calls) == kills_at_start
+    ok, msg, _deg = captured["reauth_provider"]()
+    assert ok is False and "already in progress" in msg.lower()
+
+
+def test_reauth_timeout_is_read_from_config(tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text("reauth_timeout_seconds = 30\n")
+    fake_tmux = FakeReauthTmux(capture_output=_REAUTH_PANE)
+    captured, clock = _expired_reauth_web(tmp_path, monkeypatch, fake_tmux)
+    assert captured["reauth_provider"]()[0] is True
+
+    clock[0] += 29
+    assert captured["provider"]()["auth_reauth_url"] is not None
+    clock[0] += 2
+    assert captured["provider"]()["auth_reauth_url"] is None
+
+
+def test_a_new_reauth_first_clears_a_pane_left_by_an_earlier_web(tmp_path, monkeypatch):
+    """`crr web` restarted in the middle of a reauth forgets the flow, but
+    its tmux session lives on, and `tmux new-session` refuses a duplicate
+    name. Without clearing it, every later Reauth failed with "is tmux
+    installed?" until someone killed the session by hand on the host."""
+    order = []
+
+    class _Recording(FakeReauthTmux):
+        def kill_session(self, name):
+            order.append(("kill", name))
+            # No such session is the normal case, and real tmux fails on it.
+            raise subprocess.CalledProcessError(1, ["tmux", "kill-session"])
+
+        def new_detached_session(self, name, cwd, argv):
+            order.append(("new", name))
+            super().new_detached_session(name, cwd, argv)
+
+    captured = _web_captured(monkeypatch, tmp_path, _Recording())
+    ok, _msg, _deg = captured["reauth_provider"]()
+    assert ok is True
+    assert order == [("kill", "crr-reauth"), ("new", "crr-reauth")]
 
 
 # --------------------------------------------------------------------------
@@ -8207,6 +8861,7 @@ def test_tunnel_action_provider_none_refuses(tmp_path, monkeypatch):
 
 def test_tunnel_up_starts_active_provider_and_prints_url(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    set_home(monkeypatch, tmp_path)   # no installed crr-web unit to read a port from
     fake = _FakeTunnelProvider()
     monkeypatch.setattr(cli, "_tunnel_provider", lambda config, sel, dashboard_port=None: fake)
     rc = cli.main(["tunnel", "up"])
@@ -8409,7 +9064,7 @@ def test_tunnel_status_names_the_other_provider_when_it_is_also_up(
     active = _FakeTunnelProvider(name="cloudflare")
     other = _FakeTunnelProvider(name="tailscale", health_state="up")
 
-    def pick(config, sel):
+    def pick(config, sel, dashboard_port=None):
         return active if sel.provider == "cloudflare" else other
 
     monkeypatch.setattr(cli, "_tunnel_provider", pick)
@@ -8429,7 +9084,7 @@ def test_tunnel_status_with_none_still_names_a_live_provider(tmp_path, monkeypat
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
     live = _FakeTunnelProvider(name="cloudflare", health_state="up")
 
-    def pick(config, sel):
+    def pick(config, sel, dashboard_port=None):
         return None if sel.provider == "none" else live
 
     monkeypatch.setattr(cli, "_tunnel_provider", pick)
@@ -8784,6 +9439,71 @@ def test_doctor_user_manager_fallback_unknown_stays_unknown(tmp_path, monkeypatc
     assert "unkn" in line and "state unreadable" in line
 
 
+# --- linger state in doctor -------------------------------------------------
+# `boot_linux.linger_enabled` was written to "confirm linger is actually set"
+# and then never called: doctor reported the boot verdict (only knowable after
+# a reboot) and the fallback unit, but not the setting both depend on.
+
+def _doctor_linger_line(tmp_path, monkeypatch, capsys, *, system="Linux",
+                        linger=None, user="evan"):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: system)
+    monkeypatch.setattr(cli.systemd, "user_manager_fallback_state", lambda t: "installed")
+    if user is None:
+        monkeypatch.delenv("USER", raising=False)
+        monkeypatch.delenv("LOGNAME", raising=False)
+    else:
+        monkeypatch.setenv("USER", user)
+    asked = []
+
+    def fake_linger(name):
+        asked.append(name)
+        return linger
+
+    monkeypatch.setattr(cli.boot_linux, "linger_enabled", fake_linger)
+    assert cli.main(["doctor"]) == 0
+    lines = [l for l in capsys.readouterr().out.splitlines() if "] linger" in l]
+    return lines, asked
+
+
+def test_doctor_reports_linger_enabled_on_linux(tmp_path, monkeypatch, capsys):
+    lines, asked = _doctor_linger_line(tmp_path, monkeypatch, capsys, linger=True)
+    (line,) = lines
+    assert "[ok  ]" in line and "enabled" in line
+    assert asked == ["evan"]  # asked about THIS user, once
+
+
+def test_doctor_warns_when_linger_is_off_and_names_the_remedy(tmp_path, monkeypatch, capsys):
+    lines, _asked = _doctor_linger_line(tmp_path, monkeypatch, capsys, linger=False)
+    (line,) = lines
+    assert "[WARN]" in line
+    assert "loginctl enable-linger" in line
+
+
+def test_doctor_linger_unknown_stays_unknown(tmp_path, monkeypatch, capsys):
+    # F16: loginctl failing (routine on WSL2 without a logind session) is
+    # neither "on" nor "off".
+    lines, _asked = _doctor_linger_line(tmp_path, monkeypatch, capsys, linger=None)
+    (line,) = lines
+    assert "[unkn]" in line and "state unreadable" in line
+
+
+def test_doctor_linger_is_unknown_without_a_user_name_and_runs_nothing(
+        tmp_path, monkeypatch, capsys):
+    # No $USER/$LOGNAME: there is no account to ask about, and an empty
+    # argument must never reach loginctl.
+    lines, asked = _doctor_linger_line(tmp_path, monkeypatch, capsys, linger=True, user=None)
+    (line,) = lines
+    assert "[unkn]" in line
+    assert asked == []
+
+
+def test_doctor_has_no_linger_line_off_linux(tmp_path, monkeypatch, capsys):
+    lines, asked = _doctor_linger_line(tmp_path, monkeypatch, capsys,
+                                       system="Darwin", linger=True)
+    assert lines == [] and asked == []
+
+
 def test_reachable_at_boot_install_wsl_also_installs_fallback_unit(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
     simulate_wsl_uid(monkeypatch)  # the WSL path reads os.getuid; Windows has none (#133)
@@ -9041,10 +9761,28 @@ class TestKickSuppressionUsesBothAuthSources:
         assert "auth expired" in err
         assert "suppressing auto-kicks" in err
 
+    def test_the_probe_is_not_spent_when_the_watchdog_is_off(self, tmp_path, capsys):
+        # (#93) Guard 0 exists to stop kicks. With `remote_control_watch`
+        # off there are none to stop, so the step must neither print the
+        # suppression line nor spawn `claude auth status` to decide whether
+        # to print it — on a keychain host that was one node start per
+        # watchdog tick, for nothing.
+        status = _StubAuthStatus(False)
+        cli._kick_dropped_bridges(
+            [], _FakeBoot(), None, cfg.Config({"remote_control_watch": False}),
+            cli.settings.SettingsStore(tmp_path),
+            JournalStore(tmp_path), tmp_path, None, cli.FlagStore(tmp_path),
+            clock=lambda: 1_700_000_000.0,
+            credentials_path=tmp_path / "absent.json",
+            auth_status_source=status,
+        )
+        assert status.calls == 0
+        assert capsys.readouterr().err == ""
+
     def test_not_suppressed_when_the_probe_says_signed_in(self, tmp_path, capsys):
         # No file and a healthy login: the guard must not fire. (The pass
-        # then stops at the `remote_control_watch` gate, which is off by
-        # default — what matters here is that guard 0 let it through.)
+        # then finds no entries to look at — what matters here is that
+        # guard 0 let it through.)
         cli._kick_dropped_bridges(
             [], _FakeBoot(), None, cfg.Config(), cli.settings.SettingsStore(tmp_path),
             JournalStore(tmp_path), tmp_path, None, cli.FlagStore(tmp_path),
@@ -9519,7 +10257,7 @@ def test_dashboard_url_prefers_the_running_dashboards_port(monkeypatch, tmp_path
                               units=_svc_units(), args=["--json"])
     assert json.loads(cap.out)["dashboard_url"] == "http://127.0.0.1:8377/"
     assert ("dashboard_port is 9000 in settings but the running dashboard uses 8377; "
-            "run crr systemd --install, then systemctl --user restart crr-web "
+            "run crr systemd --install, then crr service restart --service web "
             "to apply") in cap.err
 
 
@@ -9552,7 +10290,7 @@ def test_dashboard_port_hint_restarts_after_the_reinstall(tmp_path, monkeypatch,
     assert cli.main(["config", "set", "dashboard_port", "9001"]) == 0
     assert capsys.readouterr().err == (
         "crr config: run `crr systemd --install`, then "
-        "`systemctl --user restart crr-web` for this to take effect\n")
+        "`crr service restart --service web` for this to take effect\n")
     assert cli.main(["config", "set", "watchdog_interval_seconds", "90"]) == 0
     assert capsys.readouterr().err == (
         "crr config: run `crr systemd --install` for this to take effect\n")
@@ -9593,7 +10331,7 @@ _WEB_SPARES_SESSIONS = {"LoadState": "loaded", "ActiveState": "active",
 
 def _service_action(monkeypatch, tmp_path, capsys, action, *, units,
                     system="Linux", result=None, raises=None,
-                    web_props=_WEB_SPARES_SESSIONS):
+                    web_props=_WEB_SPARES_SESSIONS, args=()):
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
     set_home(monkeypatch, tmp_path)
     monkeypatch.setattr(platform, "system", lambda: system)
@@ -9608,7 +10346,7 @@ def _service_action(monkeypatch, tmp_path, capsys, action, *, units,
         return result or subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
-    rc = cli.main(["service", action])
+    rc = cli.main(["service", action, *args])
     return rc, capsys.readouterr(), calls
 
 
@@ -9720,6 +10458,108 @@ def test_service_action_timeout_is_still_in_progress_not_a_bad_install(
             "crr service status") in cap.err
     assert "repair" not in cap.err
     assert "Traceback" not in cap.err
+    assert cap.out == ""
+
+
+# --- crr service restart (#161, part 3) ---------------------------------------
+
+def _restart(monkeypatch, tmp_path, capsys, service, **kwargs):
+    kwargs.setdefault("units", _svc_units())
+    return _service_action(monkeypatch, tmp_path, capsys, "restart",
+                           args=["--service", service], **kwargs)
+
+
+@pytest.mark.parametrize("web_props, why", [
+    ({"LoadState": "loaded", "ActiveState": "active",
+      "KillMode": "control-group", "MainPID": "4242"},
+     "its installed unit predates KillMode=process"),
+    (None, "could not read its loaded KillMode"),
+])
+def test_restart_web_refuses_without_killmode_process(
+        monkeypatch, tmp_path, capsys, web_props, why):
+    # Restarting a crr-web from before #140 ends its cgroup, and with it the
+    # tmux servers (the conversations) the dashboard started. Unknown is
+    # refused too. No systemctl call may happen before the check.
+    rc, cap, calls = _restart(monkeypatch, tmp_path, capsys, "web",
+                              web_props=web_props)
+    assert rc == 1
+    assert calls == []
+    assert cap.err.startswith("crr service restart: NOT restarting crr-web.service")
+    assert why in cap.err
+    assert ("Run `crr systemd --install` (rewrites the units; restarts nothing), "
+            "then `crr service restart --service web`.") in cap.err
+    assert cap.out == ""
+
+
+def test_restart_web_with_killmode_process_runs_exact_argv(monkeypatch, tmp_path, capsys):
+    rc, cap, calls = _restart(monkeypatch, tmp_path, capsys, "web")
+    assert rc == 0
+    assert [argv for argv, _ in calls] == [
+        ["systemctl", "--user", "restart", "crr-web.service"]]
+    assert calls[0][1]["timeout"] == cfg.DEFAULTS["interop_timeout_seconds"]
+    assert cap.out == "restarted crr-web.service\n"
+    assert cap.err == ""
+
+
+def test_restart_awake_needs_no_killmode(monkeypatch, tmp_path, capsys):
+    # Keep-awake holds no sessions, so the dashboard's KillMode is not asked.
+    monkeypatch.setattr(cli, "_web_kill_mode",
+                        lambda timeout: pytest.fail("must not read crr-web's KillMode"))
+    rc, cap, calls = _restart(monkeypatch, tmp_path, capsys, "awake", web_props=None)
+    assert rc == 0
+    assert [argv for argv, _ in calls] == [
+        ["systemctl", "--user", "restart", "crr-awake.service"]]
+    assert cap.out == "restarted crr-awake.service\n"
+
+
+@pytest.mark.parametrize("service", ["web", "awake"])
+def test_restart_unsupported_exits_2(monkeypatch, tmp_path, capsys, service):
+    rc, cap, calls = _restart(monkeypatch, tmp_path, capsys, service, units=None)
+    assert rc == 2
+    assert "crr service restart: unsupported here (no systemd user manager)" in cap.err
+    assert calls == []
+
+
+@pytest.mark.parametrize("args", [[], ["--service", "revive"], ["--service", "nope"]])
+def test_restart_needs_a_known_service(monkeypatch, capsys, args):
+    # Only the two long-running services can be restarted; the watchdog is a
+    # timer, which has nothing to restart.
+    monkeypatch.setattr(cli.subprocess, "run",
+                        lambda *a, **k: pytest.fail("must not run systemctl"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["service", "restart", *args])
+    assert exc.value.code == 2
+    assert "--service" in capsys.readouterr().err
+
+
+def test_restart_refuses_when_not_installed(monkeypatch, tmp_path, capsys):
+    rc, cap, calls = _restart(
+        monkeypatch, tmp_path, capsys, "web",
+        units=_svc_units(installed=False, enabled=False, active=False))
+    assert rc == 1
+    assert "crr systemd --install" in cap.err
+    assert calls == []
+
+
+def test_restart_timeout_says_in_progress(monkeypatch, tmp_path, capsys):
+    timeout = cfg.DEFAULTS["interop_timeout_seconds"]
+    rc, cap, calls = _restart(
+        monkeypatch, tmp_path, capsys, "web",
+        raises=subprocess.TimeoutExpired(["systemctl"], timeout))
+    assert rc == 1
+    assert (f"crr service restart: systemctl did not answer within {timeout} "
+            "seconds; the restart may still be in progress — check with "
+            "crr service status") in cap.err
+    assert "Traceback" not in cap.err
+    assert cap.out == ""
+
+
+def test_restart_passes_systemctl_errors_through(monkeypatch, tmp_path, capsys):
+    failed = subprocess.CompletedProcess(
+        ["systemctl"], 5, "", "Failed to restart crr-awake.service: Unit not found.\n")
+    rc, cap, calls = _restart(monkeypatch, tmp_path, capsys, "awake", result=failed)
+    assert rc == 1
+    assert "Failed to restart crr-awake.service: Unit not found." in cap.err
     assert cap.out == ""
 
 
@@ -10177,3 +11017,1305 @@ def test_untrack_and_untmux_refusal_names_the_reason(tmp_path, monkeypatch, caps
     rc = cli.main([command, "42"])
     assert rc == 1
     assert "no terminal tab spawner available on this host: R-EASON" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# New session — the dashboard's folder picker (`/api/dirs`,
+# `/api/new-session`) and `crr new`, through the REAL provider closures
+# `_cmd_web` builds. tmux is faked; the filesystem is a real tmp_path, which
+# is why these are POSIX-only (the web surface takes absolute POSIX paths).
+# --------------------------------------------------------------------------
+
+_posix_paths = pytest.mark.skipif(os.name == "nt", reason="absolute POSIX paths")
+
+
+class FakeNewSessionTmux(FakeReauthTmux):
+    """A tmux whose sessions exist once spawned — or die at once."""
+
+    def __init__(self, *, dies_at_once=False, pane_pid=4242, **kw):
+        super().__init__(**kw)
+        self._live = set()
+        self._dies_at_once = dies_at_once
+        self._pane_pid = pane_pid
+
+    def list_sessions(self):
+        return set(self._live)
+
+    def new_detached_session(self, name, cwd, argv):
+        super().new_detached_session(name, cwd, argv)
+        if not self._dies_at_once:
+            self._live.add(name)
+
+    def session_pid(self, name):
+        return self._pane_pid if name in self._live or self._dies_at_once else None
+
+
+def _new_session_web(monkeypatch, tmp_path, fake_tmux=None, overrides=None):
+    home = tmp_path / "home"
+    (home / "projects" / "crr").mkdir(parents=True)
+    (home / ".cache").mkdir()
+    set_home(monkeypatch, str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sd = tmp_path / "state"
+    sd.mkdir()
+    if overrides:
+        monkeypatch.setattr(cli, "_load_config", lambda: cfg.Config(overrides))
+    sleeps = []
+    monkeypatch.setattr(cli.time, "sleep", sleeps.append)
+    monkeypatch.setattr(cli, "_resolve_service_bin", lambda _explicit: "/opt/crr/bin/crr")
+    fake = fake_tmux or FakeNewSessionTmux()
+    captured = _web_captured(monkeypatch, sd, fake_tmux=fake)
+    return captured, fake, home, sd, sleeps
+
+
+@_posix_paths
+def test_web_dirs_provider_lists_home_and_validates_against_the_contract(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["path"] == str(home) and out["home"] == str(home)
+    assert [e["name"] for e in out["entries"]] == ["projects"]      # .cache hidden
+    shown = captured["dirs_provider"](str(home), True)
+    assert [e["name"] for e in shown["entries"]] == [".cache", "projects"]
+    # No .claude.json on this fake home: trust is unknown, not "untrusted".
+    assert out["trusted"] is None
+
+
+@_posix_paths
+def test_web_dirs_provider_reads_claude_codes_trust_record(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+    (home / ".claude.json").write_text(json.dumps(
+        {"projects": {proj: {"hasTrustDialogAccepted": True}}}))
+    assert captured["dirs_provider"](proj, False)["trusted"] is True
+    assert captured["dirs_provider"](str(home / "projects"), False)["trusted"] is False
+
+
+@_posix_paths
+def test_web_dirs_provider_suggests_folders_conversations_ran_in(tmp_path, monkeypatch):
+    captured, _fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+    sid = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    claude = {"session_id": sid, "sid_source": "injected",
+              "started": "2026-12-30T00:00:00+00:00", "skip_permissions": False}
+    store = JournalStore(sd)
+    store.write(new_entry(pid=11, cwd=proj, host="tab", shell="zsh", boot_id="b",
+                          now="2026-12-30T00:00:00+00:00", claude=claude))
+    # A folder that no longer exists is not offered.
+    store.write(new_entry(pid=12, cwd=str(home / "deleted"), host="tab", shell="zsh",
+                          boot_id="b", now="2026-12-31T00:00:00+00:00",
+                          claude={**claude, "session_id": "11111111-2222-4333-8444-555555555555"}))
+    assert captured["dirs_provider"]("", False)["suggested"] == [proj]
+
+
+@_posix_paths
+def test_web_dirs_provider_raises_path_errors_the_route_can_map(tmp_path, monkeypatch):
+    from crr.core import new_session
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    with pytest.raises(new_session.PathError) as exc:
+        captured["dirs_provider"](str(home / "nope"), False)
+    assert exc.value.status == 404
+    with pytest.raises(new_session.PathError) as exc:
+        captured["dirs_provider"]("relative", False)
+    assert exc.value.status == 400
+
+
+@_posix_paths
+def test_web_new_session_starts_claude_in_the_folder_and_journals_it(tmp_path, monkeypatch):
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+    ok, message, degraded = captured["new_session_provider"](proj)
+    assert ok, message
+    (name, cwd, argv), = fake.new_session_calls
+    assert cwd == proj and name.startswith("crr-")
+    sid = name[len("crr-"):]
+    assert contracts.valid_session_id(sid)
+    assert argv[:2] == ["sh", "-c"] and "/opt/crr/bin/crr deregister" in argv[2]
+    assert argv[4:] == ["--session-id", sid, "--remote-control", "crr"]
+    entry = JournalStore(sd).read(4242)
+    assert entry["cwd"] == proj and entry["tmux_session"] == name
+    assert entry["claude"]["session_id"] == sid
+    assert entry["claude"]["sid_source"] == "injected"
+    assert f"tmux attach -t {name}" in message
+    # The settle wait is the configured prior, not a bare literal.
+    assert sleeps == [cfg.DEFAULTS["new_session_settle_seconds"]]
+    # .claude.json is absent here, so no trust claim is made either way.
+    assert degraded is False
+
+
+def _enable_login(captured, passphrase="correct horse"):
+    ok, message = captured["dashboard_auth_provider"](
+        {"op": "enable", "passphrase": passphrase, "confirm": passphrase})
+    assert ok, message
+
+
+@_posix_paths
+def test_web_new_session_provider_itself_refuses_a_prompt_while_the_login_is_off(
+        tmp_path, monkeypatch):
+    # The route already refuses (it sees the request's cookie). The provider
+    # checks the store again, so a prompt cannot start a session by any path
+    # into it while there is no passphrase.
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+    ok, message, _degraded = captured["new_session_provider"](proj, "hello")
+    assert not ok and "login" in message
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert not captured["new_session_provider"](proj, "hello")[0]
+    assert fake.new_session_calls == [] and sleeps == []
+    assert JournalStore(sd).scan().entries == []
+    # Without a prompt nothing changes.
+    assert captured["new_session_provider"](proj)[0]
+    assert captured["new_session_provider"](proj, None)[0]
+
+
+@_posix_paths
+def test_web_new_session_hands_the_first_prompt_to_claude_and_keeps_no_copy(tmp_path, monkeypatch):
+    captured, fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    _enable_login(captured)
+    proj = str(home / "projects" / "crr")
+    prompt = 'fix "the" bug; $(touch pwned) marker-5599\nthen stop'
+    ok, message, _degraded = captured["new_session_provider"](proj, prompt)
+    assert ok, message
+    (name, _cwd, argv), = fake.new_session_calls
+    sid = name[len("crr-"):]
+    # One element, last, unchanged; not spliced into the sh script.
+    assert argv[4:] == ["--session-id", sid, "--remote-control", "crr", prompt]
+    assert "marker-5599" not in argv[2]
+    assert "first prompt" in message and "marker-5599" not in message
+    for path in sd.rglob("*"):
+        if path.is_file():
+            assert "marker-5599" not in path.read_text(encoding="utf-8")
+
+
+@_posix_paths
+def test_web_new_session_refuses_a_prompt_claude_would_read_as_a_flag(tmp_path, monkeypatch):
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    _enable_login(captured)
+    for prompt in ("--dangerously-skip-permissions", "-p hello", "x" * 8001):
+        ok, message, _degraded = captured["new_session_provider"](
+            str(home / "projects" / "crr"), prompt)
+        assert not ok and "prompt" in message
+    assert fake.new_session_calls == [] and sleeps == []
+    assert JournalStore(sd).scan().entries == []
+
+
+@_posix_paths
+def test_web_new_session_prompt_limit_is_the_configured_prior(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_prompt_max_bytes": 12})
+    _enable_login(captured)
+    proj = str(home / "projects" / "crr")
+    ok, message, _degraded = captured["new_session_provider"](proj, "thirteen chrs")
+    assert not ok and "12" in message
+    ok, _message, _degraded = captured["new_session_provider"](proj, "twelve chars")
+    assert ok and fake.new_session_calls[0][2][-1] == "twelve chars"
+
+
+@_posix_paths
+def test_web_new_session_route_needs_the_login_for_a_prompt_end_to_end(tmp_path, monkeypatch):
+    # The real closures and a real auth store: dismissed login -> a prompt
+    # is refused and nothing starts; enabled login + its cookie -> it starts.
+    from crr.core import web as web_mod
+    captured, fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj = str(home / "projects" / "crr")
+
+    def post(body, cookie=None):
+        headers = {"Host": "localhost", "Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        auth_on = bool(captured["auth_enabled_fn"]())
+        return web_mod.handle_request(
+            "POST", "/api/new-session", headers, json.dumps(body).encode(),
+            sessions_provider=captured["provider"],
+            new_session_provider=captured["new_session_provider"],
+            login_provider=captured["login_provider"],
+            auth_enabled=auth_on, auth_check=captured["auth_check"],
+            setup_mode=bool(captured["setup_mode_fn"]()),
+            allowed_hosts={"localhost"}, allowed_suffixes=(".ts.net",))
+
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    r = post({"cwd": proj, "prompt": "hello"})
+    assert r.status == 403 and fake.new_session_calls == []
+    assert post({"cwd": proj}).status == 200             # no prompt: as before
+    assert len(fake.new_session_calls) == 1
+
+    ok, _msg = captured["dashboard_auth_provider"](
+        {"op": "enable", "passphrase": "correct horse", "confirm": "correct horse"})
+    assert ok
+    assert post({"cwd": proj, "prompt": "hello"}).status == 401    # not logged in
+    ok, _err, extra = captured["login_provider"]("correct horse")
+    cookie = extra["Set-Cookie"].split(";", 1)[0]
+    r = post({"cwd": proj, "prompt": "hello"}, cookie=cookie)
+    assert r.status == 200, r.body
+    assert fake.new_session_calls[-1][2][-1] == "hello"
+
+
+@_posix_paths
+def test_web_new_session_appears_on_the_dashboard_as_a_tracked_session(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    ok, _message, _degraded = captured["new_session_provider"](str(home / "projects" / "crr"))
+    assert ok
+    payload = captured["provider"]()
+    contracts.validate_sessions_payload(payload)
+    (card,) = payload["sessions"]
+    assert card["cwd"] == str(home / "projects" / "crr")
+    assert card["sid_source"] == "injected"
+
+
+@_posix_paths
+def test_web_new_session_in_an_untrusted_folder_is_degraded_not_failed(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    (home / ".claude.json").write_text(json.dumps({"projects": {}}))
+    ok, message, degraded = captured["new_session_provider"](str(home / "projects" / "crr"))
+    assert ok and degraded
+    assert "trust" in message.lower()
+    assert len(fake.new_session_calls) == 1     # it still started
+    # crr reports the trust state; it never writes Claude Code's record.
+    assert json.loads((home / ".claude.json").read_text()) == {"projects": {}}
+
+
+@_posix_paths
+def test_web_new_session_withdraws_a_session_that_exited_at_once(tmp_path, monkeypatch):
+    fake = FakeNewSessionTmux(dies_at_once=True)
+    captured, _fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path, fake_tmux=fake)
+    ok, message, _degraded = captured["new_session_provider"](str(home / "projects" / "crr"))
+    assert not ok
+    assert "exited" in message and "PATH" in message
+    assert JournalStore(sd).scan().entries == []
+
+
+@_posix_paths
+def test_web_new_session_refuses_a_folder_that_is_not_there(tmp_path, monkeypatch):
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path)
+    ok, message, _degraded = captured["new_session_provider"](str(home / "nope"))
+    assert not ok and "not a directory" in message
+    assert fake.new_session_calls == [] and sleeps == []
+    assert JournalStore(sd).scan().entries == []
+
+
+@_posix_paths
+def test_web_new_session_can_be_switched_off_in_config(tmp_path, monkeypatch):
+    captured, _fake, _home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session": False})
+    assert captured["dirs_provider"] is None
+    assert captured["new_session_provider"] is None
+
+
+@_posix_paths
+def test_web_new_session_settle_zero_skips_the_wait_and_the_check(tmp_path, monkeypatch):
+    fake = FakeNewSessionTmux(dies_at_once=True)
+    captured, _fake, home, sd, sleeps = _new_session_web(
+        monkeypatch, tmp_path, fake_tmux=fake,
+        overrides={"new_session_settle_seconds": 0.0})
+    ok, _message, _degraded = captured["new_session_provider"](str(home / "projects" / "crr"))
+    assert ok and sleeps == []
+    assert len(JournalStore(sd).scan().entries) == 1
+
+
+@_posix_paths
+def test_web_new_session_stops_at_the_configured_limit(tmp_path, monkeypatch):
+    captured, fake, home, sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_max_live": 2})
+    proj = str(home / "projects" / "crr")
+    fake._pane_pid = 4242
+    assert captured["new_session_provider"](proj)[0]
+    fake._pane_pid = 4243
+    assert captured["new_session_provider"](proj)[0]
+    fake._pane_pid = 4244
+    ok, message, _degraded = captured["new_session_provider"](proj)
+    assert not ok and "new_session_max_live" in message and "2" in message
+    assert len(fake.new_session_calls) == 2
+    entries = JournalStore(sd).scan().entries
+    assert [e["origin"] for e in entries] == ["new-session", "new-session"]
+    # One of them ends: its place is free again.
+    fake._live.discard(entries[0]["tmux_session"])
+    assert captured["new_session_provider"](proj)[0]
+
+
+@_posix_paths
+def test_web_new_session_limit_zero_is_no_limit(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_max_live": 0})
+    proj = str(home / "projects" / "crr")
+    for pane in range(5000, 5012):
+        fake._pane_pid = pane
+        assert captured["new_session_provider"](proj)[0]
+    assert len(fake.new_session_calls) == 12
+
+
+@_posix_paths
+def test_cmd_new_counts_against_the_same_limit(tmp_path, monkeypatch, capsys):
+    from crr.adapters import tmux
+    home = tmp_path / "home"
+    (home / "projects").mkdir(parents=True)
+    set_home(monkeypatch, str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sd = tmp_path / "state"
+    sd.mkdir()
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    monkeypatch.setattr(cli, "_load_config", lambda: cfg.Config({"new_session_max_live": 1}))
+    fake = FakeNewSessionTmux()
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: fake)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cli, "_resolve_service_bin", lambda _explicit: "/opt/crr/bin/crr")
+    assert cli.main(["new", str(home / "projects")]) == 0
+    capsys.readouterr()
+    fake._pane_pid = 4243
+    assert cli.main(["new", str(home / "projects")]) == 2
+    assert "new_session_max_live" in capsys.readouterr().err
+    assert len(fake.new_session_calls) == 1
+
+
+@_posix_paths
+def test_web_pins_are_stored_and_come_back_in_the_listing(tmp_path, monkeypatch):
+    from crr.core import pins
+    captured, _fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    proj, cache = str(home / "projects" / "crr"), str(home / ".cache")
+    assert captured["dirs_provider"]("", False)["pinned"] == []
+    assert captured["pins_provider"]("pin", proj) == (True, f"pinned {proj}", False)
+    assert captured["pins_provider"]("pin", cache + "/")[0]
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["pinned"] == [{"path": proj, "exists": True}, {"path": cache, "exists": True}]
+    assert out["pinned_degraded"] is False
+    assert json.loads((sd / pins.FILENAME).read_text()) == {
+        "v": contracts.PINS_STORE_VERSION, "dirs": [proj, cache]}
+    # Pins are the same whichever folder is being listed.
+    assert captured["dirs_provider"](proj, False)["pinned"] == out["pinned"]
+
+
+@_posix_paths
+def test_web_a_pinned_folder_that_is_deleted_stays_listed_until_unpinned(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    doomed = home / "projects" / "doomed"
+    doomed.mkdir()
+    assert captured["pins_provider"]("pin", str(doomed))[0]
+    doomed.rmdir()
+    assert captured["dirs_provider"]("", False)["pinned"] == [
+        {"path": str(doomed), "exists": False}]
+    ok, message, _degraded = captured["pins_provider"]("unpin", str(doomed))
+    assert ok and "unpinned" in message
+    assert captured["dirs_provider"]("", False)["pinned"] == []
+
+
+@_posix_paths
+def test_web_pin_refuses_what_is_not_a_folder_and_stops_at_the_cap(tmp_path, monkeypatch):
+    captured, _fake, home, sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session_pin_cap": 1})
+    (home / "file.txt").write_text("x")
+    for bad in (str(home / "nope"), str(home / "file.txt"), "relative", "~"):
+        assert not captured["pins_provider"]("pin", bad)[0]
+    assert not (sd / "pinned_folders.json").exists()
+    assert captured["pins_provider"]("pin", str(home / "projects"))[0]
+    ok, message, _degraded = captured["pins_provider"]("pin", str(home / ".cache"))
+    assert not ok and "new_session_pin_cap" in message
+
+
+@_posix_paths
+def test_web_an_unreadable_pin_file_is_reported_and_left_alone(tmp_path, monkeypatch):
+    captured, _fake, home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    (sd / "pinned_folders.json").write_text("{not json")
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["pinned"] == [] and out["pinned_degraded"] is True
+    ok, message, _degraded = captured["pins_provider"]("pin", str(home / "projects"))
+    assert not ok and "pinned_folders.json" in message
+    assert (sd / "pinned_folders.json").read_text() == "{not json"
+
+
+@_posix_paths
+def test_web_dirs_payload_reports_the_limits_and_the_live_count(tmp_path, monkeypatch):
+    captured, fake, home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path,
+        overrides={"new_session_max_live": 3, "new_session_prompt_max_bytes": 1234})
+    out = captured["dirs_provider"]("", False)
+    assert out["limits"] == {"prompt_max_bytes": 1234, "max_live": 3, "live": 0}
+    assert captured["new_session_provider"](str(home / "projects" / "crr"))[0]
+    assert captured["dirs_provider"]("", False)["limits"]["live"] == 1
+    # tmux cannot say what is live: the count is unknown, never zero.
+    fake.list_sessions = lambda: None
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["limits"]["live"] is None
+
+
+@_posix_paths
+def test_web_dirs_payload_says_whether_a_prompt_would_be_accepted(tmp_path, monkeypatch):
+    # Pending, dismissed and "no passphrase" all mean a prompt is refused;
+    # only a set passphrase with the login on means it is accepted.
+    captured, _fake, _home, sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    assert captured["dirs_provider"]("", False)["prompt"] == "login-required"   # pending
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert captured["dirs_provider"]("", False)["prompt"] == "login-required"   # dismissed
+    assert captured["dashboard_auth_provider"](
+        {"op": "enable", "passphrase": "correct horse", "confirm": "correct horse"})[0]
+    assert captured["dirs_provider"]("", False)["prompt"] == "available"
+    assert captured["dashboard_auth_provider"]({"op": "disable", "current": "correct horse"})[0]
+    assert captured["dirs_provider"]("", False)["prompt"] == "login-required"   # switched off
+
+
+@_posix_paths
+def test_web_pins_are_off_with_new_session(tmp_path, monkeypatch):
+    captured, _fake, _home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session": False})
+    assert captured["pins_provider"] is None
+
+
+# --- cloning a repository from the picker ----------------------------------
+
+class FakeGitCloner:
+    """Stands in for adapters.git_clone.SubprocessGitCloner: records the
+    argv it was asked to run and creates the destination, nothing else."""
+
+    calls: list = []
+    has_git = True
+    gate = None                 # a threading.Event to hold a clone open
+    started = threading.Event()
+
+    def available(self):
+        return type(self).has_git
+
+    def clone(self, argv, dest, *, timeout):
+        from crr.core.ports import CloneRun
+        type(self).calls.append((list(argv), dest, timeout))
+        type(self).started.set()
+        if type(self).gate is not None:
+            type(self).gate.wait(10)
+        if os.path.lexists(dest):
+            return CloneRun("exists")
+        os.mkdir(dest)
+        return CloneRun("cloned")
+
+
+def _clone_web(monkeypatch, tmp_path, overrides=None, login=True):
+    from crr.adapters import git_clone
+    FakeGitCloner.calls = []
+    FakeGitCloner.has_git = True
+    FakeGitCloner.gate = None
+    FakeGitCloner.started = threading.Event()
+    monkeypatch.setattr(git_clone, "SubprocessGitCloner", FakeGitCloner)
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path,
+                                                        overrides=overrides)
+    if login:
+        _enable_login(captured)
+    return captured, home, sd
+
+
+_REPO = "https://github.com/acme/widget.git"
+
+
+@_posix_paths
+def test_web_clone_runs_the_fixed_git_command_into_a_new_folder(tmp_path, monkeypatch):
+    from crr.core import clone
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+    ok, message, path = captured["clone_provider"](parent, _REPO, None)
+    assert ok, message
+    assert path == f"{parent}/widget" and message == f"cloned into {parent}/widget"
+    assert FakeGitCloner.calls == [
+        (clone.clone_argv(_REPO, f"{parent}/widget"), f"{parent}/widget",
+         cfg.DEFAULTS["new_session_clone_timeout_seconds"])]
+    # The picker can list it straight away.
+    names = [e["name"] for e in captured["dirs_provider"](parent, False)["entries"]]
+    assert names == ["crr", "widget"]
+
+
+@_posix_paths
+def test_web_clone_uses_a_given_name_and_the_configured_time_limit(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(
+        monkeypatch, tmp_path, overrides={"new_session_clone_timeout_seconds": 7})
+    ok, _message, path = captured["clone_provider"](str(home / "projects"), _REPO, "mine")
+    assert ok and path == str(home / "projects" / "mine")
+    assert FakeGitCloner.calls[0][2] == 7
+
+
+@_posix_paths
+@pytest.mark.parametrize("url", [
+    "ext::sh -c touch% /tmp/pwned",
+    "--upload-pack=touch /tmp/pwned",
+    "-oProxyCommand=x@host.example:repo.git",
+    "git@-oProxyCommand=x:repo.git",
+    "file:///etc",
+    "/etc",
+    "https://github.com/acme/widget.git\nx",
+    "https://github.com/acme/widget.git\x00",
+    "http://github.com/acme/widget.git",
+    "https://user:secret@github.com/acme/widget.git",
+])
+def test_web_clone_refuses_a_hostile_address_and_runs_nothing(tmp_path, monkeypatch, url):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    ok, message, path = captured["clone_provider"](str(home / "projects"), url, None)
+    assert not ok and path is None and message.startswith("clone: ")
+    assert FakeGitCloner.calls == []
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+
+
+@_posix_paths
+@pytest.mark.parametrize("name", ["..", "a/b", "../../escape", "-rf", "x\x00"])
+def test_web_clone_refuses_a_name_that_is_not_one_plain_component(tmp_path, monkeypatch, name):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    ok, _message, path = captured["clone_provider"](str(home / "projects"), _REPO, name)
+    assert not ok and path is None and FakeGitCloner.calls == []
+
+
+@_posix_paths
+def test_web_clone_refuses_a_parent_that_is_not_an_existing_directory(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    (home / "file.txt").write_text("x")
+    for parent in (str(home / "nope"), str(home / "file.txt"), "relative", "~"):
+        ok, _message, path = captured["clone_provider"](parent, _REPO, None)
+        assert not ok and path is None
+    assert FakeGitCloner.calls == [] and not (home / "nope").exists()
+
+
+@_posix_paths
+def test_web_clone_never_lands_on_something_that_exists(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    (home / "projects" / "crr" / "keep.txt").write_text("keep")
+    ok, message, path = captured["clone_provider"](str(home / "projects"), _REPO, "crr")
+    assert not ok and path is None and "already exists" in message
+    assert (home / "projects" / "crr" / "keep.txt").read_text() == "keep"
+
+
+@_posix_paths
+def test_web_clone_provider_refuses_while_the_login_is_off(tmp_path, monkeypatch):
+    # Pending first, then dismissed: neither is a login.
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path, login=False)
+    parent = str(home / "projects")
+    ok, message, path = captured["clone_provider"](parent, _REPO, None)
+    assert not ok and path is None and "login" in message
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert not captured["clone_provider"](parent, _REPO, None)[0]
+    assert FakeGitCloner.calls == [] and not (home / "projects" / "widget").exists()
+    # Enabled, then disabled again.
+    _enable_login(captured)
+    assert captured["clone_provider"](parent, _REPO, None)[0]
+    assert captured["dashboard_auth_provider"]({"op": "disable", "current": "correct horse"})[0]
+    assert not captured["clone_provider"](parent, _REPO, "again")[0]
+    assert len(FakeGitCloner.calls) == 1
+
+
+@_posix_paths
+def test_web_clone_is_one_at_a_time(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+    FakeGitCloner.gate = threading.Event()
+    results = []
+    first = threading.Thread(
+        target=lambda: results.append(captured["clone_provider"](parent, _REPO, "one")))
+    first.start()
+    try:
+        # (time.sleep is stubbed in these tests; wait on the event.)
+        assert FakeGitCloner.started.wait(10), "the first clone never started"
+        ok, message, path = captured["clone_provider"](parent, _REPO, "two")
+        assert not ok and path is None and "another clone" in message
+        assert len(FakeGitCloner.calls) == 1
+    finally:
+        FakeGitCloner.gate.set()
+        first.join(10)
+    assert results and results[0][0] is True
+    # The slot is free again afterwards.
+    assert captured["clone_provider"](parent, _REPO, "two")[0]
+
+
+@_posix_paths
+def test_web_clone_slot_is_released_when_the_clone_raises(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+
+    state = {"broken": True}
+    real = FakeGitCloner.clone
+
+    def sometimes(self, argv, dest, *, timeout):
+        if state["broken"]:
+            raise RuntimeError("adapter bug")
+        return real(self, argv, dest, timeout=timeout)
+
+    monkeypatch.setattr(FakeGitCloner, "clone", sometimes)
+    with pytest.raises(RuntimeError):
+        captured["clone_provider"](parent, _REPO, None)
+    state["broken"] = False
+    ok, message, _path = captured["clone_provider"](parent, _REPO, None)
+    assert ok, message
+
+
+@_posix_paths
+def test_web_clone_can_be_switched_off_on_its_own(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path,
+                                     overrides={"new_session_clone": False})
+    assert captured["clone_provider"] is None
+    # The rest of New session is untouched.
+    assert captured["new_session_provider"] is not None
+    assert captured["mkdir_provider"] is not None
+    assert captured["dirs_provider"]("", False)["clone"] == "off"
+
+
+@_posix_paths
+def test_web_clone_is_off_with_new_session(tmp_path, monkeypatch):
+    captured, _home, _sd = _clone_web(monkeypatch, tmp_path, overrides={"new_session": False})
+    assert captured["clone_provider"] is None
+
+
+@_posix_paths
+def test_web_dirs_payload_says_whether_cloning_is_on_offer(tmp_path, monkeypatch):
+    captured, _home, _sd = _clone_web(monkeypatch, tmp_path, login=False)
+    assert captured["dirs_provider"]("", False)["clone"] == "login-required"     # pending
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert captured["dirs_provider"]("", False)["clone"] == "login-required"     # dismissed
+    _enable_login(captured)
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["clone"] == "available"
+    # No git on the host: said before the login, since logging in would not help.
+    FakeGitCloner.has_git = False
+    assert captured["dirs_provider"]("", False)["clone"] == "no-git"
+    assert captured["dashboard_auth_provider"]({"op": "disable", "current": "correct horse"})[0]
+    assert captured["dirs_provider"]("", False)["clone"] == "no-git"
+
+
+@_posix_paths
+def test_web_clone_route_end_to_end_needs_the_login(tmp_path, monkeypatch):
+    # The real closures and a real auth store, through the router.
+    from crr.core import web as web_mod
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path, login=False)
+    body = {"parent": str(home / "projects"), "url": _REPO}
+
+    def post(cookie=None):
+        headers = {"Host": "localhost", "Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        return web_mod.handle_request(
+            "POST", "/api/clone", headers, json.dumps(body).encode(),
+            sessions_provider=captured["provider"],
+            clone_provider=captured["clone_provider"],
+            login_provider=captured["login_provider"],
+            auth_enabled=bool(captured["auth_enabled_fn"]()),
+            auth_check=captured["auth_check"],
+            setup_mode=bool(captured["setup_mode_fn"]()),
+            allowed_hosts={"localhost"}, allowed_suffixes=(".ts.net",))
+
+    assert post().status == 401                          # setup pending: nothing is served
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    r = post()
+    assert r.status == 403 and FakeGitCloner.calls == []
+    contracts.validate_folder_result(json.loads(r.body))
+
+    _enable_login(captured)
+    assert post().status == 401                          # login on, not logged in
+    assert post(cookie="crr_session=forged").status == 401
+    _ok, _err, extra = captured["login_provider"]("correct horse")
+    cookie = extra["Set-Cookie"].split(";", 1)[0]
+    r = post(cookie=cookie)
+    assert r.status == 200, r.body
+    reply = json.loads(r.body)
+    contracts.validate_folder_result(reply)
+    assert reply["path"] == str(home / "projects" / "widget")
+    assert (home / "projects" / "widget").is_dir()
+    assert post(cookie=cookie).status == 409             # it exists now
+
+
+# --- _login_enabled_with_passphrase: "is the dashboard login ENABLED?" ------
+
+def _auth_store(tmp_path):
+    from crr.core import dashboard_auth
+    return dashboard_auth.DashboardAuthStore(tmp_path)
+
+
+def test_login_is_not_on_for_a_fresh_install(tmp_path):
+    assert cli._login_enabled_with_passphrase(_auth_store(tmp_path)) is False        # pending
+
+
+def test_login_is_not_on_when_the_setup_prompt_was_dismissed(tmp_path):
+    store = _auth_store(tmp_path)
+    store.dismiss_bootstrap()
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+def test_login_is_on_with_a_set_passphrase_and_the_login_enabled(tmp_path):
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    assert cli._login_enabled_with_passphrase(store) is True
+    store.change("correct horse", "battery staple", "battery staple")
+    assert cli._login_enabled_with_passphrase(store) is True
+
+
+def test_login_is_not_on_after_it_is_disabled(tmp_path):
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    store.disable("correct horse")
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+@pytest.mark.parametrize("content", [
+    "{not json",
+    json.dumps({"v": 99, "login_enabled": True, "passphrase_hash": "aa",
+                "passphrase_salt": "bb", "signing_secret": "cc"}),
+    "[]",
+])
+def test_login_is_not_on_when_the_store_is_corrupt(tmp_path, content):
+    # The gate is shut while the store is corrupt and nobody can log in, so
+    # nothing that needs a logged-in user may be offered.
+    from crr.core import dashboard_auth
+    (tmp_path / dashboard_auth.FILENAME).write_text(content)
+    assert cli._login_enabled_with_passphrase(_auth_store(tmp_path)) is False
+
+
+@pytest.mark.parametrize("missing", ["passphrase_hash", "passphrase_salt", "signing_secret"])
+def test_login_is_not_on_when_the_flag_is_set_but_there_is_nothing_to_log_in_with(
+        tmp_path, missing):
+    # A hand-edited file that says "enabled" with no passphrase behind it:
+    # the flag alone must not count.
+    from crr.core import dashboard_auth
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    path = tmp_path / dashboard_auth.FILENAME
+    data = json.loads(path.read_text())
+    del data[missing]
+    path.write_text(json.dumps(data))
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+def test_login_is_not_on_when_the_signing_secret_is_not_hex(tmp_path):
+    from crr.core import dashboard_auth
+    store = _auth_store(tmp_path)
+    store.enable("correct horse", "correct horse")
+    path = tmp_path / dashboard_auth.FILENAME
+    data = json.loads(path.read_text())
+    data["signing_secret"] = "not hex"
+    path.write_text(json.dumps(data))
+    assert cli._login_enabled_with_passphrase(store) is False
+
+
+@_posix_paths
+def test_web_mkdir_creates_one_real_folder_and_the_listing_then_shows_it(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+    ok, message, path = captured["mkdir_provider"](parent + "/", "fresh idea")
+    assert ok, message
+    assert (home / "projects" / "fresh idea").is_dir()
+    # The reply names the folder, so the picker can go straight into it.
+    assert path == f"{parent}/fresh idea"
+    assert message == f"created {parent}/fresh idea"
+    names = [e["name"] for e in captured["dirs_provider"](parent, False)["entries"]]
+    assert names == ["crr", "fresh idea"]
+
+
+@_posix_paths
+@pytest.mark.parametrize("name", ["..", ".", "a/b", "../../escape", "", "-rf",
+                                  "nul\x00", "new\nline", " pad"])
+def test_web_mkdir_refuses_a_name_that_is_not_one_plain_component(tmp_path, monkeypatch, name):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    ok, message, path = captured["mkdir_provider"](str(home / "projects"), name)
+    assert not ok and path is None and "folder name" in message
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+
+
+@_posix_paths
+def test_web_mkdir_refuses_a_parent_that_is_not_an_existing_directory(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    (home / "file.txt").write_text("x")
+    for parent in (str(home / "nope"), str(home / "file.txt"), "relative", "~"):
+        ok, _message, path = captured["mkdir_provider"](parent, "x")
+        assert not ok and path is None
+    assert not (home / "nope").exists()          # no parents were made
+
+
+@_posix_paths
+def test_web_mkdir_never_overwrites(tmp_path, monkeypatch):
+    captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
+    (home / "projects" / "crr" / "keep.txt").write_text("keep")
+    ok, message, path = captured["mkdir_provider"](str(home / "projects"), "crr")
+    assert not ok and path is None and "already exists" in message
+    assert (home / "projects" / "crr" / "keep.txt").read_text() == "keep"
+
+
+@_posix_paths
+def test_web_mkdir_is_off_with_new_session(tmp_path, monkeypatch):
+    captured, _fake, _home, _sd, _sleeps = _new_session_web(
+        monkeypatch, tmp_path, overrides={"new_session": False})
+    assert captured["mkdir_provider"] is None
+
+
+@_posix_paths
+def test_cmd_new_starts_in_the_given_folder(tmp_path, monkeypatch, capsys):
+    from crr.adapters import tmux
+    home = tmp_path / "home"
+    (home / "projects" / "crr").mkdir(parents=True)
+    set_home(monkeypatch, str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sd = tmp_path / "state"
+    sd.mkdir()
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    fake = FakeNewSessionTmux()
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: fake)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cli, "_resolve_service_bin", lambda _explicit: "/opt/crr/bin/crr")
+    proj = str(home / "projects" / "crr")
+    assert cli.main(["new", proj]) == 0
+    assert fake.new_session_calls[0][1] == proj
+    assert "started a new session" in capsys.readouterr().out
+    # No DIR means the current directory.
+    monkeypatch.chdir(home / "projects")
+    assert cli.main(["new"]) == 0
+    assert fake.new_session_calls[1][1] == str(home / "projects")
+
+
+@_posix_paths
+def test_cmd_new_prompt_flag_is_claudes_first_message(tmp_path, monkeypatch, capsys):
+    from crr.adapters import tmux
+    home = tmp_path / "home"
+    (home / "projects" / "crr").mkdir(parents=True)
+    set_home(monkeypatch, str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sd = tmp_path / "state"
+    sd.mkdir()
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    fake = FakeNewSessionTmux()
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: fake)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cli, "_resolve_service_bin", lambda _explicit: "/opt/crr/bin/crr")
+    proj = str(home / "projects" / "crr")
+    assert cli.main(["new", proj, "--prompt", "summarise the README; then stop"]) == 0
+    assert fake.new_session_calls[0][2][-1] == "summarise the README; then stop"
+    out = capsys.readouterr().out
+    assert "first prompt" in out and "summarise" not in out
+    # A prompt claude would take for an option is refused, and nothing starts.
+    assert cli.main(["new", proj, "--prompt=--dangerously-skip-permissions"]) == 2
+    assert "prompt" in capsys.readouterr().err
+    assert len(fake.new_session_calls) == 1
+
+
+@_posix_paths
+def test_cmd_new_reports_a_refusal_on_stderr_with_exit_2(tmp_path, monkeypatch, capsys):
+    from crr.adapters import tmux
+    set_home(monkeypatch, str(tmp_path))
+    sd = tmp_path / "state"
+    sd.mkdir()
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    fake = FakeNewSessionTmux()
+    monkeypatch.setattr(tmux, "RealTmux", lambda *a, **k: fake)
+    assert cli.main(["new", str(tmp_path / "nope")]) == 2
+    assert "not a directory" in capsys.readouterr().err
+    fake.available_ = False
+    assert cli.main(["new", str(tmp_path)]) == 2
+    assert "tmux is required" in capsys.readouterr().err
+
+
+# --- the Scheduled Task watchdog's revivals get a baked PATH too (#191) ------
+# On WSL without systemd the watchdog is `wsl.exe -e crr revive`, started
+# from a fresh wsl.exe PATH where `claude` can be the Windows npm shim.
+# `crr schtasks --install` records the resolved PATH in the state dir
+# (revive_task_path.json) and `_real_tmux` reads it when no unit carries one.
+
+from crr.adapters import scheduled_task as _scheduled_task
+from crr.core import revive_path as _revive_path
+
+# Bound at import: conftest answers "nothing recorded" and writes nothing
+# for every test that does not ask for the real store.
+_REAL_TASK_PATH_STORE = (
+    _scheduled_task.record_revive_path,
+    _scheduled_task.installed_revive_path,
+    _scheduled_task.forget_revive_path,
+)
+
+
+def _task_path_store(monkeypatch, sd):
+    """The real revive_task_path.json store, in the state dir ``sd``."""
+    monkeypatch.setattr(state_dir, "state_dir", lambda: sd)
+    for real in _REAL_TASK_PATH_STORE:
+        monkeypatch.setattr(cli.scheduled_task, real.__name__, real)
+    return sd / _revive_path.TASK_FILENAME
+
+
+def test_real_tmux_spawns_with_the_scheduled_task_path(tmp_path, monkeypatch):
+    _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    _scheduled_task.record_revive_path(tmp_path, "/home/u/.local/bin:/usr/bin", "t")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": "/home/u/.local/bin:/usr/bin"}]
+
+
+def test_real_tmux_prefers_the_systemd_unit_to_the_scheduled_task_record(tmp_path, monkeypatch):
+    # systemd turned on later and `crr systemd --install` run: the unit is
+    # the watchdog now, whatever an old task install left behind.
+    _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.systemd, "installed_revive_path", lambda home: "/svc/bin:/usr/bin")
+    _scheduled_task.record_revive_path(tmp_path, "/task/bin:/usr/bin", "t")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": "/svc/bin:/usr/bin"}]
+
+
+def test_real_tmux_appends_the_captured_path_after_the_scheduled_tasks(tmp_path, monkeypatch):
+    # #205 holds for this watchdog as for the others: the owner's other
+    # tools come after the baked dirs, never before.
+    _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    _scheduled_task.record_revive_path(tmp_path, "/home/u/.local/bin:/usr/bin", "t")
+    interactive_path.record(tmp_path, "/mnt/c/npm:/usr/bin:/snap/bin", "2027-01-01T10:00:00+00:00")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": "/home/u/.local/bin:/usr/bin:/mnt/c/npm:/snap/bin"}]
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Windows"])
+def test_real_tmux_reads_the_scheduled_task_record_on_linux_only(tmp_path, monkeypatch, system):
+    _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: system)
+    _scheduled_task.record_revive_path(tmp_path, "/task/bin", "t")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert built == [{"spawn_path": None}]
+
+
+def _schtasks_host(monkeypatch, tmp_path, *, run_ok=True):
+    """A WSL-like host for `crr schtasks`: schtasks.exe "found", its runs
+    recorded, and tmux/ps/claude resolving under ``tmp_path``."""
+    linux_bin = tmp_path / "home" / ".local" / "bin"
+    windows_npm = tmp_path / "mnt" / "c" / "Users" / "u" / "AppData" / "Roaming" / "npm"
+    for name in ("tmux", "ps", "claude"):
+        _stub_exe(linux_bin / name, "exit 0")
+    _stub_exe(windows_npm / "claude", "exit 1")
+    _stub_exe(tmp_path / "win" / "schtasks.exe", "exit 0")
+    monkeypatch.setenv("PATH", os.pathsep.join(
+        [str(linux_bin), str(windows_npm), str(tmp_path / "win")]))
+    ran = []
+    monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: ran.extend(cmds) or run_ok)
+    return linux_bin, ran
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_install_records_the_path_revivals_will_run_with(tmp_path, monkeypatch, capsys):
+    record = _task_path_store(monkeypatch, tmp_path / "state")
+    linux_bin, ran = _schtasks_host(monkeypatch, tmp_path)
+
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/opt/crr/bin/crr"]) == 0
+    cap = capsys.readouterr()
+
+    created = [c for c in ran if c[0] == "schtasks.exe"]
+    assert [c[c.index("/TN") + 1] for c in created] == ["CRR Revive", "CRR Web"]
+    stored = json.loads(record.read_text(encoding="utf-8"))
+    assert stored["v"] == contracts.REVIVE_TASK_PATH_STORE_VERSION
+    assert stored["path"][:2] == ["/opt/crr/bin", str(linux_bin)]
+    baked = _scheduled_task.installed_revive_path(tmp_path / "state")
+    assert shutil.which("claude", path=baked) == str(linux_bin / "claude")
+    # Said on the stream of the line it qualifies (#80), with the claude it finds.
+    assert cap.err == ""
+    assert cap.out.index("created watchdog") < cap.out.index(baked)
+    assert str(linux_bin / "claude") in cap.out
+    assert str(record) in cap.out
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_a_revival_from_a_fresh_wsl_path_runs_the_claude_the_install_resolved(tmp_path, monkeypatch, capsys):
+    # The whole #191 path: install in the owner's shell, then build the tmux
+    # adapter as the task does, from a PATH that finds the Windows shim.
+    _task_path_store(monkeypatch, tmp_path / "state")
+    linux_bin, _ran = _schtasks_host(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/opt/crr/bin/crr"]) == 0
+    capsys.readouterr()
+
+    windows_npm = tmp_path / "mnt" / "c" / "Users" / "u" / "AppData" / "Roaming" / "npm"
+    monkeypatch.setenv("PATH", f"/usr/bin:/bin:{windows_npm}")     # what wsl.exe -e hands the task
+    assert shutil.which("claude") == str(windows_npm / "claude")
+    built = []
+    monkeypatch.setattr(cli.tmux, "RealTmux", lambda timeout, **k: built.append(k))
+    cli._real_tmux(cli._load_config())
+    assert shutil.which("claude", path=built[0]["spawn_path"]) == str(linux_bin / "claude")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_install_that_fails_records_no_path(tmp_path, monkeypatch, capsys):
+    record = _task_path_store(monkeypatch, tmp_path / "state")
+    _schtasks_host(monkeypatch, tmp_path, run_ok=False)
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/opt/crr/bin/crr"]) == 1
+    assert not record.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_install_says_so_when_the_path_cannot_be_recorded(tmp_path, monkeypatch, capsys):
+    record = _task_path_store(monkeypatch, tmp_path / "state")
+    _schtasks_host(monkeypatch, tmp_path)
+
+    def full_disk(sd, path_env, now):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cli.scheduled_task, "record_revive_path", full_disk)
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/opt/crr/bin/crr"]) == 1
+    cap = capsys.readouterr()
+    # The tasks exist and work as a pre-#191 install does; say which half failed.
+    assert "created watchdog + dashboard Scheduled Tasks" in cap.err
+    assert "could not record" in cap.err and "No space left on device" in cap.err
+    assert str(record) in cap.err
+    assert "keep-awake" in cap.err
+    assert "Traceback" not in cap.err
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_install_warns_when_the_baked_path_finds_no_claude(tmp_path, monkeypatch, capsys):
+    _task_path_store(monkeypatch, tmp_path / "state")
+    linux_bin, _ran = _schtasks_host(monkeypatch, tmp_path)
+    (linux_bin / "claude").unlink()
+    (tmp_path / "mnt" / "c" / "Users" / "u" / "AppData" / "Roaming" / "npm" / "claude").unlink()
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/opt/crr/bin/crr"]) == 0
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "claude" in out
+    assert "revived sessions will fail" in out
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_print_shows_the_path_and_writes_nothing(tmp_path, monkeypatch, capsys):
+    record = _task_path_store(monkeypatch, tmp_path / "state")
+    linux_bin, ran = _schtasks_host(monkeypatch, tmp_path)
+    assert cli.main(["schtasks", "--crr-bin", "/opt/crr/bin/crr"]) == 0
+    cap = capsys.readouterr()
+    assert ran == [] and not record.exists()
+    assert cap.err == ""
+    would_bake = f"/opt/crr/bin:{linux_bin}"
+    assert would_bake in cap.out
+    assert str(linux_bin / "claude") in cap.out
+    assert "recorded now: nothing" in cap.out
+    # Every added line is a comment: the listing stays pasteable.
+    added = cap.out[cap.out.index("# Remove with:"):]
+    assert all(line.startswith("#") for line in added.splitlines())
+    assert cap.out.rstrip().endswith("`crr power` will report the hold either way.")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_schtasks_print_shows_the_path_recorded_by_the_current_install(tmp_path, monkeypatch, capsys):
+    _task_path_store(monkeypatch, tmp_path / "state")
+    _schtasks_host(monkeypatch, tmp_path)
+    _scheduled_task.record_revive_path(tmp_path / "state", "/old/bin:/usr/bin", "t")
+    assert cli.main(["schtasks", "--crr-bin", "/opt/crr/bin/crr"]) == 0
+    assert "recorded now: /old/bin:/usr/bin" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("run_ok, rc", [(True, 0), (False, 1)])
+def test_schtasks_uninstall_forgets_the_recorded_path(tmp_path, monkeypatch, capsys, run_ok, rc):
+    # Like `crr systemd --uninstall` removing its unit files whether or not
+    # disabling worked: a leftover record would keep steering revivals that
+    # no task of this install starts any more.
+    record = _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/fake/schtasks.exe")
+    monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: run_ok)
+    _scheduled_task.record_revive_path(tmp_path, "/usr/bin", "t")
+    assert cli.main(["schtasks", "--uninstall"]) == rc
+    assert not record.exists()
+
+
+def test_schtasks_uninstall_refused_without_schtasks_exe_keeps_the_record(tmp_path, monkeypatch, capsys):
+    record = _task_path_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    _scheduled_task.record_revive_path(tmp_path, "/usr/bin", "t")
+    assert cli.main(["schtasks", "--uninstall"]) == 2
+    assert record.exists()
+
+
+def _doctor_revival_line(capsys):
+    lines = [line for line in capsys.readouterr().out.splitlines() if "revival PATH" in line]
+    return lines[0] if lines else None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_doctor_shows_the_scheduled_tasks_revival_path(tmp_path, monkeypatch, capsys):
+    _task_path_store(monkeypatch, tmp_path / "state")
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    claude = _stub_exe(tmp_path / "bin" / "claude", "exit 0")
+    _scheduled_task.record_revive_path(tmp_path / "state", f"{tmp_path / 'bin'}:/usr/bin", "t")
+    assert cli.main(["doctor"]) == 0
+    line = _doctor_revival_line(capsys)
+    assert line.startswith("  [ok  ] revival PATH")
+    assert f"{tmp_path / 'bin'}:/usr/bin" in line
+    assert "Scheduled Task" in line
+    assert claude in line
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH lookup (':' separator, exec bits)")
+def test_doctor_warns_when_the_revival_path_finds_no_claude(tmp_path, monkeypatch, capsys):
+    _task_path_store(monkeypatch, tmp_path / "state")
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    _scheduled_task.record_revive_path(tmp_path / "state", str(tmp_path / "empty"), "t")
+    assert cli.main(["doctor"]) == 0
+    line = _doctor_revival_line(capsys)
+    assert line.startswith("  [WARN] revival PATH")
+    assert "no claude" in line
+
+
+def test_doctor_shows_the_units_revival_path(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.systemd, "installed_revive_path", lambda home: "/svc/bin:/usr/bin")
+    assert cli.main(["doctor"]) == 0
+    line = _doctor_revival_line(capsys)
+    assert "/svc/bin:/usr/bin" in line and "crr-revive.service" in line
+
+
+def test_doctor_warns_about_a_scheduled_task_installed_without_a_path(tmp_path, monkeypatch, capsys):
+    # Installed before #191: it works as it always did, and doctor says what
+    # that means and how to get the fix.
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: True)
+    monkeypatch.setattr(cli.scheduled_task, "crr_tasks_installed", lambda timeout: True)
+    assert cli.main(["doctor"]) == 0
+    line = _doctor_revival_line(capsys)
+    assert line.startswith("  [WARN] revival PATH")
+    assert "crr schtasks --install" in line
+
+
+@pytest.mark.parametrize("wsl", [True, False])
+def test_doctor_says_nothing_about_a_revival_path_without_a_watchdog(tmp_path, monkeypatch, capsys, wsl):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: wsl)
+    if not wsl:
+        monkeypatch.setattr(cli.scheduled_task, "crr_tasks_installed",
+                            lambda timeout: pytest.fail("must not probe schtasks.exe off WSL"))
+    assert cli.main(["doctor"]) == 0
+    assert _doctor_revival_line(capsys) is None
+
+
+# --- launchd plists and Scheduled Tasks carry the version stamp (#46) --------
+
+from crr.core import artifact_stamp as _artifact_stamp
+
+
+def test_schtasks_install_stamps_the_tasks_after_creating_them(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/fake/schtasks.exe")
+    batches = []
+    monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: batches.append(cmds) or True)
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/usr/bin/crr"]) == 0
+    stamp = _artifact_stamp.current().text()
+    assert [[c[0] for c in batch] for batch in batches] == [
+        ["schtasks.exe", "schtasks.exe"], ["powershell.exe", "powershell.exe"]]
+    assert batches[1] == _scheduled_task.stamp_task_commands(stamp)
+    cap = capsys.readouterr()
+    assert cap.err == ""
+    assert stamp in cap.out
+
+
+def test_schtasks_install_does_not_stamp_tasks_it_could_not_create(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/fake/schtasks.exe")
+    batches = []
+    monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: batches.append(cmds) or False)
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/usr/bin/crr"]) == 1
+    assert len(batches) == 1
+
+
+def test_schtasks_install_succeeds_when_only_the_stamp_fails(tmp_path, monkeypatch, capsys):
+    # The watchdog and dashboard are installed and running; only their
+    # label is missing. Said, and not made into a failed install.
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/fake/schtasks.exe")
+    monkeypatch.setattr(cli, "_run_commands",
+                        lambda cmds, label: cmds[0][0] != "powershell.exe")
+    assert cli.main(["schtasks", "--install", "--crr-bin", "/usr/bin/crr"]) == 0
+    cap = capsys.readouterr()
+    assert "created watchdog + dashboard Scheduled Tasks" in cap.out
+    assert "version stamp" in cap.err and "crr doctor" in cap.err
+    assert _artifact_stamp.current().text() not in cap.out
+
+
+def test_schtasks_print_names_the_stamp_and_runs_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_run_commands", lambda cmds, label: pytest.fail("print must run nothing"))
+    assert cli.main(["schtasks", "--crr-bin", "/usr/bin/crr"]) == 0
+    out = capsys.readouterr().out
+    line = next(l for l in out.splitlines() if _artifact_stamp.current().text() in l)
+    assert line.startswith("#") and "Description" in line
+
+
+def _doctor_stamp_lines(capsys):
+    return [line for line in capsys.readouterr().out.splitlines() if "install stamp" in line]
+
+
+def test_doctor_reports_systemd_units_generated_by_this_crr(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    systemd.write_units(systemd.unit_dir(tmp_path), {
+        systemd.SERVICE_NAME: systemd.revive_service_unit("/x/crr", "/bin", "/state"),
+        systemd.TIMER_NAME: systemd.revive_timer_unit(30),
+    })
+    assert cli.main(["doctor"]) == 0
+    [line] = _doctor_stamp_lines(capsys)
+    assert line.startswith("  [ok  ] install stamp (systemd units)")
+    assert _artifact_stamp.current().text().removeprefix("generated by ") in line
+
+
+def test_doctor_cannot_vouch_for_a_unit_another_crr_generated(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    systemd.write_units(systemd.unit_dir(tmp_path), {
+        systemd.SERVICE_NAME: systemd.revive_service_unit("/x/crr", "/bin", "/state"),
+        systemd.WEB_SERVICE_NAME: "# generated by crr 0.0.9 (config-defaults v4)\n[Unit]\n",
+    })
+    assert cli.main(["doctor"]) == 0
+    [line] = _doctor_stamp_lines(capsys)
+    assert line.startswith("  [unkn] install stamp (systemd units)")
+    assert "crr-web.service" in line and "crr 0.0.9 (config-defaults v4)" in line
+    assert "crr systemd --install" in line
+
+
+def test_doctor_reports_launchd_agents_stamps_on_macos(tmp_path, monkeypatch, capsys):
+    from crr.adapters import launchd
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    launchd.write_agents(launchd.agent_dir(tmp_path), {
+        launchd.REVIVE_PLIST: launchd.revive_agent_plist("/x/crr", "/usr/bin", 30),
+        launchd.WEB_PLIST: '<?xml version="1.0"?><plist version="1.0"><dict/></plist>',   # pre-#46
+    })
+    assert cli.main(["doctor"]) == 0
+    [line] = _doctor_stamp_lines(capsys)
+    assert line.startswith("  [unkn] install stamp (launchd agents)")
+    assert launchd.WEB_PLIST in line and "no version stamp" in line
+    assert "crr launchd --install" in line
+
+
+def test_doctor_reports_scheduled_task_stamps_on_wsl(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: True)
+    monkeypatch.setattr(cli.scheduled_task, "task_stamps",
+                        lambda timeout: [("CRR Revive", _artifact_stamp.current()), ("CRR Web", None)])
+    assert cli.main(["doctor"]) == 0
+    [line] = _doctor_stamp_lines(capsys)
+    assert line.startswith("  [unkn] install stamp (Scheduled Tasks)")
+    assert "CRR Web" in line and "crr schtasks --install" in line
+
+
+def test_doctor_says_when_the_scheduled_tasks_could_not_be_asked(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: True)
+    monkeypatch.setattr(cli.scheduled_task, "task_stamps", lambda timeout: None)
+    assert cli.main(["doctor"]) == 0
+    [line] = _doctor_stamp_lines(capsys)
+    assert line.startswith("  [unkn] install stamp (Scheduled Tasks)")
+    assert "schtasks.exe" in line
+
+
+def test_doctor_has_no_stamp_line_with_nothing_installed(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path / "state")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.host, "is_wsl", lambda: False)
+    monkeypatch.setattr(cli.scheduled_task, "task_stamps",
+                        lambda timeout: pytest.fail("must not query schtasks.exe off WSL"))
+    assert cli.main(["doctor"]) == 0
+    assert _doctor_stamp_lines(capsys) == []

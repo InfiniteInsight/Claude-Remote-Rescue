@@ -17,6 +17,7 @@ import subprocess
 import pytest
 
 from crr.adapters import launchd
+from crr.core import artifact_stamp
 
 
 def _parse(content: str) -> dict:
@@ -230,3 +231,77 @@ def test_installed_revive_path_is_none_for_a_malformed_agent(tmp_path, content):
     ad.mkdir(parents=True)
     (ad / launchd.REVIVE_PLIST).write_bytes(content)
     assert launchd.installed_revive_path(tmp_path) is None
+
+
+# --- version stamp (audit F10, #46) -------------------------------------------
+# plistlib writes no comments, so the stamp is put in as an XML comment
+# after serializing. A comment is dropped by the plist parser, so launchd
+# is handed the same dictionary as before: no key it could object to.
+
+def _agents():
+    return {
+        launchd.REVIVE_PLIST: launchd.revive_agent_plist("/x/crr", "/usr/bin:/bin", 30),
+        launchd.WEB_PLIST: launchd.web_agent_plist("/x/crr", "/usr/bin:/bin", 8377),
+        launchd.AWAKE_PLIST: launchd.awake_agent_plist("/x/crr", "/usr/bin:/bin"),
+    }
+
+
+def test_generated_plists_carry_a_version_stamp():
+    stamp = artifact_stamp.current()
+    for name, content in _agents().items():
+        assert f"<!-- {stamp.text()} -->" in content, name
+        assert artifact_stamp.parse(content) == stamp
+        # Where `head` shows it: the first line inside the root dict.
+        lines = content.splitlines()
+        assert lines[lines.index("<dict>") + 1].strip() == f"<!-- {stamp.text()} -->"
+
+
+def test_the_stamp_adds_no_key_to_the_plist():
+    keys = {
+        launchd.REVIVE_PLIST: {"Label", "ProgramArguments", "StartInterval", "RunAtLoad", "EnvironmentVariables"},
+        launchd.WEB_PLIST: {"Label", "ProgramArguments", "KeepAlive", "RunAtLoad", "EnvironmentVariables"},
+        launchd.AWAKE_PLIST: {"Label", "ProgramArguments", "KeepAlive", "RunAtLoad", "EnvironmentVariables"},
+    }
+    for name, content in _agents().items():
+        plist = _parse(content)
+        assert set(plist) == keys[name]
+        assert set(plist["EnvironmentVariables"]) == {"PATH"}
+
+
+def test_a_stamp_cannot_break_the_comment_it_sits_in(monkeypatch):
+    # "--" is not allowed inside an XML comment; a version string holding
+    # one must not cost a Mac its watchdog.
+    monkeypatch.setattr(artifact_stamp, "current", lambda: artifact_stamp.Stamp("1.0--x-->", 3))
+    plist = _parse(launchd.revive_agent_plist("/x/crr", "/usr/bin", 30))
+    assert plist["ProgramArguments"] == ["/x/crr", "revive"]
+
+
+def test_installed_stamps_reads_the_agents_that_exist(tmp_path):
+    assert launchd.installed_stamps(tmp_path) == []          # nothing installed
+    agents = _agents()
+    del agents[launchd.AWAKE_PLIST]
+    agents[launchd.WEB_PLIST] = plistlib.dumps({"Label": launchd.WEB_LABEL}).decode()   # pre-#46
+    launchd.write_agents(launchd.agent_dir(tmp_path), agents)
+    assert launchd.installed_stamps(tmp_path) == [
+        (launchd.REVIVE_PLIST, artifact_stamp.current()),
+        (launchd.WEB_PLIST, None),
+    ]
+
+
+def test_installed_stamps_reads_an_undecodable_agent_as_unstamped(tmp_path):
+    launchd.agent_dir(tmp_path).mkdir(parents=True)
+    (launchd.agent_dir(tmp_path) / launchd.REVIVE_PLIST).write_bytes(b"bplist00\xff\xfe")
+    assert launchd.installed_stamps(tmp_path) == [(launchd.REVIVE_PLIST, None)]
+
+
+@pytest.mark.skipif(shutil.which("plutil") is None, reason="plutil not available (non-macOS)")
+def test_apples_parser_reads_the_stamped_plists_as_the_same_dictionary(tmp_path):
+    # The macOS real-tool gate for the stamp: Apple's own property-list
+    # parser must hand back exactly the dictionary plistlib wrote, comment
+    # gone. (`plutil -lint` above checks they are well-formed.)
+    import json
+    for p in launchd.write_agents(tmp_path, _agents()):
+        result = subprocess.run(["plutil", "-convert", "json", "-o", "-", str(p)],
+                                capture_output=True, text=True)
+        assert result.returncode == 0, f"{p.name}: {result.stdout}{result.stderr}"
+        assert json.loads(result.stdout) == _parse(p.read_text(encoding="utf-8"))

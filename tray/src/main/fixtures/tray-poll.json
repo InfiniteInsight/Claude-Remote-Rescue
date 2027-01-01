@@ -1,0 +1,34 @@
+{
+  "contract": 1,
+  "poll_interval_seconds": 2.0,
+  "requests": [
+    {
+      "id": "00000000000000000000000000000001",
+      "argv": [
+        "tmux",
+        "attach",
+        "-t",
+        "crr-8a1b2c3d"
+      ],
+      "cwd": null,
+      "title": "",
+      "created_at": 1798788051.0870218,
+      "distro": "Ubuntu-24.04",
+      "profile": ""
+    },
+    {
+      "id": "00000000000000000000000000000002",
+      "argv": [
+        "fish",
+        "-i",
+        "-C",
+        "status job-control full; claude --resume 8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+      ],
+      "cwd": "/home/u/my project",
+      "title": "",
+      "created_at": 1798788051.0870218,
+      "distro": "Ubuntu-24.04",
+      "profile": "Ubuntu (crr)"
+    }
+  ]
+}

@@ -93,6 +93,16 @@ def test_holder_script_checks_the_hold_flag_before_starting_wsl():
     assert "catch" in ps
 
 
+def test_holder_script_holds_only_on_an_integer_version():
+    # PowerShell's `$true -eq 1` and `'1' -eq 1` are both True, so a bare
+    # `-eq 1` held on a flag crr's own validator and the tray app refuse.
+    # ConvertFrom-Json gives an Int32 (Windows PowerShell 5.1) or an Int64
+    # (PowerShell 7) for a JSON integer, and neither for true, "1" or 1.0.
+    ps = boot_windows.holder_script("Ubuntu-24.04", "evan")
+    assert "if (($h.v -is [int] -or $h.v -is [long]) -and $h.v -eq 1) {" in ps
+    assert "if ($h.v -eq 1)" not in ps
+
+
 def test_holder_control_commands_target_the_holder_task():
     assert boot_windows.end_holder_command() == ["schtasks.exe", "/end", "/tn", WSL_BOOT_TASK]
     assert boot_windows.run_holder_command() == ["schtasks.exe", "/run", "/tn", WSL_BOOT_TASK]
@@ -158,6 +168,112 @@ def test_facts_command_is_read_only():
     assert "reg add" not in script
     assert "Register-" not in script
     assert "Get-" in script
+
+
+# --- #85: powershell.exe is found whatever the caller's PATH ---------------
+#
+# `env -i crr reachable-at-boot` read "unknown": the boot-facts read named
+# powershell.exe bare, and a PATH without /mnt/c/Windows/System32 (a stripped
+# or non-interactive context) has no such program.
+
+_SYSTEM32_POWERSHELL = "Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+
+
+def _windows_drive(mnt, letter):
+    """A fake /mnt/<letter> holding a Windows install; returns its powershell.exe."""
+    exe = mnt / letter / _SYSTEM32_POWERSHELL
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+    return exe
+
+
+def _no_powershell_on_path(monkeypatch):
+    monkeypatch.setattr(boot_windows.shutil, "which", lambda name: None)
+
+
+def test_powershell_exe_is_the_one_on_path_when_there_is_one(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(
+        boot_windows.shutil, "which",
+        lambda name: seen.append(name) or "/mnt/c/WINDOWS/System32/powershell.exe")
+    # A drive that also has one: PATH still wins, so nothing changes for a
+    # caller whose PATH already worked.
+    _windows_drive(tmp_path, "c")
+    monkeypatch.setattr(boot_windows.tab_spawn_windows, "MNT_ROOT", tmp_path)
+    assert boot_windows.powershell_exe() == "/mnt/c/WINDOWS/System32/powershell.exe"
+    assert seen == ["powershell.exe"]
+
+
+def test_powershell_exe_falls_back_to_system32_when_path_lacks_it(monkeypatch, tmp_path):
+    _no_powershell_on_path(monkeypatch)
+    exe = _windows_drive(tmp_path, "c")
+    monkeypatch.setattr(boot_windows.tab_spawn_windows, "MNT_ROOT", tmp_path)
+    assert boot_windows.powershell_exe() == str(exe)
+
+
+def test_powershell_exe_finds_windows_on_a_drive_other_than_c(monkeypatch, tmp_path):
+    _no_powershell_on_path(monkeypatch)
+    (tmp_path / "c").mkdir()                    # a data drive, no Windows on it
+    exe = _windows_drive(tmp_path, "d")
+    monkeypatch.setattr(boot_windows.tab_spawn_windows, "MNT_ROOT", tmp_path)
+    assert boot_windows.powershell_exe() == str(exe)
+
+
+def test_powershell_exe_is_the_bare_name_when_it_is_nowhere(monkeypatch, tmp_path):
+    # Not found is not an error here: the bare name fails to exec, and
+    # read_facts turns that into the honest all-None it always has.
+    _no_powershell_on_path(monkeypatch)
+    monkeypatch.setattr(boot_windows.tab_spawn_windows, "MNT_ROOT", tmp_path / "no-mnt")
+    assert boot_windows.powershell_exe() == "powershell.exe"
+
+
+def test_powershell_exe_survives_an_unreadable_mount_root(monkeypatch):
+    _no_powershell_on_path(monkeypatch)
+
+    class _DeadMount:
+        def glob(self, pattern):
+            raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(boot_windows.tab_spawn_windows, "MNT_ROOT", _DeadMount())
+    assert boot_windows.powershell_exe() == "powershell.exe"
+
+
+def test_facts_command_runs_the_powershell_it_located(monkeypatch, tmp_path):
+    _no_powershell_on_path(monkeypatch)
+    exe = _windows_drive(tmp_path, "c")
+    monkeypatch.setattr(boot_windows.tab_spawn_windows, "MNT_ROOT", tmp_path)
+    argv = facts_command()
+    assert argv[0] == str(exe)
+    assert argv[1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
+
+
+def test_read_facts_reads_the_timestamps_without_powershell_on_path(monkeypatch, tmp_path):
+    # The issue's repro, end to end: PATH has no powershell.exe, Windows is
+    # mounted. The read must succeed, not degrade to unknown.
+    _no_powershell_on_path(monkeypatch)
+    exe = _windows_drive(tmp_path, "c")
+    monkeypatch.setattr(boot_windows.tab_spawn_windows, "MNT_ROOT", tmp_path)
+    monkeypatch.setattr(boot_windows, "_wsl_boot_epoch", lambda: 1723668227.5)
+
+    def run_like_exec(argv, timeout):
+        if argv[0] != str(exe):                 # a bare name: nothing on PATH to exec
+            raise FileNotFoundError(2, "No such file or directory", argv[0])
+        return "1723668188\n1723668209\n1\n0\n"
+
+    f = read_facts(run=run_like_exec)
+    assert f.machine_boot == 1723668188.0
+    assert f.surface_boot == 1723668227.5
+
+
+def test_read_facts_is_still_unknown_when_powershell_is_nowhere(monkeypatch, tmp_path):
+    _no_powershell_on_path(monkeypatch)
+    monkeypatch.setattr(boot_windows.tab_spawn_windows, "MNT_ROOT", tmp_path / "no-mnt")
+
+    def run_like_exec(argv, timeout):
+        assert argv[0] == "powershell.exe"
+        raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+    assert read_facts(run=run_like_exec) == BootFacts(None, None, None, None, None)
 
 
 # ---------------------------------------------------------------------------

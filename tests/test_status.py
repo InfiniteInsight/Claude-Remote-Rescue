@@ -594,6 +594,7 @@ def test_auth_fields_default_to_unknown_and_validate():
     assert payload["auth_state"] == "unknown"
     assert payload["auth_expires_in_seconds"] is None
     assert payload["auth_reauth_url"] is None
+    assert payload["auth_reauth_state"] == "none"
     contracts.validate_sessions_payload(payload)
 
 
@@ -606,7 +607,9 @@ def test_auth_fields_are_wired_through_and_validate():
         auth_state="expiring",
         auth_expires_in_seconds=3600,
         auth_reauth_url="https://example.ts.net/reauth",
+        auth_reauth_state="active",
     )
+    assert payload["auth_reauth_state"] == "active"
     assert payload["auth_state"] == "expiring"
     assert payload["auth_expires_in_seconds"] == 3600
     assert payload["auth_reauth_url"] == "https://example.ts.net/reauth"
@@ -648,3 +651,40 @@ def test_card_carries_revive_strikes():
     contracts.validate_sessions_payload(payload)
     (card,) = payload["sessions"]
     assert card["revive_strikes"] == 2
+
+
+def test_keep_awake_defaults_to_unknown_not_to_not_holding():
+    # v21: a caller that never looked (crr status) must not claim the machine
+    # is free to sleep.
+    payload = assemble_sessions([], FakeBoot(), FakeProbe())
+    assert payload["keep_awake"]["state"] == "unknown"
+    assert payload["keep_awake"]["held"] == []
+    assert payload["keep_awake"]["reason"]
+    contracts.validate_sessions_payload(payload)
+
+
+def test_keep_awake_is_wired_through_and_validates():
+    view = {"state": "holding", "held": ["sleep"], "missing": [],
+            "reason": "crr: 1 Claude session live"}
+    payload = assemble_sessions([], FakeBoot(), FakeProbe(), keep_awake=view)
+    assert payload["keep_awake"] == view
+    contracts.validate_sessions_payload(payload)
+
+
+def test_claude_version_is_null_unless_the_caller_read_one():
+    # v22. No version map (or no entry for this pid) is "could not tell".
+    cards = assemble_sessions(
+        [_entry(100, "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")], FakeBoot(), FakeProbe())["sessions"]
+    assert cards[0]["claude_version"] is None
+
+
+def test_claude_version_is_keyed_by_the_journaled_pid_not_the_sid():
+    # Two entries can journal one sid (a crashed copy and its live revival).
+    # Only the one whose process was matched runs that version.
+    sid = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    payload = assemble_sessions(
+        [_entry(100, sid), _entry(101, sid)], FakeBoot(), FakeProbe(),
+        claude_versions={100: "2.1.358"})
+    by_pid = {c["pid"]: c["claude_version"] for c in payload["sessions"]}
+    assert by_pid == {100: "2.1.358", 101: None}
+    contracts.validate_sessions_payload(payload)

@@ -1,10 +1,12 @@
 """Discovery — surface transcripts on disk crr hasn't journaled (T-C).
 
-Pure core: ``untracked`` filters a transcript listing against the journaled
-session ids and recency-sorts what's left; ``build_adopted_entry`` (plus
-``adopted_pid``) builds the synthetic-but-schema-valid journal entry that
-``crr discover --adopt`` and the web ``/api/sid-action {op:"adopt"}``
-provider write. No filesystem access lives here — the adapter
+Pure core: ``is_excluded``, ``collapse_worktree_candidates`` and
+``filter_and_page`` shape the cheap candidate list (which transcripts are
+untracked is decided by the composition root, against the journal scan);
+``build_adopted_entry`` (plus ``adopted_pid``) builds the
+synthetic-but-schema-valid journal entry that ``crr discover --adopt`` and
+the web ``/api/sid-action {op:"adopt"}`` provider write. No filesystem
+access lives here — the adapter
 (``crr.adapters.transcript_source.list_all_transcripts``/``read_cwd``/
 ``read_tail_facts``) enumerates and reads the transcripts on disk; the
 cli/web composition root glues the journal scan and that enumeration into
@@ -13,7 +15,6 @@ these pure functions.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from crr.core.journal import new_entry
@@ -94,43 +95,6 @@ def build_adopted_entry(session_id: str, cwd: str, now: str, *, shell: str) -> d
         claude={"session_id": session_id, "sid_source": "guessed", "started": _UNKNOWN_STARTED,
                 "skip_permissions": False},
     )
-
-
-def _recency_key(transcript: Mapping[str, Any]) -> float:
-    """Epoch seconds for most-recent-first sorting.
-
-    Prefers ``last_active`` — an ISO-8601 timestamp pulled from the
-    transcript's own records — parsed to a comparable epoch float rather
-    than compared as a raw string: two differently-but-both-validly
-    serialized ISO timestamps (e.g. a trailing ``Z`` vs ``+00:00``) are not
-    reliably string-orderable (page.html's ``recencyMs()`` documents the
-    identical lesson for the client-side sort). Falls back to ``mtime``
-    (the transcript file's own mtime, already a plain float) when
-    ``last_active`` is empty or unparseable — an honest "the conversation's
-    last turn is unknown, but the file changed at T" beats sorting a
-    recently-touched file dead last. Both absent sorts dead last
-    (``-inf``), never fabricated as "now".
-    """
-    last_active = transcript.get("last_active") or ""
-    if last_active:
-        try:
-            dt = datetime.fromisoformat(last_active.replace("Z", "+00:00"))
-        except (ValueError, TypeError):
-            dt = None
-        if dt is not None:
-            # A transcript timestamp isn't guaranteed to carry a UTC offset
-            # (fromisoformat happily parses a naive string); `.timestamp()`
-            # on a naive datetime silently interprets it as LOCAL time,
-            # which would misorder it against every aware sibling by the
-            # host's UTC offset. Pin naive values to UTC explicitly rather
-            # than let that ambiguity leak into the sort.
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.timestamp()
-    mtime = transcript.get("mtime")
-    if isinstance(mtime, (int, float)) and not isinstance(mtime, bool):
-        return float(mtime)
-    return float("-inf")
 
 
 def is_excluded(cwd: str, patterns: Sequence[str]) -> bool:
@@ -286,41 +250,3 @@ def filter_and_page(
         "offset": start,
         "limit": limit,
     }
-
-
-def untracked(
-    journaled_sids: set[str], transcripts: Sequence[Mapping[str, Any]]
-) -> list[dict[str, Any]]:
-    """Transcripts not in ``journaled_sids``, most-recent-first.
-
-    Each input transcript mapping must carry at least ``session_id``; the
-    other fields (``cwd``, ``last_active``, ``transcript_bytes``,
-    ``last_prompt``, and the recency-fallback ``mtime``) are optional and
-    default to an honest "unknown" value when absent rather than a
-    fabricated one. Output rows carry exactly
-    ``{session_id, sid8, cwd, cwd_source, last_active, transcript_bytes,
-    last_prompt}``
-    — ``mtime`` is consumed only as a sort-key fallback, never surfaced (a
-    file mtime is not itself a fact about the conversation).
-    """
-    keyed: list[tuple[float, dict[str, Any]]] = []
-    for t in transcripts:
-        sid = t["session_id"]
-        if sid in journaled_sids:
-            continue
-        row = {
-            "session_id": sid,
-            "sid8": sid[:8],
-            "cwd": t.get("cwd", ""),
-            # (#34) Carried through, not re-derived: this function REBUILDS
-            # the row, and a rebuild is exactly where a field goes missing.
-            # Absent input degrades to "decoded" — the cautious answer, since
-            # it is the one that makes `_adopt` check before spawning.
-            "cwd_source": t.get("cwd_source", "decoded"),
-            "last_active": t.get("last_active", ""),
-            "transcript_bytes": t.get("transcript_bytes", 0),
-            "last_prompt": t.get("last_prompt", ""),
-        }
-        keyed.append((_recency_key(t), row))
-    keyed.sort(key=lambda pair: pair[0], reverse=True)
-    return [row for _, row in keyed]

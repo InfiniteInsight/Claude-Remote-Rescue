@@ -109,7 +109,7 @@ The Sessions tab was the real choice. The rest of the plumbing was decided by th
 
 - Every button, confirmation and safety check is the dashboard's own, so the app and the web can't disagree.
 - Anything added to the dashboard later appears in the app for free.
-- The cost: the tab looks like the web page, and it's empty while CRR is stopped. It shows a "CRR is stopped, Start it" state instead.
+- The cost: the tab looks like the web page, and it's empty while there is no dashboard to show. It then shows the tray's status line as the reason (`CRR stopped`, `WSL is stopped`, the hold line) with a Start button, so a stopped or held WSL is never reported as "CRR is stopped".
 
 **B. Rebuild the sessions view natively, against the dashboard's JSON API. Rejected.** It would look like the rest of the app, but it duplicates the dashboard's per-session logic:
 
@@ -193,7 +193,7 @@ Each is its own issue, PR and contract.
 - **The Sessions tab** is a `WebContentsView` loading the dashboard URL.
   - It has no preload, uses a persistent session partition, and keeps context isolation and sandboxing.
   - It can't navigate away from the dashboard's origin, and outside links open in the default browser.
-  - While CRR is stopped or unreachable, it shows a stopped state with a Start button.
+  - While CRR is stopped or unreachable, it shows the status line (why there is no dashboard) with a Start button.
 - **Status.** The tray icon and status line need session state while the window is hidden, including at login before anyone has signed in to a passphrase-protected dashboard.
   - So the main process polls `crr status --json` over `wsl.exe`. It returns the same validated sessions payload the dashboard serves, with no login, and with `crr service status --json` it gives the whole picture.
   - It never adds an unauthenticated dashboard endpoint, and never borrows the Sessions tab's login cookie.

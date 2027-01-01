@@ -78,6 +78,99 @@ still-live `claude` at a safe turn boundary, then adopt it — the phone-side of
 earlier conversation from transcripts without re-injecting it into a live
 session.
 
+**+ New session** (header button) starts a conversation that does not exist
+yet: browse the host's folders from your phone (or type a path, or tap a
+folder you used recently), pick one, and crr starts `claude` there in a
+detached tmux session with Remote Control on (unless you set
+`remote_control = false`), named after the folder. The
+session gets a card like any other, and you pick it up in the Claude app
+under that name. Two things to know:
+
+- **Folder trust.** Claude Code asks "do you trust this folder?" the first
+  time it runs somewhere, and crr never answers that for you. The picker
+  warns when the chosen folder has no trust record, and a session started
+  there waits at that prompt until you answer it on the host
+  (`tmux attach -t crr-<session id>`; the notice gives the exact command).
+  Folders you have already used with Claude Code are not affected. A git
+  repository needs its own trust even inside a folder you trusted, so a
+  fresh clone under a trusted `~/projects` warns too.
+- **What it exposes.** Anyone who can use the dashboard can list the
+  directory names the service user can read and start `claude` in any of
+  them. Set `new_session = false` in `config.toml` to turn both endpoints
+  off (the picker then says new sessions are off on this machine). See
+  [SECURITY.md](SECURITY.md).
+
+The picker has five more controls. Each is described in
+[SECURITY.md](SECURITY.md):
+
+- **A first prompt.** A box under the folder list: what you type there is
+  the session's first message. It needs the dashboard login to be on;
+  without it the box is replaced by the reason and an **Open Settings**
+  button, and Start still works without a prompt. The limit is
+  `new_session_prompt_max_bytes` (8000) bytes, counted as you type, and a
+  prompt cannot begin with `-`. `crr new DIR --prompt TEXT` does the same
+  from a shell.
+- **A limit.** At most `new_session_max_live` (8) sessions started this way
+  run at once. The picker shows "N of M running" and turns Start off at
+  the limit until one ends. Sessions you started in a terminal do not
+  count. `0` means no limit.
+- **New folder.** Creates one folder inside the folder you are looking at
+  and opens it: no missing parents, nothing overwritten, and a name that
+  is a single plain component.
+- **Clone a repository.** Runs `git clone` into a new folder inside the
+  folder you are looking at and opens it. It needs the dashboard login to
+  be on, accepts only `https://`, `ssh://` and `user@host:path` addresses,
+  and is stopped after `new_session_clone_timeout_seconds` (90). The
+  picker shows that a clone is running, you can close it meanwhile, and
+  the result (or git's error) is there when you come back.
+  `new_session_clone = false` removes the button.
+- **Pinned folders.** **Pin** keeps the folder you are looking at in a row
+  at the top of the picker (up to `new_session_pin_cap`, 20). The list is
+  stored on the host, so it is the same on every device. A pinned folder
+  that has been deleted stays in the row, marked missing, until you unpin
+  it.
+
+The endpoints behind them are `POST /api/new-session` (`"prompt"` beside
+`"cwd"`), `POST /api/mkdir`, `POST /api/clone` and `POST /api/pins`;
+`GET /api/dirs` tells the page which of them are on offer.
+
+**Terminal and Chat.** Every card has a **Chat** button. It opens that
+session full-screen on a phone (a panel on a desktop) with two tabs:
+
+- **Chat** is the conversation, read from the session's transcript: your
+  prompts, Claude's replies, and a one-line marker for each tool call. It
+  refreshes by itself, **Load earlier** pages back to the start, and a box
+  at the bottom sends a message (the text, then Enter).
+- **Terminal** is what is on the session's tmux pane right now, as plain
+  text you can scroll both ways, with a line to type into it and a row of
+  keys (Enter, Escape, Tab, the arrows, Backspace, Ctrl-C). This is the
+  tab that answers a folder-trust or permission prompt. A session that has
+  no conversation yet opens here.
+
+The page reads through `GET /api/chat` and `GET /api/pane` every
+`session_view_poll_seconds` (2) while the view is open and the browser tab
+is showing, and types through `POST /api/pane-input`. When typing is not
+possible the box and the keys are replaced by the reason. Two things to
+know:
+
+- **Typing needs the dashboard login.** A dashboard you opened with
+  "Continue without login" can read a session and cannot type into one.
+  Set a passphrase in Settings and sign in first. Typing into a session is
+  the same as sitting at its terminal, so this is the one feature where
+  being on your tailnet is not enough.
+- **What it exposes, and the switches.** Anyone who can use the dashboard
+  can read the terminal text and the conversation of your tmux-held
+  sessions. `session_input = false` turns typing off; `session_view =
+  false` turns all three endpoints off and removes the Chat button. A
+  session that is not held in tmux (one running in a terminal tab) has a
+  conversation to read and no pane to show or type into. See
+  [SECURITY.md](SECURITY.md).
+
+The terminal is plain text, not a terminal emulator: no colors, and a
+full-screen program is shown as the characters on its screen. The view has
+been driven in a browser against tmux with a stand-in program in place of
+`claude`; it has not been tried against a real Claude Code session yet.
+
 ![Discoverable sessions, each with Adopt and Take over](docs/screenshots/discovery.png)
 
 **Discovery** surfaces `claude` transcripts on disk that crr never tracked.
@@ -142,6 +235,9 @@ Flags: `-y` (unattended), `--dry-run` (show, don't change),
    `crr schtasks` (Windows/WSL) installs the watchdog and dashboard
    **only** — no keep-awake task. Run `crr awake` yourself there, or
    install the systemd units inside WSL.
+   Run `crr schtasks --install` from the shell you use `claude` in: it
+   records that shell's `claude` and tools as the PATH revived sessions
+   run with, and `crr doctor` shows it as `revival PATH`.
 
    On WSL with systemd, also consider `crr wsl-repair --install`. It installs
    a small root timer that re-registers WSL interop and remounts a dead `C:`
@@ -157,6 +253,11 @@ Flags: `-y` (unattended), `--dry-run` (show, don't change),
    ```sh
    crr doctor
    ```
+5. **Optional: tell crr when you end a session at the prompt.** An `/exit` is
+   already a deliberate close wherever you type it. Ctrl+D or a double
+   Ctrl+C in a tab crr doesn't track leaves nothing crr can read, so that
+   conversation is revived once. See
+   [Ending a session without `/exit`](#ending-a-session-without-exit-optional).
 
 macOS is unit-tested but not yet hardware-verified — if you're trying it there,
 [docs/TESTING-macos.md](docs/TESTING-macos.md) is the first-run guide.
@@ -166,9 +267,12 @@ rescue your sessions from a reboot.
 ### Windows tray app (optional)
 
 On Windows with WSL, [`tray/`](tray/) holds an Electron tray app that shows crr's
-state in the system tray, embeds the dashboard, and starts and stops crr in
-WSL without ever waking it. It is built separately from the Python package;
-see [tray/README.md](tray/README.md).
+state in the system tray, embeds the dashboard, shows crr's service logs, edits
+crr's settings, and starts and stops crr in WSL without ever waking it. While
+it runs, crr hands it the terminal tabs it wants opened (a reopen, an
+untrack, the watchdog's revival): the app sits in your interactive Windows
+session, where a tab it opens reliably appears. It is built separately from
+the Python package; see [tray/README.md](tray/README.md).
 
 ### Reaching the dashboard on your tailnet
 
@@ -217,6 +321,63 @@ the Tailscale API**, so both are done by hand:
    the new name, and update your bookmarks. crr itself needs no change — its
    host allowlist matches any `*.ts.net` name automatically.
 
+## Ending a session without `/exit` (optional)
+
+crr treats a typed `/exit` as a deliberate close, in any tab. Ctrl+D and a
+double Ctrl+C end a session just as deliberately, but in a tab crr doesn't
+track they leave no trace crr reads, so the watchdog revives that
+conversation once.
+
+Claude Code has a documented
+[`SessionEnd` hook](https://code.claude.com/docs/en/hooks.md#sessionend) that
+says why a session ended. crr can use it, **only if you ask**:
+
+```sh
+crr hooks              # shows whether it is installed and the exact entry; changes nothing
+crr hooks --install    # adds crr's one entry to ~/.claude/settings.json
+crr hooks --uninstall  # removes that entry and nothing else
+```
+
+- **It is opt-in.** Nothing else in crr installs it: not the bootstrap, not
+  `crr systemd --install`, not the dashboard. `crr doctor` says whether it is
+  there.
+- **It edits a file that is yours.** `~/.claude/settings.json` (or
+  `$CLAUDE_CONFIG_DIR/settings.json`) is Claude Code's user settings file.
+  `--install` prints the entry before it writes, adds one `SessionEnd` command
+  hook, and leaves every other key and every other hook as they were. The
+  first time crr changes the file it keeps the original beside it as
+  `settings.json.crr-backup`. It refuses, and writes nothing, if the file is
+  not valid JSON, is not a JSON object, has `hooks` laid out in a way it does
+  not recognise, is read-only, or changed while crr was reading it. A
+  symlinked file stays a symlink.
+- **What it does.** When a session ends, Claude Code runs
+  `crr hook session-end` with the reason. crr records the end only for the
+  reason `prompt_input_exit`, which Claude Code documents as "User exited
+  while prompt input was visible". The watchdog then leaves that
+  conversation closed, by the same rule as an `/exit`: adopting, reopening
+  or resuming it afterwards brings it back. Every other reason (`clear`,
+  `resume`, `logout`, `other`) records nothing, so the session still
+  revives. The command exits 0 whatever it is given and runs for a fraction
+  of a second.
+- **What is not known.** The documentation lists the reasons but not which
+  keys produce which: that Ctrl+D and a double Ctrl+C report
+  `prompt_input_exit` is what its wording implies, and has not been checked
+  against a running Claude Code. It also does not say whether the hook runs
+  when a terminal window is closed or the process is killed, or which reason
+  it reports then. Any end that reports `other`, or runs no hook, is revived
+  as before. `session_end_hook.log` in crr's state directory has one line
+  per session end with the reason Claude Code gave, so you can see what your
+  version does. Claude Code also documents cases where it runs no user hook
+  at all: `disableAllHooks` in force, an administrator's
+  `allowManagedHooksOnly`, and a folder whose trust dialog has not been
+  accepted. Those sessions revive as before too.
+- **To remove it:** `crr hooks --uninstall`, before uninstalling crr. If crr
+  is already gone, delete the entry whose command ends in
+  `hook session-end --installed-by=crr-hooks/1` from
+  `~/.claude/settings.json` by hand. Until you do, the hook fails to start at
+  the end of each session, which Claude Code documents as a non-blocking
+  error: the session ends as usual.
+
 ## Commands
 
 | Command | What it does |
@@ -227,6 +388,7 @@ the Tailscale API**, so both are done by hand:
 | `crr reopen --sid ID` / `crr reopen --host-crash-loop` | Restore a session the reviver parked as `host-crash-loop` (its host kept going down shortly after each revival, so it stopped reviving it) — host-death and strike counters reset. `--sid` restores one and reopens it now; `--host-crash-loop` restores all of them and the watchdog revives them on its next pass. Strike give-ups (`gave-up`) are not eligible |
 | `crr dismiss --pid N` | Clean up a crashed session without reviving (archives it) |
 | `crr remove --pid N` | Delist a session, touch nothing else |
+| `crr new [DIR] [--prompt TEXT]` | Start a **new** Claude session in `DIR` (default: the current directory) in detached tmux with Remote Control on, and journal it so the dashboard and watchdog treat it like any other session. The command-line form of the dashboard's **+ New session**. Refuses a folder that is not an enterable directory; says so when Claude Code has no trust record for the folder, because the session then waits at its folder-trust prompt (`tmux attach` to answer it). `--prompt TEXT` gives claude its first message as one argument: at most `new_session_prompt_max_bytes` (8000) bytes, and not starting with `-`, which claude would read as an option (write `--prompt="..."` for text your shell would split) |
 | `crr kick <pid>` | Restart claude in place on the same conversation |
 | `crr close <pid>` | End a live session (remote exit); no revival |
 | `crr untrack <pid>` (alias `crr detmux <pid>`) | Stop tracking a session — re-home a revived tmux session into a visible tab, archive it, and delist it (dashboard button: `Untrack` — the tab still runs tmux underneath) |
@@ -236,7 +398,9 @@ the Tailscale API**, so both are done by hand:
 | `crr adopt SID [--takeover] [--wait N]` | Adopt a discoverable session id. Plain, this is identical to `crr discover --adopt SID` — a session recorded as recoverable, not attached to any process. With `--takeover` (**destructive, default off**): first locate the live `claude --resume SID` process, wait for it to reach a clean turn boundary (an idle transcript ending in a finished assistant turn — never mid-tool-call or mid-reply), stop it in a way the shim's repair loop won't silently respawn, then adopt — so the watchdog's later revive is a genuine takeover: the sole `claude --resume SID` on that conversation, not a second one racing the first. Refuses (never kills) if: no live `--resume SID` process can be found (a freshly-started, non-`--resume` claude generates its sid internally and can't be located this way — start it with `--resume` first, or adopt without `--takeover`); it's still actively writing past `--wait` seconds (default: config `takeover_max_wait_seconds`, 180s); it goes quiet but is parked mid-turn or mid-reply, not a safe boundary; or the sid becomes tracked by something else in the small window before the kill Also works on a crashed session the watchdog is leaving alone: it stops the other copy, and the watchdog revives the session. |
 | `crr rescued` | List conversations the reviver already parked in tmux from a previous boot, awaiting re-home |
 | `crr diagnose [--json]` | Explain why the previous boot / sessions may have died |
-| `crr gc` | Drop archive records past the retention window |
+| `crr gc` | Drop archive records past the retention window, and deliberate ends the SessionEnd hook recorded more than `session_end_keep_days` (30) ago |
+| `crr hooks [--install\|--uninstall] [--crr-bin PATH]` | Report on (or install/uninstall) crr's opt-in Claude Code `SessionEnd` hook: one entry in your `~/.claude/settings.json`, written only by this command. Bare, it prints the entry and changes nothing. See [Ending a session without `/exit`](#ending-a-session-without-exit-optional) |
+| `crr hook session-end` | [hooks] What that entry runs; not for running by hand. Reads Claude Code's SessionEnd JSON on stdin, records an end Claude Code reports as `prompt_input_exit` so the watchdog won't revive it, always exits 0 |
 | `crr archive --list` | List archived (revival-preserved) sessions: reason, archived-at, sid8, cwd |
 | `crr recall <query> [--pid N \| --sid ID \| --all] [--cwd DIR] [-n N]` | Search a session's transcript for earlier conversation (print-only, never re-injects) |
 | `crr web [--port N]` | Serve the dashboard (loopback only) |
@@ -245,14 +409,16 @@ the Tailscale API**, so both are done by hand:
 | `crr power [--release]` | Report what crr is holding awake and why — or why not. `--release` stops the keep-awake loop (that *is* the release; there is no other handle) |
 | `crr systemd [--install\|--uninstall]` | Print (or install/uninstall) the Linux user units: watchdog timer + dashboard + keep-awake (`crr-awake.service`) |
 | `crr service status [--json]` / `crr service start` / `crr service stop` | Report on, start, or stop crr's three units (watchdog timer, dashboard, keep-awake). `stop` is a runtime stop only: it never disables the units and never touches tmux sessions, so they come back at the next WSL restart, reboot, or `crr service start`. `stop` refuses (exit 1) while the dashboard unit systemd has loaded predates `KillMode=process`, or its KillMode can't be read, because stopping that unit ends the conversations the dashboard reopened; run `crr systemd --install` first. `status` gives the dashboard URL the dashboard really answers on (the running process's port, else the installed unit's, else `dashboard_port`), and reports a WSL host where crr runs as Windows Scheduled Tasks as `unsupported`, so `start`, `stop` and `crr logs` exit 2 there |
+| `crr service restart --service web\|awake` | Restart the dashboard (`web`) or keep-awake (`awake`) now, so it picks up a changed setting; this is the command `crr config set` names when a change needs a restart. Running sessions are left alone. Restarting the dashboard refuses (exit 1) under the same rule as `crr service stop`: while the loaded dashboard unit predates `KillMode=process`, or its KillMode can't be read, run `crr systemd --install` first. The watchdog is a timer, so it has nothing to restart. Exits 2 where `crr service start` does |
 | `crr logs [--service revive\|web\|awake] [--lines N] [--follow]` | Show the journal of one of crr's own services: `revive` (the watchdog, default), `web` (the dashboard) or `awake` (keep-awake). Shows the last `--lines` lines (default `logs_default_lines`, 200); `--follow` keeps following until you Ctrl-C. Linux with systemd only |
 | `crr launchd [--install\|--uninstall]` | Print (or install/uninstall) the macOS launchd user agents (watchdog + dashboard + keep-awake) |
 | `crr schtasks [--install\|--uninstall]` | Print (or install/uninstall) the Windows/WSL Scheduled Tasks (watchdog + dashboard). **No keep-awake task** — the command says so; run `crr awake` yourself or use `crr systemd --install` inside WSL |
 | `crr holder [status\|pause MIN\|stop [--until-reboot]\|resume] [--shutdown]` | WSL only: control the `crr-wsl-boot` holder task (registered by `crr reachable-at-boot --install`) that keeps the distro running. It re-arms every minute, so to shut WSL down on purpose, `pause`/`stop` first (`--shutdown` does both). `resume` starts it again at once. A pause expires on its own; `--until-reboot` lasts until Windows next restarts |
 | `crr wsl-repair [--install\|--uninstall\|--print-script] [--yes]` | WSL with systemd only: show (or install/uninstall, as root through `wsl.exe -u root`) the `crr-wsl-repair` timer. At boot, every `wsl_repair_interval_seconds` and whenever systemd remounts binfmt_misc, it re-registers the WSLInterop handler if none is registered and remounts any DrvFs drive whose mount answers Input/output error. `--install` shows the files and unit texts and asks `[y/N]` (`--yes` skips the question, and is required without a terminal). `--print-script` prints the root script, so `crr wsl-repair --print-script \| sudo bash` installs it by hand. Runs log to `journalctl -u crr-wsl-repair.service` |
-| `crr config --effective [--json]` | Every config key with its value and origin (`override` / `configured` / `default`), including values set from the dashboard. `--json` adds each key's default, type and how a change takes effect, plus `degraded` when `config.toml` was set aside as bad or a settings file could not be read |
-| `crr config set KEY VALUE` / `crr config unset KEY` | Change a setting without touching `config.toml` (crr never writes it): the value is validated and stored in a crr-owned `config_overrides.json` (the dashboard-owned keys go to the dashboard's own stores). Prints how the change takes effect (`live`, `restart-web`, `restart-awake`, `reinstall`, `windows-installer`) and the command to run. List keys take JSON, e.g. `crr config set host_allowlist_extras '["a.example"]'`. `discover_exclude_dirs` takes the whole list `--effective` shows: entries that come from `config.toml` (or the built-in default) stay there and can only be removed in `config.toml`, and the rest go to the dashboard's exclusions. A value that starts with `-` needs `--` before the key, e.g. `crr config set -- wt_profile -x`; the tray always passes `--`. Exit 2 for an unknown key, a bad value, or a built-in prior crr doesn't read from settings; exit 1 when a store it would write is unreadable |
+| `crr config --effective [--json]` | Every config key with its value and origin (`override` / `configured` / `default`), including values set from the dashboard. `--json` adds each key's default, type, how a change takes effect and, for a number, its `range` (`min`, `max`, and `zero_ok` when 0 is also legal), plus `degraded` when `config.toml` was set aside as bad or a settings file could not be read |
+| `crr config set KEY VALUE` / `crr config unset KEY` | Change a setting without touching `config.toml` (crr never writes it): the value is validated and stored in a crr-owned `config_overrides.json` (the dashboard-owned keys go to the dashboard's own stores). Prints how the change takes effect (`live`, `restart-web`, `restart-awake`, `reinstall`, `windows-installer`) and the command to run. List keys take JSON, e.g. `crr config set host_allowlist_extras '["a.example"]'`. `discover_exclude_dirs` takes the whole list `--effective` shows: entries that come from `config.toml` (or the built-in default) stay there and can only be removed in `config.toml`, and the rest go to the dashboard's exclusions. A value that starts with `-` needs `--` before the key, e.g. `crr config set -- wt_profile -x`; the tray always passes `--`. A number must be inside its key's range (`crr config --effective --json` lists them): a port of 0 or a negative timeout is refused. Exit 2 for an unknown key, a bad or out-of-range value, or a built-in prior crr doesn't read from settings; exit 1 when a store it would write is unreadable |
 | `crr doctor` | Install-health checklist |
+| `crr tray poll --json --app-version V --pid N` / `crr tray done --id ID (--ok \| --error TEXT \| --unconfirmed TEXT)` | [tray app] The Windows tray app's side of the tab handoff; not for running by hand. `poll` records the app's heartbeat and claims the pending tab requests, each handed out exactly once, and prints them as a versioned payload with the interval to poll at (`tray_poll_interval_seconds`). `done` reports what became of a claimed request: the tab opened, it certainly did not (crr then uses its own launchers), or the app could not tell (crr reports "could not confirm" and opens nothing itself). On WSL crr asks the app first while its last poll is at most `tray_heartbeat_fresh_polls` intervals old (0 switches that off); a request nobody claims within `tray_claim_timeout_seconds` is withdrawn, so one tab never opens twice. `crr doctor` says whether the app is polling |
 | `crr shim <shell>` | Print the shell shim to source from your rc file (fish/bash/zsh) |
 | `crr repair-check --pid N` | [shim] Read/clear a session's relaunch/close flag |
 | `crr rescue-check` | [shim] Once per boot, offer to re-home rescued conversations into visible tabs |

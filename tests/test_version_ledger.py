@@ -95,6 +95,19 @@ def test_interactive_path_store_ledger_has_no_holes():
                        contracts.INTERACTIVE_PATH_STORE_VERSION)
 
 
+def test_revive_task_path_store_ledger_has_no_holes():
+    # revive_task_path.json (#191) is read back by every revival on a host
+    # whose watchdog is a Scheduled Task.
+    _assert_contiguous(_SRC / "contracts.py", "REVIVE_TASK_PATH_STORE_VERSION",
+                       contracts.REVIVE_TASK_PATH_STORE_VERSION)
+
+
+def test_tab_health_store_ledger_has_no_holes():
+    # v2 added the tray tier and the `tray` note (#161).
+    _assert_contiguous(_SRC / "contracts.py", "TAB_HEALTH_STORE_VERSION",
+                       contracts.TAB_HEALTH_STORE_VERSION)
+
+
 def test_config_contract_ledger_has_no_holes():
     _assert_contiguous(_SRC / "contracts.py", "CONFIG_CONTRACT_VERSION",
                        contracts.CONFIG_CONTRACT_VERSION)
@@ -110,6 +123,14 @@ def test_qr_contract_ledger_has_no_holes():
                        contracts.QR_CONTRACT_VERSION)
 
 
+def test_tray_handoff_ledgers_have_no_holes():
+    # The tab handoff to the Windows tray app (#161): what the app is served,
+    # and the two files crr keeps for it.
+    for constant in ("TRAY_POLL_CONTRACT_VERSION", "TRAY_QUEUE_STORE_VERSION",
+                     "TRAY_HEARTBEAT_STORE_VERSION"):
+        _assert_contiguous(_SRC / "contracts.py", constant, getattr(contracts, constant))
+
+
 def test_status_docstring_version_matches_the_shipped_contract():
     """The drift that regressed: run-2 F1 fixed "contract v2" -> v3, and the
     same docstring was later found saying v4 against a shipped v8."""
@@ -117,3 +138,10 @@ def test_status_docstring_version_matches_the_shipped_contract():
     claimed = re.search(r"payload \(contract v(\d+)\)", text)
     assert claimed, "status.py's module docstring no longer names its contract version"
     assert int(claimed.group(1)) == contracts.SESSIONS_CONTRACT_VERSION
+
+
+def test_session_end_store_ledger_has_no_holes():
+    # session_ends/<sid>.json (#170) is read back by the watchdog of
+    # whichever crr is installed then.
+    _assert_contiguous(_SRC / "contracts.py", "SESSION_END_STORE_VERSION",
+                       contracts.SESSION_END_STORE_VERSION)

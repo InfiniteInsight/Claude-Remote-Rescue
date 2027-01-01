@@ -1,6 +1,6 @@
 import type { Rectangle, WebPreferences } from 'electron';
 import { dashboardActive } from './appGates.js';
-import type { Tab } from './ipc.js';
+import type { Tab } from './ipcGuards.js';
 import type { PollState } from './poll.js';
 
 /**

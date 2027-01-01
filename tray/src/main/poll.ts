@@ -114,8 +114,10 @@ export function reduce(input: PollInput): PollState {
     return { icon: 'running', statusLine: 'CRR running · sessions unknown', service, wsl: 'running' };
   }
   // The amber icon also covers sessions running elsewhere or in conflict, so
-  // say how many need attention rather than leave "0 crashed" beside it.
-  const attention = counts.attention > 0 ? ` · ${counts.attention} need attention` : '';
+  // say how many rather than leave "0 crashed" beside it. `attention` counts
+  // the crashed ones too; those are already named, so only the rest is added.
+  const others = Math.max(0, counts.attention - counts.crashed);
+  const attention = others > 0 ? ` · ${others} running elsewhere or in conflict` : '';
   return {
     icon: counts.attention > 0 ? 'attention' : 'running',
     statusLine: `CRR running · ${counts.total} sessions, ${counts.crashed} crashed${attention}`,
@@ -270,6 +272,10 @@ export class Poller {
     if (!('serviceStatus' in client)) {
       return reduce({ ...gate, clientError: client.error });
     }
+    // The gate above was taken before `client()`, which may just have looked
+    // the crr path up (two `wsl.exe` calls). A hold that landed meanwhile
+    // must stop the service call too.
+    if (this.heldSafely()) return reduce({ ...gate, held: true });
 
     let service: CrrResult<ServiceStatus>;
     try {

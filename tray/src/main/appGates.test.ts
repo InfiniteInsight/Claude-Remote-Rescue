@@ -4,11 +4,17 @@ import type { CrrResult } from './crrClient.js';
 import type { PollState } from './poll.js';
 import {
   dashboardActive,
+  freshWslGate,
+  inFlightByKey,
   qrGate,
   qrStateAllows,
   safeExternalUrl,
   shouldForgetCrrPath,
   SleepTracker,
+  unitActive,
+  wslCallGate,
+  wslCallRefusal,
+  type FreshGateDeps,
   type QrGateInput,
 } from './appGates.js';
 
@@ -79,6 +85,227 @@ describe('qrGate', () => {
   it('refuses when the dashboard unit is off or the service is unknown', () => {
     expect(qrGate({ ...OPEN, state: { ...RUNNING, service: service(false) } })).toBe(false);
     expect(qrGate({ ...OPEN, state: { ...RUNNING, service: undefined } })).toBe(false);
+  });
+});
+
+describe('wslCallGate', () => {
+  // test_wsl_call_gate_table: qrGate without the dashboard condition. The
+  // Logs and Settings tabs read crr while the dashboard is stopped too.
+  it('allows a freshly listed distro, no live hold, a running state, awake', () => {
+    expect(wslCallGate(OPEN)).toBe(true);
+    expect(wslCallRefusal(OPEN)).toBeUndefined();
+  });
+
+  it('does not need the dashboard up, unlike qrGate', () => {
+    const stopped = { ...OPEN, state: { ...RUNNING, service: service(false) } };
+    expect(wslCallGate(stopped)).toBe(true);
+    expect(qrGate(stopped)).toBe(false);
+    expect(wslCallGate({ ...OPEN, state: { ...RUNNING, service: undefined } })).toBe(true);
+  });
+
+  it('refuses each way WSL could be woken, and says why', () => {
+    const table: Array<[string, QrGateInput, string]> = [
+      ['the distro is no longer listed (wsl --shutdown)', { ...OPEN, running: [] }, 'WSL is stopped'],
+      ['another distro is running', { ...OPEN, running: ['docker-desktop'] }, 'WSL is stopped'],
+      ['wsl.exe could not list', { ...OPEN, running: undefined }, 'WSL is not available'],
+      ['no distro chosen', { ...OPEN, distro: undefined }, 'WSL is stopped'],
+      ['a live hold', { ...OPEN, held: true }, 'crr holder is holding WSL down — not checking crr'],
+      ['no poll yet', { ...OPEN, state: undefined }, 'Checking crr…'],
+      ['asleep or just woken', { ...OPEN, suspended: true }, 'Waiting for a fresh check of WSL after sleep…'],
+    ];
+    for (const [name, input, why] of table) {
+      expect(wslCallGate(input), name).toBe(false);
+      expect(wslCallRefusal(input), name).toBe(why);
+    }
+  });
+
+  it("refuses unless the last poll says wsl is running, with that poll's status line as the reason", () => {
+    for (const wsl of ['missing', 'stopped', 'held'] as const) {
+      const state = { ...RUNNING, wsl, statusLine: `poll said ${wsl}` };
+      expect(wslCallGate({ ...OPEN, state }), wsl).toBe(false);
+      expect(wslCallRefusal({ ...OPEN, state }), wsl).toBe(`poll said ${wsl}`);
+    }
+  });
+});
+
+describe('freshWslGate', () => {
+  function deps(over: Partial<FreshGateDeps> = {}): { deps: FreshGateDeps; order: string[] } {
+    const order: string[] = [];
+    const d: FreshGateDeps = {
+      runningDistros: async () => {
+        order.push('list');
+        return [DISTRO];
+      },
+      distro: () => DISTRO,
+      held: () => {
+        order.push('held');
+        return false;
+      },
+      state: () => RUNNING,
+      suspended: () => false,
+      ...over,
+    };
+    return { deps: d, order };
+  }
+
+  // test_fresh_gate_order (#188: the QR refresh's gate order had no test)
+  it('lists the running distros first, then reads the hold, and allows', async () => {
+    const f = deps();
+    expect(await freshWslGate(f.deps)).toBeUndefined();
+    expect(f.order).toEqual(['list', 'held']);
+  });
+
+  it('does not even list when the last poll already refuses', async () => {
+    for (const over of [
+      { state: () => undefined },
+      { state: () => ({ ...RUNNING, wsl: 'stopped' as const }) },
+      { suspended: () => true },
+    ]) {
+      const f = deps(over);
+      expect(await freshWslGate(f.deps)).not.toBeUndefined();
+      expect(f.order).toEqual([]);
+    }
+  });
+
+  // test_logs_refresh_refused_when_distro_not_running
+  it('refuses when the fresh listing no longer shows the distro, whatever the last poll said', async () => {
+    const f = deps({ runningDistros: async () => [] });
+    expect(await freshWslGate(f.deps)).toBe('WSL is stopped');
+  });
+
+  // test_logs_refresh_refused_when_held
+  it('refuses when a hold landed after the last poll', async () => {
+    const f = deps({ held: () => true });
+    expect(await freshWslGate(f.deps)).toBe('crr holder is holding WSL down — not checking crr');
+  });
+
+  it('reads a hold check that throws as a hold', async () => {
+    const f = deps({
+      held: () => {
+        throw new Error('EACCES');
+      },
+    });
+    expect(await freshWslGate(f.deps)).not.toBeUndefined();
+  });
+
+  it('refuses when the listing fails', async () => {
+    const f = deps({
+      runningDistros: async () => {
+        throw new Error('spawn failed');
+      },
+    });
+    expect(await freshWslGate(f.deps)).toBe('WSL is not available');
+  });
+
+  it('refuses when the distro changed while listing: the answer would be for the old one', async () => {
+    let current = DISTRO;
+    const f = deps({
+      distro: () => current,
+      runningDistros: async () => {
+        current = 'Debian';
+        return [DISTRO, 'Debian'];
+      },
+    });
+    expect(await freshWslGate(f.deps)).toBe('The WSL distro changed');
+  });
+
+  it("with 'dashboard', also needs the dashboard up (the phone link)", async () => {
+    const down = { state: () => ({ ...RUNNING, service: service(false) }) };
+    expect(await freshWslGate(deps(down).deps)).toBeUndefined();
+    const f = deps(down);
+    expect(await freshWslGate(f.deps, 'dashboard')).toBe('The dashboard is not running');
+    expect(f.order).toEqual([]);
+    expect(await freshWslGate(deps().deps, 'dashboard')).toBeUndefined();
+  });
+
+  it('reads the state and the sleep flag again after listing', async () => {
+    let asleep = false;
+    const f = deps({
+      suspended: () => asleep,
+      runningDistros: async () => {
+        asleep = true;
+        return [DISTRO];
+      },
+    });
+    expect(await freshWslGate(f.deps)).toBe('Waiting for a fresh check of WSL after sleep…');
+  });
+});
+
+describe('unitActive', () => {
+  it('reads one unit from the poll state; unknown without a service answer', () => {
+    expect(unitActive(RUNNING, 'dashboard')).toBe(true);
+    expect(unitActive({ ...RUNNING, service: service(false) }, 'dashboard')).toBe(false);
+    // Not in crr's answer at all: not running.
+    expect(unitActive(RUNNING, 'keep-awake')).toBe(false);
+    expect(unitActive({ ...RUNNING, service: undefined }, 'dashboard')).toBeUndefined();
+    expect(unitActive(undefined, 'dashboard')).toBeUndefined();
+  });
+});
+
+describe('inFlightByKey', () => {
+  function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  it('shares one lookup between callers with the same key', async () => {
+    const share = inFlightByKey<string>();
+    const d = deferred<string>();
+    let starts = 0;
+    const start = (): Promise<string> => {
+      starts += 1;
+      return d.promise;
+    };
+    const a = share('Ubuntu', start);
+    const b = share('Ubuntu', start);
+    d.resolve('/ubuntu/crr');
+    expect(await a).toBe('/ubuntu/crr');
+    expect(await b).toBe('/ubuntu/crr');
+    expect(starts).toBe(1);
+  });
+
+  // #188: the lookup was shared across a distro switch, so the new distro got the old one's crr path.
+  it('never hands a caller the lookup started for another key', async () => {
+    const share = inFlightByKey<string>();
+    const ubuntu = deferred<string>();
+    const debian = deferred<string>();
+    const a = share('Ubuntu', () => ubuntu.promise);
+    const b = share('Debian', () => debian.promise);
+    ubuntu.resolve('/ubuntu/crr');
+    debian.resolve('/debian/crr');
+    expect(await a).toBe('/ubuntu/crr');
+    expect(await b).toBe('/debian/crr');
+  });
+
+  it('starts afresh once the lookup has finished', async () => {
+    const share = inFlightByKey<number>();
+    let n = 0;
+    const start = async (): Promise<number> => (n += 1);
+    expect(await share('k', start)).toBe(1);
+    expect(await share('k', start)).toBe(2);
+  });
+
+  it('an older lookup finishing does not clear a newer one for another key', async () => {
+    const share = inFlightByKey<string>();
+    const ubuntu = deferred<string>();
+    const debian = deferred<string>();
+    let debianStarts = 0;
+    const startDebian = (): Promise<string> => {
+      debianStarts += 1;
+      return debian.promise;
+    };
+    const a = share('Ubuntu', () => ubuntu.promise);
+    const b = share('Debian', startDebian);
+    ubuntu.resolve('u');
+    await a;
+    const c = share('Debian', startDebian);
+    debian.resolve('d');
+    expect(await b).toBe('d');
+    expect(await c).toBe('d');
+    expect(debianStarts).toBe(1);
   });
 });
 

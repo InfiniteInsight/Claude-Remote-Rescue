@@ -20,6 +20,13 @@ silently. The same claim covers the headless-notice outcome too: a
 headless host prints its one-line notice only after winning the claim,
 so the notice is once-per-boot exactly like the interactive prompt — not
 a separate marker-write path that could race independently.
+
+All of that needs tmux. Without it nothing is restored, and a pre-reboot
+conversation that a reused pid pushed into the archive is on no card
+(#100). ``awaiting_revival`` counts those, ``stranded_notice`` is the line
+a shell start prints about them, and ``stranded_check`` is ``crr doctor``'s
+verdict. That notice takes no marker: it is said at every shell start
+while it stays true.
 """
 
 from __future__ import annotations
@@ -28,7 +35,8 @@ import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from crr.core.classifier import BOOT_ID_SEPARATOR
+from crr.core.classifier import BOOT_ID_SEPARATOR, same_boot
+from crr.core.reviver import TERMINAL_ARCHIVE_REASONS
 
 _MARKER_PREFIX = "rescue-prompted-"
 _REVIVE_MARKER_PREFIX = "rescue-revived-"
@@ -59,6 +67,78 @@ def rescued_sessions(
         and e["tmux_session"] not in attached_tmux
     ]
     return sorted(out, key=lambda e: e["pid"])
+
+
+# `crr doctor`'s label for ``stranded_check``.
+STRANDED_LABEL = "sessions awaiting revival"
+# The command that lists what the notice and the doctor line count.
+_LIST_COMMAND = "crr archive --list"
+
+
+def awaiting_revival(
+    records: Iterable[Mapping[str, Any]], current_boot: str | None,
+) -> list[Mapping[str, Any]]:
+    """Archive records from before the last reboot that still wait for the
+    reviver (#100).
+
+    The reviver's own candidates (any reason not in its
+    ``TERMINAL_ARCHIVE_REASONS``), narrowed to those journaled under another
+    boot. The case this exists for is ``superseded-on-register``: after a
+    reboot a new shell registers on a reused pid, the pre-reboot
+    conversation moves to the archive, and it leaves the journal, the
+    dashboard's cards and ``crr status``. Only a revival brings it back,
+    and a revival needs tmux.
+
+    An unknown ``current_boot`` selects nothing: "from before the reboot"
+    cannot be said of a record when this boot has no name.
+    """
+    if current_boot is None:
+        return []
+    return [
+        r for r in records
+        if r["reason"] not in TERMINAL_ARCHIVE_REASONS
+        and not same_boot(r["entry"].get("boot_id"), current_boot)
+    ]
+
+
+def stranded_notice(n: int) -> str:
+    """The one line a shell start prints when ``n`` sessions wait and tmux is
+    not installed (#100)."""
+    return (f"crr: {n} conversation(s) from before the last reboot are waiting and "
+            f"cannot be revived: tmux is not installed — '{_LIST_COMMAND}' lists them")
+
+
+def stranded_check(
+    records: Iterable[Mapping[str, Any]], *, current_boot: str | None,
+    tmux_available: bool, unreadable: int = 0,
+) -> tuple[bool | None, str]:
+    """Are pre-reboot sessions waiting for a revival that cannot happen?
+    ``(ok, detail)`` for doctor's renderer (#100).
+
+    False when some wait and tmux is not installed: nothing will revive
+    them, and they are on no card. True when none wait, or when tmux is
+    there to revive the ones that do. Tri-state, and never ok on a guess:
+    None with no boot identity (no record can be called pre-reboot), and
+    None when ``unreadable`` archive files could hide a waiting session
+    behind a count of zero. A warning already established stands, and says
+    the count is a floor.
+    """
+    if current_boot is None:
+        return None, ("cannot tell which archived sessions are from before the last "
+                      "reboot (the boot identity could not be read)")
+    n = len(awaiting_revival(records, current_boot))
+    unread = f"{unreadable} archive file(s) could not be read"
+    if n and not tmux_available:
+        detail = (f"{'at least ' if unreadable else ''}{n} session(s) from before the "
+                  "last reboot are waiting and cannot be revived: tmux is not "
+                  f"installed — `{_LIST_COMMAND}` lists them")
+        return False, detail + (f" ({unread}, so more may be waiting)" if unreadable else "")
+    if unreadable:
+        return None, f"{unread}, so sessions may be waiting that crr cannot count"
+    if n:
+        return True, (f"{n} session(s) from before the last reboot are waiting for "
+                      "the next revive pass (`crr revive`)")
+    return True, "none waiting"
 
 
 def marker_path(state_dir: Path | str, boot_id: str) -> Path:

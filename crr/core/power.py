@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from crr.core import contracts
+
 # C0 control range (0x00-0x1F) plus DEL (0x7F): newlines, carriage
 # returns, and the ESC (0x1B) that introduces every ANSI escape sequence
 # are all in here. Stripping ESC alone is enough to neutralize an escape
@@ -241,7 +243,7 @@ def _malformed(data: dict) -> str | None:
     ever reads is worse than no version field, because it LOOKS like
     protection.
     """
-    if data.get("v") != POWER_SNAPSHOT_VERSION:
+    if not contracts.exact_version(data.get("v"), POWER_SNAPSHOT_VERSION):
         return (f"the last report is snapshot version {data.get('v')!r}, "
                 f"expected {POWER_SNAPSHOT_VERSION}")
     held = data.get("held")
@@ -357,3 +359,29 @@ def interpret(
             f"{reason or 'no reason recorded'}",
         )
     return Report(held, reason, None, want=want)
+
+
+# --- the dashboard's view (sessions contract v21) ---------------------------
+
+def keep_awake_view(report: Report, why_not: str, no_reason: str) -> dict:
+    """A ``Report`` as the ``keep_awake`` field of /api/sessions.
+
+    The same three-way split `crr power` prints, and for the same reason:
+    ``unknown`` is checked first and never becomes "not holding". ``why_not``
+    is the caller's answer to "why is nothing held" (the loop's recorded
+    reason and the live decision, which only the cli can compute);
+    ``no_reason`` stands in for a hold whose snapshot recorded none.
+    """
+    if report.unknown:
+        return {"state": "unknown", "held": [], "missing": [], "reason": report.unknown}
+    if report.held:
+        return {"state": "holding", "held": sorted(report.held),
+                "missing": sorted(report.missing), "reason": report.reason or no_reason}
+    return {"state": "not_holding", "held": [], "missing": [], "reason": why_not or no_reason}
+
+
+def keep_awake_unchecked() -> dict:
+    """The ``keep_awake`` of a payload whose producer never read the state
+    file (`crr status`): unknown, not "nothing held"."""
+    return {"state": "unknown", "held": [], "missing": [],
+            "reason": "not checked by this command"}

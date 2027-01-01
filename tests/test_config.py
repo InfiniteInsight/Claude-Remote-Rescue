@@ -117,10 +117,84 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # v31 (2026-12-01): wsl_repair_interval_seconds / wsl_repair_run_timeout_seconds
     # (baked into the crr-wsl-repair units) and wsl_repair_stat_timeout_seconds /
     # wsl_repair_command_timeout_seconds (baked into the root program's source) (#196).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 31
+    # v32 (2026-12-31): new_session / new_session_dir_cap / new_session_suggest_cap /
+    # new_session_settle_seconds (the dashboard's "New session" folder picker).
+    # v33 (2027-01-01): reauth_timeout_seconds (#94 — a dashboard reauth
+    # nobody finishes is given up after this long).
+    # v34 (2027-01-01): diagnose_window_minutes (#176 — the journald host-event
+    # and restart scans read this long before the previous boot's last entry).
+    # v35, v36: not used.
+    # v37 (2027-01-01): the session_* keys (the dashboard's Terminal and
+    # Chat views; see tests/test_session_config.py).
+    # v38 (2027-01-01): new_session_prompt_max_bytes (the New session picker's
+    # first prompt), new_session_max_live (how many sessions started that
+    # way may run at once), new_session_pin_cap (how many pinned folders) and
+    # the three clone keys.
+    # v39 (2027-01-01): tray_poll_interval_seconds / tray_heartbeat_fresh_polls /
+    # tray_claim_timeout_seconds / tray_result_timeout_seconds /
+    # tray_wait_step_seconds (#161 — tab handoff to the Windows tray app).
+    # v40 (2027-01-01): remote_control_unknown_warn_fraction (#179 — the share of
+    # live sessions reading Remote Control `unknown` above which doctor's
+    # `autokick coverage` line warns; was reachability.BLIND_WARN_FRACTION).
+    # v41 (2027-01-01): session_end_keep_days / session_end_log_max_bytes
+    # (#170 — the opt-in SessionEnd hook's record retention and log cap).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 41
+    assert cfg.DEFAULTS["session_end_keep_days"] == 30
+    assert cfg.DEFAULTS["session_end_log_max_bytes"] == 65536
+    assert cfg.APPLY_RULES["session_end_keep_days"] == "live"
+    assert cfg.APPLY_RULES["session_end_log_max_bytes"] == "live"
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value("session_end_keep_days", 0)      # would drop every record at once
+    cfg.check_value("session_end_log_max_bytes", 0)      # 0 = keep no log
+    assert cfg.DEFAULTS["tray_poll_interval_seconds"] == 2.0
+    assert cfg.DEFAULTS["tray_heartbeat_fresh_polls"] == 5
+    assert cfg.DEFAULTS["tray_claim_timeout_seconds"] == 8.0
+    assert cfg.DEFAULTS["tray_result_timeout_seconds"] == 30.0
+    assert cfg.DEFAULTS["tray_wait_step_seconds"] == 0.1
+    # 0 polls is the tier's off switch; a 0s timeout is not a timeout.
+    assert cfg.BOUNDS["tray_heartbeat_fresh_polls"].zero_ok is True
+    assert cfg.BOUNDS["tray_claim_timeout_seconds"].zero_ok is False
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
     assert cfg.APPLY_RULES["logs_default_lines"] == "live"
+
+
+def test_blind_warn_fraction_default_bounds_and_how_it_applies():
+    key = "remote_control_unknown_warn_fraction"
+    # A plain majority: doctor warns when MORE than half read unknown.
+    assert cfg.DEFAULTS[key] == 0.5
+    assert cfg.Config().get(key) == 0.5
+    # `crr doctor` loads config afresh on every run.
+    assert cfg.APPLY_RULES[key] == "live"
+    # A share of the live sessions: nothing can exceed all of them, so 1 is
+    # the ceiling (and means "never warn"). 0 warns at the first session
+    # that reads unknown.
+    for good in (0.0, 0.01, 0.5, 1.0):
+        cfg.check_value(key, good)
+    for bad in (-0.1, 1.01, 50.0):
+        with pytest.raises(cfg.ConfigError):
+            cfg.check_value(key, bad)
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value(key, 1)        # an int is not this key's type
+    assert cfg.parse_config_value(key, "0.75") == 0.75
+
+
+def test_diagnose_window_default_bounds_and_how_it_applies():
+    # #176: the last hour of the previous boot. 0 scans the whole boot, which
+    # is what every build before this did.
+    assert cfg.DEFAULTS["diagnose_window_minutes"] == 60
+    assert cfg.APPLY_RULES["diagnose_window_minutes"] == "restart-web"
+    assert cfg.BOUNDS["diagnose_window_minutes"].zero_ok is True
+    cfg.Config({"diagnose_window_minutes": 0})
+    with pytest.raises(cfg.ConfigError):
+        cfg.Config({"diagnose_window_minutes": -5})
+
+
+def test_reauth_timeout_default_and_how_it_applies():
+    # #94: ten minutes without a start or a submitted code, then the flow is
+    # given up. Read by `crr web` from the config it loads once.
+    assert cfg.DEFAULTS["reauth_timeout_seconds"] == 600
+    assert cfg.APPLY_RULES["reauth_timeout_seconds"] == "restart-web"
 
 
 def test_wsl_repair_defaults_and_how_they_apply():
@@ -471,10 +545,11 @@ def test_effective_payload_reports_value_default_origin_type_and_apply():
     keys = _payload(config)["keys"]
     assert keys["zombie_strikes"] == {
         "value": 7, "default": 5, "origin": "configured", "type": "int",
-        "apply": cfg.APPLY_RULES["zombie_strikes"]}
+        "apply": cfg.APPLY_RULES["zombie_strikes"],
+        "range": {"min": 1, "max": 2_147_483_647, "zero_ok": False}}
     assert keys["power_block"] == {
         "value": "sleep", "default": "off", "origin": "override", "type": "str",
-        "apply": "live"}
+        "apply": "live", "range": None}
     assert keys["close_grace_seconds"]["origin"] == "default"
     assert keys["close_grace_seconds"]["value"] == keys["close_grace_seconds"]["default"]
     assert keys["context_tight_fraction"]["type"] == "float"
@@ -541,3 +616,203 @@ def test_check_value_refuses_a_list_with_a_non_string():
         cfg.Config(overlay={"discover_exclude_dirs": [1]})
     cfg.check_value("host_allowlist_extras", ["a", "b"])   # must not raise
     cfg.check_value("host_allowlist_extras", [])
+
+
+def test_new_session_defaults_and_how_they_apply():
+    # The web surface is on by default; one key turns both endpoints off.
+    assert cfg.DEFAULTS["new_session"] is True
+    assert cfg.DEFAULTS["new_session_dir_cap"] == 500
+    assert cfg.DEFAULTS["new_session_suggest_cap"] == 8
+    assert cfg.DEFAULTS["new_session_settle_seconds"] == 1.0
+    for key in ("new_session", "new_session_dir_cap", "new_session_suggest_cap",
+                "new_session_settle_seconds"):
+        # `crr web` reads them from the config it loads once.
+        assert cfg.APPLY_RULES[key] == "restart-web"
+
+
+def test_new_session_max_live_default_and_zero_means_no_limit():
+    assert cfg.DEFAULTS["new_session_max_live"] == 8
+    assert cfg.APPLY_RULES["new_session_max_live"] == "restart-web"
+    assert cfg.BOUNDS["new_session_max_live"].zero_ok is True
+    cfg.check_value("new_session_max_live", 0)
+    cfg.check_value("new_session_max_live", 1)
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value("new_session_max_live", -1)
+
+
+def test_new_session_clone_keys_defaults_and_ranges():
+    assert cfg.DEFAULTS["new_session_clone"] is True
+    assert cfg.DEFAULTS["new_session_clone_timeout_seconds"] == 90
+    assert cfg.DEFAULTS["new_session_clone_error_chars"] == 300
+    for key in ("new_session_clone", "new_session_clone_timeout_seconds",
+                "new_session_clone_error_chars"):
+        assert cfg.APPLY_RULES[key] == "restart-web"
+    # A time limit of 0 would be "no limit": not offered.
+    for bad in (0, -1, 4, 3601):
+        with pytest.raises(cfg.ConfigError):
+            cfg.check_value("new_session_clone_timeout_seconds", bad)
+    cfg.check_value("new_session_clone_timeout_seconds", 5)
+    cfg.check_value("new_session_clone_timeout_seconds", 3600)
+    # 0 = show nothing git wrote.
+    cfg.check_value("new_session_clone_error_chars", 0)
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value("new_session_clone_error_chars", 2001)
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value("new_session_clone", "yes")
+
+
+def test_new_session_pin_cap_default():
+    assert cfg.DEFAULTS["new_session_pin_cap"] == 20
+    assert cfg.APPLY_RULES["new_session_pin_cap"] == "restart-web"
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value("new_session_pin_cap", 0)
+
+
+def test_new_session_prompt_limit_default_and_range():
+    assert cfg.DEFAULTS["new_session_prompt_max_bytes"] == 8000
+    assert cfg.APPLY_RULES["new_session_prompt_max_bytes"] == "restart-web"
+    # The ceiling is what tmux can carry: its 16 KiB command limit, less the
+    # longest folder path and the rest of the command line.
+    assert cfg.BOUNDS["new_session_prompt_max_bytes"] == cfg.Bounds(1, 11264, False)
+    cfg.check_value("new_session_prompt_max_bytes", 11264)
+    for bad in (0, 11265, -1):
+        with pytest.raises(cfg.ConfigError):
+            cfg.check_value("new_session_prompt_max_bytes", bad)
+
+
+# --------------------------------------------------------------------------
+# Range checks (#183): a value of the right type can still be nonsense.
+# --------------------------------------------------------------------------
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+_NUMERIC_KEYS = sorted(k for k, v in cfg.DEFAULTS.items() if _is_number(v))
+
+
+def test_every_numeric_key_has_bounds_and_nothing_else_does():
+    # A new numeric DEFAULTS key with no BOUNDS entry fails here, so a setting
+    # can never reach `crr config set` or the tray without a range.
+    assert sorted(cfg.BOUNDS) == _NUMERIC_KEYS
+
+
+@pytest.mark.parametrize("key", _NUMERIC_KEYS)
+def test_bounds_are_well_formed_and_hold_the_default(key):
+    bounds = cfg.BOUNDS[key]
+    default = cfg.DEFAULTS[key]
+    # min and max have the key's own type, so the payload can declare them.
+    assert type(bounds.min) is type(default), key
+    assert type(bounds.max) is type(default), key
+    assert isinstance(bounds.zero_ok, bool), key
+    # `min` is the smallest accepted value other than 0; zero is its own flag.
+    assert 0 < bounds.min <= bounds.max, key
+    cfg.check_value(key, default)                 # every default is in range
+    cfg.check_value(key, bounds.min)
+    cfg.check_value(key, bounds.max)
+
+
+@pytest.mark.parametrize("key", _NUMERIC_KEYS)
+def test_no_setting_accepts_a_negative_or_a_value_past_its_max(key):
+    bounds = cfg.BOUNDS[key]
+    one = type(cfg.DEFAULTS[key])(1)
+    for bad in (-one, bounds.max + one):
+        with pytest.raises(cfg.ConfigError, match=key):
+            cfg.check_value(key, bad)
+    if bounds.zero_ok:
+        cfg.check_value(key, type(cfg.DEFAULTS[key])(0))
+    else:
+        with pytest.raises(cfg.ConfigError, match=key):
+            cfg.check_value(key, type(cfg.DEFAULTS[key])(0))
+
+
+@pytest.mark.parametrize("key,bad", [
+    ("dashboard_port", 0), ("dashboard_port", 65536), ("dashboard_port", 70000),
+    ("dashboard_port", 99999), ("dashboard_port", -1),
+    ("zombie_strikes", -1), ("zombie_strikes", 0),
+    ("archive_retention_days", -5),
+    ("watchdog_interval_seconds", 0),
+    ("logs_default_lines", 0), ("logs_default_lines", -5),
+    ("interop_timeout_seconds", 0), ("interop_timeout_seconds", -3),
+    ("diagnose_event_cap", 0), ("new_session_dir_cap", 0),
+    ("takeover_poll_seconds", 0.0), ("takeover_idle_seconds", -1.0),
+    ("context_tight_fraction", 0.0), ("context_bytes_per_token", 0),
+    ("harden_active_hours_start", 24), ("boot_holder_rearm_minutes", 0),
+    ("power_block_max_hours", 0), ("confirm_arm_seconds", 0),
+    ("last_prompt_display_cap", 0),
+])
+def test_check_value_refuses_a_value_that_cannot_work(key, bad):
+    with pytest.raises(cfg.ConfigError, match=key):
+        cfg.check_value(key, bad)
+    with pytest.raises(cfg.ConfigError):
+        cfg.Config({key: bad})
+    with pytest.raises(cfg.ConfigError):
+        cfg.Config(overlay={key: bad})
+
+
+@pytest.mark.parametrize("key,good", [
+    ("dashboard_port", 1), ("dashboard_port", 80), ("dashboard_port", 65535),
+    # 0 means something for these, so it stays legal:
+    ("recall_per_session_cap", 0),        # no per-session cap
+    ("recall_scan_byte_budget", 0),       # unlimited
+    ("recall_scan_byte_budget", 50 * 1024 ** 3),   # a byte count outgrows 32 bits
+    ("new_session_settle_seconds", 0.0),  # skip the settle check
+    ("new_session_suggest_cap", 0),       # offer no recent folders
+    ("takeover_max_wait_seconds", 0.0),   # take over only if idle right now
+    ("close_grace_seconds", 0),           # force at once
+    ("web_restart_seconds", 0),           # systemd restarts at once
+    ("bridge_kick_cooldown_seconds", 0),  # the attempt cap still bounds kicks
+    ("archive_retention_days", 0),        # keep no archive
+    ("harden_active_hours_start", 0),     # midnight
+    ("harden_active_hours_end", 23),
+    ("flash_ms", 0), ("filter_debounce_ms", 0), ("reload_delay_ms", 0),
+    ("context_compact_fraction", 1.5),    # the estimate is rough; past 1 is legal
+    ("interop_timeout_seconds", 600),     # generous, not advisory
+])
+def test_check_value_accepts_the_edges_and_the_meaningful_zeros(key, good):
+    cfg.check_value(key, good)
+    assert cfg.Config({key: good}).get(key) == good
+
+
+def test_a_range_error_says_what_is_allowed():
+    with pytest.raises(cfg.ConfigError) as exc:
+        cfg.check_value("dashboard_port", 0)
+    assert str(exc.value) == "config 'dashboard_port' must be between 1 and 65535, got 0"
+    # zero next to a whole-number range reads as one range
+    with pytest.raises(cfg.ConfigError, match="between 0 and 23, got 24"):
+        cfg.check_value("harden_active_hours_end", 24)
+    # zero apart from the range is named apart
+    with pytest.raises(cfg.ConfigError, match=r"must be 0, or between .* got -1\.0"):
+        cfg.check_value("new_session_settle_seconds", -1.0)
+
+
+def test_a_wrong_type_is_still_reported_as_a_type_error():
+    # The type rule runs first: "1" for a port is a type mistake, not a range.
+    with pytest.raises(cfg.ConfigError, match="must be int, got str"):
+        cfg.check_value("dashboard_port", "1")
+    with pytest.raises(cfg.ConfigError, match="must be int, got bool"):
+        cfg.check_value("dashboard_port", True)
+
+
+def test_parse_config_value_refuses_an_out_of_range_number():
+    for key, text in (("dashboard_port", "0"), ("dashboard_port", "99999"),
+                      ("logs_default_lines", "-5"), ("takeover_poll_seconds", "0")):
+        with pytest.raises(cfg.ConfigError, match=key):
+            cfg.parse_config_value(key, text)
+    assert cfg.parse_config_value("dashboard_port", "9000") == 9000
+
+
+def test_effective_payload_reports_each_numeric_keys_range():
+    from crr.core import contracts
+    payload = _payload()
+    contracts.validate_config_payload(payload)
+    keys = payload["keys"]
+    assert keys["dashboard_port"]["range"] == {"min": 1, "max": 65535, "zero_ok": False}
+    assert keys["recall_per_session_cap"]["range"]["zero_ok"] is True
+    assert isinstance(keys["takeover_poll_seconds"]["range"]["min"], float)
+    for key, fields in keys.items():
+        if key in cfg.BOUNDS:
+            b = cfg.BOUNDS[key]
+            assert fields["range"] == {"min": b.min, "max": b.max, "zero_ok": b.zero_ok}
+        else:
+            assert fields["range"] is None, key    # bool, str and list settings

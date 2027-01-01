@@ -318,3 +318,99 @@ def test_doctor_line_legacy_boot_id_matches_its_compound_form():
          "boot_id": "k1"},
         current_boot_id="k1@500")
     assert "reboot" not in detail
+
+
+# --- the tray tier (#161) ---------------------------------------------------
+
+def test_the_store_is_at_version_2_and_writes_the_tray_note(tmp_path):
+    import json
+
+    from crr.core import contracts
+
+    assert contracts.TAB_HEALTH_STORE_VERSION == 2
+    store = tab_health.TabHealthStore(tmp_path)
+    store.record(tab_health.TIER_WT, "", now="2026-12-31T00:00:00Z", boot_id="b1",
+                 tray="refused: argv[0] 'sh' is not allowed")
+    raw = json.loads((tmp_path / tab_health.FILENAME).read_text(encoding="utf-8"))
+    assert raw == {"v": 2, "tier": "wt", "detail": "", "ts": "2026-12-31T00:00:00Z",
+                   "boot_id": "b1", "tray": "refused: argv[0] 'sh' is not allowed"}
+
+
+def test_the_tray_note_defaults_to_empty(tmp_path):
+    store = tab_health.TabHealthStore(tmp_path)
+    store.record(tab_health.TIER_WT, "", now="2026-12-31T00:00:00Z", boot_id="b1")
+    assert store.read()["tray"] == ""
+
+
+def test_a_v1_record_is_still_read(tmp_path):
+    import json
+
+    (tmp_path / tab_health.FILENAME).write_text(json.dumps({
+        "v": 1, "tier": "wt", "detail": "", "ts": "2026-08-29T00:00:00Z", "boot_id": "b1",
+    }), encoding="utf-8")
+    record = tab_health.TabHealthStore(tmp_path).read()
+    assert record["tier"] == "wt"
+    label, ok, detail = tab_health.doctor_line(record)
+    assert ok is True and "tray" not in detail
+
+
+def test_doctor_line_tray_tier_is_ok_and_names_the_app():
+    label, ok, detail = tab_health.doctor_line(
+        {"tier": tab_health.TIER_TRAY, "detail": "", "ts": "2026-12-31T00:00:00Z",
+         "tray": ""})
+    assert ok is True
+    assert "tray app" in detail
+    assert "2026-12-31T00:00:00Z" in detail
+
+
+def test_doctor_line_says_why_the_tray_app_was_passed_over():
+    label, ok, detail = tab_health.doctor_line(
+        {"tier": tab_health.TIER_WT, "detail": "", "ts": "2026-12-31T00:00:00Z",
+         "tray": "refused: argv[0] 'sh' is not allowed"})
+    assert ok is True
+    assert "wt.exe" in detail
+    assert "the tray app was asked first and did not open it" in detail
+    assert "refused: argv[0] 'sh' is not allowed" in detail
+
+
+def test_doctor_line_does_not_repeat_a_tray_note_the_error_already_carries():
+    note = "wt.exe not found"
+    label, ok, detail = tab_health.doctor_line(
+        {"tier": tab_health.TIER_NONE, "ts": "2026-12-31T00:00:00Z",
+         "detail": f"the tray app did not open the tab ({note}), and crr has no launcher",
+         "tray": note})
+    assert ok is False
+    assert detail.count(note) == 1
+
+
+class _TraySpawner(_Spawner):
+    def __init__(self, tier, confirmed, note):
+        super().__init__(tier, confirmed)
+        self.last_tray_note = note
+
+
+def test_record_from_spawner_records_the_tray_tier(tmp_path):
+    store = tab_health.TabHealthStore(tmp_path)
+    tab_health.record_from_spawner(
+        store, _TraySpawner(tab_health.TIER_TRAY, True, ""),
+        now="2026-12-31T00:00:00Z", boot_id="b1")
+    got = store.read()
+    assert (got["tier"], got["detail"], got["tray"]) == (tab_health.TIER_TRAY, "", "")
+
+
+def test_record_from_spawner_keeps_why_the_tray_app_was_passed_over(tmp_path):
+    store = tab_health.TabHealthStore(tmp_path)
+    tab_health.record_from_spawner(
+        store, _TraySpawner(tab_health.TIER_AUMID, False, "the tray app did not take it"),
+        now="2026-12-31T00:00:00Z", boot_id="b1")
+    got = store.read()
+    assert got["tier"] == tab_health.TIER_AUMID
+    assert got["detail"] == "launched, unconfirmed"
+    assert got["tray"] == "the tray app did not take it"
+
+
+def test_record_from_spawner_with_a_spawner_that_has_no_tray_note(tmp_path):
+    store = tab_health.TabHealthStore(tmp_path)
+    tab_health.record_from_spawner(store, _Spawner(tab_health.TIER_WT, True),
+                                   now="2026-12-31T00:00:00Z", boot_id="b1")
+    assert store.read()["tray"] == ""

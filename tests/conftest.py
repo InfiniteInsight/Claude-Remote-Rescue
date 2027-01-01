@@ -226,8 +226,14 @@ def _no_real_service_probes(request, monkeypatch):
     The crr-wsl-repair timer's state (#196) answers "unknown" the same way:
     the WSL tab-refusal path asks the system manager about it.
 
+    The Scheduled Task install's PATH record (#191) lives in the state dir,
+    and not every ``crr schtasks`` test redirects that: reads answer
+    "nothing recorded", and the install and uninstall write and remove
+    nothing, so the suite cannot touch the developer's own record.
+
     Tests that need an answer stub ``systemd.web_unit_props``,
-    ``scheduled_task.crr_tasks_installed``, ``*.installed_revive_path`` or
+    ``scheduled_task.crr_tasks_installed``, ``scheduled_task.task_stamps``,
+    ``*.installed_revive_path`` or
     ``systemd.wsl_repair_state`` themselves; the adapter tests of the probes
     opt out with ``real_service_probes``.
     """
@@ -239,6 +245,36 @@ def _no_real_service_probes(request, monkeypatch):
     monkeypatch.setattr(scheduled_task, "crr_tasks_installed", lambda timeout: False)
     monkeypatch.setattr(systemd, "installed_revive_path", lambda home: None)
     monkeypatch.setattr(launchd, "installed_revive_path", lambda home: None)
+    monkeypatch.setattr(scheduled_task, "installed_revive_path", lambda sd: None)
+    monkeypatch.setattr(scheduled_task, "record_revive_path", lambda sd, path_env, now: True)
+    monkeypatch.setattr(scheduled_task, "forget_revive_path", lambda sd: None)
+    # The tasks' version stamps (#46), asked of schtasks.exe by `crr doctor`
+    # on WSL: "no tasks", as on every non-WSL runner.
+    monkeypatch.setattr(scheduled_task, "task_stamps", lambda timeout: [])
     # The crr-wsl-repair timer's install state (#196), asked of the SYSTEM
     # manager whenever a WSL tab refusal is about a dead C:.
     monkeypatch.setattr(systemd, "wsl_repair_state", lambda timeout: "unknown")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_tray_app(request, monkeypatch):
+    """Keep the Windows tray app's tab-spawn tier (#161) out of the suite.
+
+    On WSL, ``cli._tab_spawner`` puts the ``tray`` tier first while the tray
+    app's heartbeat in the state dir is fresh. A test that selects a spawner
+    without isolating the state dir would read the DEVELOPER's heartbeat: on
+    a machine with the app running, selection tests would get a different
+    spawner than in CI, and a test that then opened a tab would have the
+    real app open a real Windows Terminal tab. Same failure class and same
+    remedy as ``_forbid_unstubbed_tab_spawn`` above: the tier answers "no
+    tray app" unless a test asks for it.
+
+    The tests of the tier's selection opt in with ``real_tray_tier`` and
+    point the state dir at a tmp path themselves.
+    """
+    if "real_tray_tier" in request.keywords:
+        return
+    from crr import cli
+
+    monkeypatch.setattr(cli, "_tray_tier", lambda *args, **kwargs: None)
+

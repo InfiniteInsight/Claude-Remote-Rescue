@@ -66,6 +66,66 @@ def test_claude_groups_selects_the_fake_claude_not_the_bg_job():
                 proc.wait(timeout=3)
 
 
+# --- a long command line must not be cut off (#179) ------------------------
+#
+# ps limits each line to the screen width it assumes unless told otherwise.
+# procps-ng does not limit a pipe on its own, but it obeys COLUMNS from the
+# environment even when writing to one (measured on 4.0.4: 80 characters with
+# COLUMNS=80, the whole line with -ww). The macOS ps assumes 79 columns with
+# no terminal at all. Either way the snapshot lost the end of the line: the
+# basename of a claude started by a long absolute path, or the --resume sid.
+
+_LONG_DIR = "/opt/" + "/".join(["a-long-install-directory-name"] * 4)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_claude_pids_finds_a_claude_started_by_a_long_absolute_path(monkeypatch):
+    from crr.adapters.process_probe import PsProcessProbe
+
+    monkeypatch.setenv("COLUMNS", "80")
+    argv0 = f"{_LONG_DIR}/claude-fake"
+    proc = subprocess.Popen(
+        ["bash", "-c", 'exec -a "$1" sleep 60', "_", argv0], preexec_fn=os.setsid,
+    )
+    try:
+        deadline = time.monotonic() + 3
+        found: list[int] = []
+        while not found and time.monotonic() < deadline:   # until the exec lands
+            found = PsProcessProbe(2.0).claude_pids([os.getpid()]).get(os.getpid(), [])
+            time.sleep(0.05)
+        assert found == [proc.pid]
+    finally:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        proc.wait(timeout=3)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_resume_session_ids_reads_a_sid_past_the_80th_column(monkeypatch):
+    # The revive sweep leaves a conversation alone when a live claude names
+    # it (#153). A sid cut off mid-way names nothing.
+    monkeypatch.setenv("COLUMNS", "80")
+    sid = "0f7c1e2a-9b3d-4c5e-8f60-123456789abc"
+    argv0 = f"{_LONG_DIR}/claude-fake"
+    # The inner bash stays the process (the `; :` stops it exec'ing sleep),
+    # so its own argv carries `--resume <sid>` the way claude's would.
+    proc = subprocess.Popen(
+        ["bash", "-c", 'exec -a "$1" bash -c "sleep 60; :" --resume "$2"', "_", argv0, sid],
+        preexec_fn=os.setsid,
+    )
+    try:
+        deadline = time.monotonic() + 3
+        sids: set[str] = set()
+        while sid not in sids and time.monotonic() < deadline:
+            sids = PsProcessController(2.0).resume_session_ids()
+            time.sleep(0.05)
+        assert sid in sids
+    finally:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        proc.wait(timeout=3)
+
+
 # --- kick must reach a tmux-parked claude (#58) ---------------------------
 #
 # claude_groups() finds claude CHILDREN of a journaled shell pid. A revived
@@ -156,3 +216,33 @@ def test_terminate_group_does_not_escalate_when_the_group_only_zombies():
             except OSError:
                 pass
         proc.wait(timeout=3)
+
+
+# --- #42: the exit-poll granularity has a name ------------------------------
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_terminate_group_polls_at_the_named_granularity(monkeypatch):
+    # How often terminate_group looks whether the group is gone was a bare
+    # sleep(0.1). It is a named module constant now, like the other adapters'
+    # mechanical timings, so the loop and its documentation cannot drift.
+    from crr.adapters import process_probe as pp
+
+    sleeps = []
+    alive = iter([True, True, False])
+    monkeypatch.setattr(pp, "GROUP_EXIT_POLL_SECONDS", 0.037)
+    monkeypatch.setattr(pp.os, "killpg", lambda pgid, sig: None)
+    monkeypatch.setattr(pp, "_group_alive", lambda pgid: next(alive))
+    monkeypatch.setattr(pp.time, "sleep", sleeps.append)
+
+    pp.PsProcessController(2.0).terminate_group(4321, grace_seconds=5)
+    assert sleeps == [0.037, 0.037]
+
+
+def test_the_exit_poll_is_a_small_part_of_the_default_grace():
+    # The revisit condition recorded on #42: the poll only matters once it is
+    # a meaningful fraction of the grace it is bounded by. A change to either
+    # number that breaks this should be a decision, not an accident.
+    from crr.adapters import process_probe as pp
+    from crr.core import config as cfg
+
+    assert pp.GROUP_EXIT_POLL_SECONDS * 10 <= cfg.DEFAULTS["close_grace_seconds"]
