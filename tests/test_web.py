@@ -66,7 +66,7 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
             machines_provider=None, reauth_provider=None, reauth_code_provider=None,
             tunnel_provider=None, tunnel_writer=None, tunnel_action_provider=None,
             dirs_provider=None, new_session_provider=None, mkdir_provider=None,
-            pins_provider=None,
+            pins_provider=None, clone_provider=None,
             query="", auth_enabled=False, auth_check=None, setup_mode=False,
             login_provider=None,
             logout_provider=None, dashboard_auth_provider=None, bootstrap_state=None):
@@ -96,6 +96,7 @@ def _handle(method="GET", path="/", host="localhost", provider=None,
         new_session_provider=new_session_provider,
         mkdir_provider=mkdir_provider,
         pins_provider=pins_provider,
+        clone_provider=clone_provider,
         query=query,
         allowed_hosts=ALLOWED,
         allowed_suffixes=SUFFIXES,
@@ -3052,7 +3053,7 @@ def _dirs_body(path="/home/u"):
             "hidden": False, "truncated": False, "trusted": None, "suggested": [],
             "pinned": [{"path": "/home/u/p", "exists": True}], "pinned_degraded": False,
             "limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": 0},
-            "prompt": "login-required"}
+            "prompt": "login-required", "clone": "login-required"}
 
 
 def test_dirs_route_passes_path_and_hidden_to_the_provider():
@@ -3419,6 +3420,129 @@ def test_pins_post_is_behind_the_host_allowlist_and_the_login_gate():
                       auth_check=lambda _c: False).status == 401
     assert _pins_post(body, provider, setup_mode=True).status == 401
     assert called == []
+
+
+# --- POST /api/clone (clone a repository into a new folder) ------------------
+
+_CLONE_BODY = {"parent": "/home/u", "url": "https://github.com/acme/widget.git"}
+
+
+def _clone_post(body, provider=None, ctype="application/json", logged_in=True, **kw):
+    headers = {"Content-Type": ctype} if ctype else {}
+    if logged_in:
+        kw = {**_LOGGED_IN, **kw}
+    headers.update(kw.pop("headers", {}))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return _handle("POST", "/api/clone", body=raw, headers=headers,
+                   clone_provider=provider, **kw)
+
+
+def test_clone_post_passes_parent_url_and_name_and_answers_with_the_folder():
+    seen = []
+
+    def provider(parent, url, name):
+        seen.append((parent, url, name))
+        return True, "cloned into /home/u/widget", "/home/u/widget"
+
+    r = _clone_post(_CLONE_BODY, provider)
+    assert r.status == 200
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is True and body["path"] == "/home/u/widget"
+    r = _clone_post({**_CLONE_BODY, "name": "mine"}, provider)
+    assert r.status == 200
+    # A blank name is "no name": the provider picks the repository's own.
+    _clone_post({**_CLONE_BODY, "name": ""}, provider)
+    assert seen == [("/home/u", _CLONE_BODY["url"], None),
+                    ("/home/u", _CLONE_BODY["url"], "mine"),
+                    ("/home/u", _CLONE_BODY["url"], None)]
+
+
+def test_clone_post_reports_a_refusal_as_409_with_no_folder():
+    r = _clone_post(_CLONE_BODY,
+                    lambda parent, url, name: (False, "clone: /home/u/widget already exists", None))
+    assert r.status == 409
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is False and body["path"] is None
+
+
+def test_clone_post_needs_a_logged_in_request():
+    # The dashboard login is not on (pending or dismissed): the request got
+    # in without a passphrase, so it may not clone.
+    called = []
+    provider = lambda parent, url, name: called.append(url) or (True, "x", "/x")  # noqa: E731
+    r = _clone_post(_CLONE_BODY, provider, logged_in=False)
+    assert r.status == 403
+    body = json.loads(r.body)
+    contracts.validate_folder_result(body)
+    assert body["ok"] is False and body["path"] is None
+    assert "login" in body["message"]
+    assert called == []
+
+
+def test_clone_post_with_the_login_on_and_no_session_is_401():
+    called = []
+    provider = lambda parent, url, name: called.append(url) or (True, "x", "/x")  # noqa: E731
+    r = _clone_post(_CLONE_BODY, provider, logged_in=False, auth_enabled=True,
+                    auth_check=lambda _c: False)
+    assert r.status == 401
+    assert _clone_post(_CLONE_BODY, provider, logged_in=False, setup_mode=True).status == 401
+    assert called == []
+
+
+@pytest.mark.parametrize("body", [
+    b"not json",
+    b"[]",
+    {},
+    {"parent": "/home/u"},
+    {"url": "https://github.com/acme/widget.git"},
+    {"parent": "", "url": "https://github.com/acme/widget.git"},
+    {"parent": "/home/u", "url": ""},
+    {"parent": 5, "url": "https://github.com/acme/widget.git"},
+    {"parent": "/home/u", "url": ["https://github.com/acme/widget.git"]},
+    {"parent": "/home/u", "url": None},
+    {**_CLONE_BODY, "name": 5},
+    {**_CLONE_BODY, "name": None},
+    {**_CLONE_BODY, "name": ["x"]},
+    # No switch for anything else git clone can do.
+    {**_CLONE_BODY, "branch": "main"},
+    {**_CLONE_BODY, "depth": 1},
+    {**_CLONE_BODY, "recurse_submodules": True},
+    {**_CLONE_BODY, "args": ["--upload-pack=x"]},
+    {**_CLONE_BODY, "dest": "/etc/x"},
+])
+def test_clone_post_rejects_a_bad_body_before_the_provider_runs(body):
+    called = []
+    r = _clone_post(body, lambda parent, url, name: called.append(url) or (True, "x", "/x"))
+    assert r.status == 400
+    assert called == []
+
+
+def test_clone_post_requires_a_json_content_type():
+    called = []
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+        r = _clone_post(_CLONE_BODY, lambda parent, url, name: called.append(url), ctype=ctype)
+        assert r.status == 415
+    assert called == []
+
+
+def test_clone_post_without_a_provider_is_503_even_when_logged_in():
+    # Wired to None when `new_session = false` or `new_session_clone = false`.
+    assert _clone_post(_CLONE_BODY).status == 503
+    assert _clone_post(_CLONE_BODY, logged_in=False).status == 503
+
+
+def test_clone_post_is_behind_the_host_allowlist():
+    called = []
+    provider = lambda parent, url, name: called.append(url) or (True, "x", "/x")  # noqa: E731
+    assert _clone_post(_CLONE_BODY, provider, host="evil.com").status == 403
+    assert called == []
+
+
+def test_clone_is_not_a_get():
+    assert _handle("GET", "/api/clone", **_LOGGED_IN,
+                   clone_provider=lambda parent, url, name: (True, "x", "/x")).status == 404
 
 
 def test_page_has_a_new_session_button_in_the_header_beside_settings():

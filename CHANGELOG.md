@@ -287,6 +287,31 @@ No tag or release has been cut yet. This section describes everything on
   - `pin` refuses a path that is not an existing folder; `unpin` works
     whether or not the folder still exists.
   - A pin file crr cannot read is reported and left untouched.
+- **Clone a repository from the New session endpoints.** `POST
+  /api/clone` with `{"parent", "url"}` and an optional `"name"` runs one
+  `git clone` into a new folder inside `parent` and answers with the folder
+  result (`path` is the new folder). The page's control comes separately.
+  - **Needs the dashboard login.** Accepted only from a logged-in request
+    with a passphrase set; with the login pending or switched off the
+    answer is `403`. `new_session_clone = false` removes the endpoint
+    (`503`) without touching the rest of New session.
+  - **Addresses are allowlisted:** `https://host/path`,
+    `ssh://[user@]host/path` and `user@host:path` only. `ext::`, `file://`,
+    local paths, `http://`, `git://`, anything starting with `-`,
+    credentials in the address, and any space, line break, NUL, `%` or
+    non-ASCII character are refused before anything runs.
+  - git runs as an argv list with `--` before the address, its protocol
+    policy pinned to https and ssh by `-c protocol.*` and
+    `GIT_ALLOW_PROTOCOL`, no submodules, no stdin, no terminal and no
+    askpass program.
+  - The destination is created first and must not exist. One clone at a
+    time; stopped after `new_session_clone_timeout_seconds` (90); a clone
+    that does not finish has its folder removed. On failure the reply
+    carries at most `new_session_clone_error_chars` (300) cleaned
+    characters of git's error output.
+  - `GET /api/dirs` is contract v3: `clone` is `available`,
+    `login-required`, `no-git` or `off`.
+  - Config defaults v38 also adds these three keys.
 
 ### Changed
 

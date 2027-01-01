@@ -265,13 +265,13 @@ def _dirs_payload(**over):
             "hidden": False, "truncated": False, "trusted": None, "suggested": ["/home/u/p"],
             "pinned": [{"path": "/home/u/p", "exists": True}], "pinned_degraded": False,
             "limits": {"prompt_max_bytes": 8000, "max_live": 8, "live": 2},
-            "prompt": "login-required"}
+            "prompt": "login-required", "clone": "login-required"}
     base.update(over)
     return base
 
 
 def test_dirs_payload_roundtrips():
-    assert contracts.DIRS_CONTRACT_VERSION == 2
+    assert contracts.DIRS_CONTRACT_VERSION == 3
     contracts.validate_dirs_payload(_dirs_payload())
     # The filesystem root has no parent; trust is tri-state.
     contracts.validate_dirs_payload(_dirs_payload(path="/", parent=None))
@@ -293,9 +293,23 @@ def test_dirs_payload_v2_carries_pins_limits_and_the_prompt_state():
     assert contracts.DIRS_PROMPT_STATES == ("available", "login-required")
 
 
+def test_dirs_payload_v3_says_whether_cloning_is_on_offer():
+    for state in contracts.DIRS_CLONE_STATES:
+        contracts.validate_dirs_payload(_dirs_payload(clone=state))
+    assert contracts.DIRS_CLONE_STATES == ("available", "login-required", "no-git", "off")
+    for bad in ("yes", True, None, ""):
+        with pytest.raises(contracts.ContractError):
+            contracts.validate_dirs_payload(_dirs_payload(clone=bad))
+    short = _dirs_payload()
+    del short["clone"]
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_dirs_payload(short)
+
+
 @pytest.mark.parametrize("over", [
     {"contract": 99},
     {"contract": 1},                                   # the shape before pins
+    {"contract": 2},                                   # the shape before clone
     {"path": None},
     {"parent": 5},
     {"truncated": "no"},

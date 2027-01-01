@@ -149,8 +149,10 @@ from crr.core import contracts
 # prompt: the most UTF-8 bytes `POST /api/new-session` and `crr new --prompt`
 # pass to claude as its first message) and new_session_max_live (how many
 # sessions started by New session or `crr new` may be running at once before
-# another start is refused; 0 = no limit) and new_session_pin_cap (how many
-# folders the picker lets you pin)
+# another start is refused; 0 = no limit), new_session_pin_cap (how many
+# folders the picker lets you pin), and for cloning a repository from the
+# picker: new_session_clone (on/off), new_session_clone_timeout_seconds and
+# new_session_clone_error_chars
 CONFIG_DEFAULTS_VERSION = 38
 
 # The audit "config floor": each of these was a hardcoded prior the audit
@@ -354,6 +356,25 @@ DEFAULTS: dict[str, Any] = {
     # already more than fits without scrolling. Pins made before the cap was
     # lowered stay listed; only a new pin is refused.
     "new_session_pin_cap": 20,
+    # Cloning a repository into a new folder from the picker (`POST
+    # /api/clone`; see SECURITY.md). It makes the host run `git clone`
+    # against an address the request names, so it also needs the dashboard
+    # login to be on, whatever this says. false removes the endpoint (503)
+    # and leaves the rest of New session as it is.
+    "new_session_clone": True,
+    # The longest one clone may run before crr stops git and removes the
+    # partial folder. The request stays open while it runs, so the default
+    # sits under the 100 s at which a reverse proxy such as Cloudflare gives
+    # up on a response; raise it for large repositories on a direct or
+    # tailnet connection. There is no "no limit": a clone that never ends
+    # would hold the one clone slot for good.
+    "new_session_clone_timeout_seconds": 90,
+    # When git fails, how many characters from the END of what it wrote are
+    # shown with the refusal (as one line, control characters removed).
+    # Enough for git's own last line ("fatal: repository '...' not found");
+    # a remote server chooses part of that text, so it is kept short.
+    # 0 = show nothing from git.
+    "new_session_clone_error_chars": 300,
     # Dropped-Remote-Control watchdog (spec 2026-08-09, Phases 1-3). Detects
     # a session whose mobile Remote Control link has gone down, by reading
     # Claude Code's OWN per-process `bridgeSessionId` state file — see
@@ -545,6 +566,9 @@ APPLY_RULES: dict[str, str] = {
     "new_session_prompt_max_bytes": "restart-web",
     "new_session_max_live": "restart-web",
     "new_session_pin_cap": "restart-web",
+    "new_session_clone": "restart-web",
+    "new_session_clone_timeout_seconds": "restart-web",
+    "new_session_clone_error_chars": "restart-web",
     "remote_control_watch": "restart-web",
     "launcher_tag": "restart-web",
     "reauth_success_display_ms": "restart-web",
@@ -689,6 +713,10 @@ BOUNDS: dict[str, Bounds] = {
     "new_session_prompt_max_bytes": Bounds(1, 16384 - 4096 - 1024, False),
     "new_session_max_live": _count(zero_ok=True),               # 0 = no limit
     "new_session_pin_cap": _count(),
+    # 5 s is the least that could finish a small clone; an hour is far past
+    # any clone worth starting from a phone.
+    "new_session_clone_timeout_seconds": Bounds(5, 3600, False),
+    "new_session_clone_error_chars": Bounds(1, 2000, True),     # 0 = nothing from git
     "rescue_prompt_timeout_seconds": _seconds(),     # rescue_auto_open skips the prompt
     # 0 = never give up on an abandoned reauth (#94).
     "reauth_timeout_seconds": _seconds(zero_ok=True),

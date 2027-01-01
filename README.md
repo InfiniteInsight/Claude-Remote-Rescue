@@ -115,6 +115,12 @@ page's controls for these are still to come, and each is described in
   folder inside a folder that exists: no missing parents, nothing
   overwritten, and a name that is a single plain component. The reply
   carries the new folder's `path`.
+- **Clone a repository.** `POST /api/clone` with `{"parent", "url"}` (and
+  optionally `"name"`) runs `git clone` into a new folder and replies with
+  its `path`. It needs the dashboard login to be on, accepts only
+  `https://`, `ssh://` and `user@host:path` addresses, and is stopped after
+  `new_session_clone_timeout_seconds` (90). `new_session_clone = false`
+  turns it off.
 - **Pinned folders.** `POST /api/pins` with `{"op": "pin" | "unpin",
   "path"}` keeps your own short list of folders (up to
   `new_session_pin_cap`, 20) on the host, so it is the same on every

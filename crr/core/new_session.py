@@ -110,6 +110,7 @@ def browse(
     cap: int,
     limits: Mapping[str, Any],
     prompt: str,
+    clone: str,
     trust: FolderTrust | None = None,
     suggested: Sequence[str] = (),
     pinned: Sequence[Mapping[str, Any]] = (),
@@ -128,7 +129,8 @@ def browse(
     request, passed in by the composition root and carried as given:
     ``pinned``/``pinned_degraded`` (``pins.listing``), ``limits``
     (``prompt_max_bytes``, ``max_live``, and ``live`` — None when tmux could
-    not say) and ``prompt`` (a ``contracts.DIRS_PROMPT_STATES`` member).
+    not say), ``prompt`` (a ``contracts.DIRS_PROMPT_STATES`` member) and
+    ``clone`` (a ``contracts.DIRS_CLONE_STATES`` member).
     """
     target = normalize_dir(path if path else home)
     listing = browser.subdirs(target)
@@ -154,6 +156,7 @@ def browse(
         "pinned_degraded": bool(pinned_degraded),
         "limits": dict(limits),
         "prompt": prompt,
+        "clone": clone,
     }
     contracts.validate_dirs_payload(payload)
     return payload

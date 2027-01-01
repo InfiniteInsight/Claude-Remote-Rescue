@@ -124,7 +124,8 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # v34-v37: held by branches developed alongside this one.
     # v38 (2027-01-01): new_session_prompt_max_bytes (the New session picker's
     # first prompt), new_session_max_live (how many sessions started that
-    # way may run at once) and new_session_pin_cap (how many pinned folders).
+    # way may run at once), new_session_pin_cap (how many pinned folders) and
+    # the three clone keys.
     assert cfg.CONFIG_DEFAULTS_VERSION == 38
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
@@ -579,6 +580,27 @@ def test_new_session_max_live_default_and_zero_means_no_limit():
     cfg.check_value("new_session_max_live", 1)
     with pytest.raises(cfg.ConfigError):
         cfg.check_value("new_session_max_live", -1)
+
+
+def test_new_session_clone_keys_defaults_and_ranges():
+    assert cfg.DEFAULTS["new_session_clone"] is True
+    assert cfg.DEFAULTS["new_session_clone_timeout_seconds"] == 90
+    assert cfg.DEFAULTS["new_session_clone_error_chars"] == 300
+    for key in ("new_session_clone", "new_session_clone_timeout_seconds",
+                "new_session_clone_error_chars"):
+        assert cfg.APPLY_RULES[key] == "restart-web"
+    # A time limit of 0 would be "no limit": not offered.
+    for bad in (0, -1, 4, 3601):
+        with pytest.raises(cfg.ConfigError):
+            cfg.check_value("new_session_clone_timeout_seconds", bad)
+    cfg.check_value("new_session_clone_timeout_seconds", 5)
+    cfg.check_value("new_session_clone_timeout_seconds", 3600)
+    # 0 = show nothing git wrote.
+    cfg.check_value("new_session_clone_error_chars", 0)
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value("new_session_clone_error_chars", 2001)
+    with pytest.raises(cfg.ConfigError):
+        cfg.check_value("new_session_clone", "yes")
 
 
 def test_new_session_pin_cap_default():

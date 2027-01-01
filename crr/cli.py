@@ -51,7 +51,7 @@ from crr.adapters import boot_linux, boot_macos, boot_windows
 from crr.adapters import launchd, process_probe, session_state, state_dir, systemd, tab_spawn, tailscale, tmux, transcript_source
 from crr.adapters import diagnostics_windows, host, scheduled_task, tab_spawn_linux, tab_spawn_windows
 from crr.adapters import interactive_path
-from crr.adapters import claude_trust, dir_browser, dir_maker
+from crr.adapters import claude_trust, dir_browser, dir_maker, git_clone
 from crr.adapters import (power_hold_linux, power_hold_macos,
                           power_hold_windows, power_source, power_state)
 from crr.adapters import harden_windows
@@ -64,6 +64,7 @@ from crr.core import harden
 from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
 from crr.core import revive_path, terminal_reopen
+from crr.core import clone as clone_mod
 from crr.core import new_session, pins
 from crr.core import service as service_core
 from crr.core.service import UnitState
@@ -4979,7 +4980,7 @@ def _folder_trust() -> claude_trust.ClaudeFolderTrust:
 
 def _new_session_dirs(config: cfg.Config, store: JournalStore, archive: ArchiveStore,
                       path: str, show_hidden: bool, *, sd: Path, tmux_spawner,
-                      login_on: bool) -> dict:
+                      login_on: bool, clone_state: str) -> dict:
     """The ``/api/dirs`` body: one directory's subfolders, plus what the
     picker offers around them (the recent folders conversations ran in, the
     pinned folders, the limits, and whether a first prompt would be
@@ -5007,7 +5008,19 @@ def _new_session_dirs(config: cfg.Config, store: JournalStore, archive: ArchiveS
         cap=config.get("new_session_dir_cap"), trust=_folder_trust(),
         suggested=suggested, pinned=pinned, pinned_degraded=pinned_degraded,
         limits=limits, prompt="available" if login_on else "login-required",
+        clone=clone_state,
     )
+
+
+def _clone_state(config: cfg.Config, login_on: bool) -> str:
+    """Whether the picker may offer Clone, and if not, the first thing in
+    the way (a ``contracts.DIRS_CLONE_STATES`` member). "no-git" comes
+    before "login-required": logging in would not make it work."""
+    if not config.get("new_session_clone"):
+        return "off"
+    if not git_clone.SubprocessGitCloner().available():
+        return "no-git"
+    return "available" if login_on else "login-required"
 
 
 def _start_new_session(config: cfg.Config, sd: Path, cwd: str, *, boot,
@@ -5088,6 +5101,7 @@ def make_web_handler(
     new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
     mkdir_provider: Callable[[str, str], tuple[bool, str, str | None]] | None = None,
     pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
+    clone_provider: Callable[[str, str, str | None], tuple[bool, str, str | None]] | None = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode_fn: Callable[[], bool] | None = None,
@@ -5167,6 +5181,7 @@ def make_web_handler(
                 new_session_provider=new_session_provider,
                 mkdir_provider=mkdir_provider,
                 pins_provider=pins_provider,
+                clone_provider=clone_provider,
                 auth_enabled=auth_enabled and auth_check is not None,
                 auth_check=auth_check,
                 # web.handle_request's gate checks auth_enabled first (elif
@@ -6162,9 +6177,11 @@ def _cmd_web(args: argparse.Namespace) -> int:
     def dirs_provider(path: str, show_hidden: bool) -> dict:
         # Lazy (only while the folder picker is open): one directory read,
         # plus the journal and archive for the "recent folders" row.
+        login_on = _login_enabled_with_passphrase(auth_store)
         return _new_session_dirs(
             config, store, archive, path, show_hidden, sd=sd,
-            tmux_spawner=tmux_spawner, login_on=_login_enabled_with_passphrase(auth_store))
+            tmux_spawner=tmux_spawner, login_on=login_on,
+            clone_state=_clone_state(config, login_on))
 
     def new_session_provider(cwd: str, prompt: str | None = None) -> tuple[bool, str, bool]:
         # `_start_new_session` takes its own mutation_lock, twice, and sleeps
@@ -6188,6 +6205,31 @@ def _cmd_web(args: argparse.Namespace) -> int:
             parent=parent, name=name)
         return res.ok, res.message, res.path
 
+    # One clone at a time. A clone holds a request open for up to
+    # new_session_clone_timeout_seconds and fills the disk while it runs, so
+    # a second one is refused at once, not queued behind the first.
+    clone_slot = threading.Lock()
+
+    def clone_provider(parent: str, url: str, name: str | None) -> tuple[bool, str, str | None]:
+        # The picker's "Clone": `git clone` of an allowlisted remote address
+        # into one new folder (crr.core.clone owns every rule; nothing here
+        # touches the address). The route has already required a logged-in
+        # request; the store is checked again so nothing can clone while
+        # there is no passphrase.
+        if not _login_enabled_with_passphrase(auth_store):
+            return False, _LOGIN_NEEDED.format(what="cloning a repository"), None
+        if not clone_slot.acquire(blocking=False):
+            return False, "clone: another clone is still running; wait for it to finish", None
+        try:
+            res = clone_mod.clone(
+                dir_browser.OsDirectoryBrowser(), git_clone.SubprocessGitCloner(),
+                parent=parent, url=url, name=name,
+                timeout_seconds=config.get("new_session_clone_timeout_seconds"),
+                error_chars=config.get("new_session_clone_error_chars"))
+        finally:
+            clone_slot.release()
+        return res.ok, res.message, res.path
+
     # One writer at a time: pin and unpin each read the list and write it
     # back. Only this process writes the file, so a thread lock is enough.
     pins_lock = threading.Lock()
@@ -6205,7 +6247,8 @@ def _cmd_web(args: argparse.Namespace) -> int:
     # `new_session = false` removes EVERY picker endpoint: with no provider
     # the listing is a 404 and each POST a 503, so the dashboard can neither
     # read directory names, nor start anything new, nor create a folder, nor
-    # change the pins.
+    # change the pins, nor clone. `new_session_clone = false` removes the
+    # clone endpoint alone.
     new_session_on = config.get("new_session")
 
     def recall_provider(query: str, sid: str | None) -> dict:
@@ -6266,6 +6309,8 @@ def _cmd_web(args: argparse.Namespace) -> int:
         new_session_provider=new_session_provider if new_session_on else None,
         mkdir_provider=mkdir_provider if new_session_on else None,
         pins_provider=pins_provider if new_session_on else None,
+        clone_provider=(clone_provider
+                        if new_session_on and config.get("new_session_clone") else None),
         # Fail-closed on a corrupt store (spec 2026-08-26 revision): the
         # gate must activate even though `login_enabled()` itself stays
         # False on corrupt (see dashboard_auth.DashboardAuthStore._read).

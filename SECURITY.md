@@ -221,6 +221,67 @@ dashboard service can already do in a shell:
     already answers for any path.
   - A file crr cannot read (damaged, or written by a later version) is
     reported as unreadable and is never overwritten.
+- **Cloning a repository.** `POST /api/clone` takes `parent`, `url` and,
+  optionally, `name`, and runs one `git clone` of `url` into a new folder
+  inside `parent`. This is the only picker endpoint that makes the host
+  fetch from an address the request chooses, so it is the most restricted:
+  - **It needs the dashboard login to be on.** A request is accepted only
+    if it arrived with a valid session for a set passphrase. With the
+    login pending ("set a passphrase" not yet answered) or switched off,
+    the answer is `403` and nothing runs; the check is made on the request
+    and again on the stored login state. `new_session_clone = false`
+    removes the endpoint on its own (`503`).
+  - **Only three kinds of address are accepted:** `https://host/path`,
+    `ssh://[user@]host/path` and `user@host:path`, matched character by
+    character and passed on unchanged. Everything else is refused before
+    any process starts. That includes `ext::...` and any other
+    `transport::` form (which would run a program), `file://` and local
+    paths (which would read this machine's disk), `http://` and `git://`
+    (not encrypted), anything beginning with `-`, a host or user beginning
+    with `-` (an `ssh` option), a username or password inside the address
+    (git would store it in the clone), `%`, `?`, `#`, quotes, spaces, line
+    breaks, NUL and any non-ASCII character.
+  - **git is told the same thing twice more.** The command is an argv
+    list, never a shell line, with `--` before the address so nothing in
+    it can be an option. git's own protocol policy is pinned to https and
+    ssh (`protocol.allow=never` with only those two switched on, `ext` and
+    `file` named explicitly, and `GIT_ALLOW_PROTOCOL=https:ssh`, which
+    outranks any setting the service inherited), so a server cannot
+    redirect the clone to another transport either.
+  - **Only the repository asked for.** Submodules are not fetched
+    (`--no-recurse-submodules`). There is no field for a branch, a depth
+    or any other git option.
+  - **It cannot ask anyone anything.** stdin is closed, the process has no
+    terminal, `GIT_TERMINAL_PROMPT=0`, and askpass programs are switched
+    off, so a repository that needs a password, or an ssh host key that
+    is not yet known, fails at once instead of waiting or opening a dialog
+    on the host. Credentials the service user already has (an ssh agent,
+    a git credential helper) are used as they would be in a shell.
+  - **The destination is a new folder or nothing.** `name` follows the
+    new-folder rules above (default: the repository's own name), `parent`
+    must be an existing directory, and the folder is created first with a
+    plain `mkdir`, so a clone never lands in or over anything that exists.
+  - **Bounded.** One clone runs at a time. After
+    `new_session_clone_timeout_seconds` (90) git and everything it started
+    are killed. If a clone does not finish, the folder it created is
+    removed, and only that folder, and only if it is still the one crr
+    created.
+  - **git's output is not trusted.** Nothing git prints is passed through
+    except, on failure, the last `new_session_clone_error_chars` (300)
+    characters of its error output as one line with control and invisible
+    characters removed.
+
+  What this does not limit: which host is contacted (a logged-in user can
+  make the service fetch from any https or ssh host it can reach,
+  including ones on your private network), how much disk one clone uses
+  within the time limit, and what the repository contains. git runs with
+  the service user's own git configuration, so a `url.*.insteadOf` rewrite
+  or an ssh command you have configured applies here as it does in your
+  shell; crr's protocol policy still applies to the rewritten address.
+  A clone does not run code from the repository (no hooks are copied and
+  submodules are not fetched); a defect in git itself is outside what crr
+  can promise, so keep git up to date. The new folder is an untrusted
+  folder to Claude Code like any other (see below).
 
 All of these requests go through the Host allowlist and the dashboard login
 like every other route, and each POST needs the JSON content type. Folder and
@@ -230,11 +291,15 @@ directory names reach the page through `textContent` only.
 Claude Code settings and hooks, which is why Claude Code asks before it
 trusts a new one. crr reads the trust record read-only to warn you, and
 never writes it and never answers the prompt, so starting a session from
-your phone cannot by itself make an untrusted folder trusted.
+your phone cannot by itself make an untrusted folder trusted. That holds
+for a repository you have just cloned from the picker: it does not inherit
+trust from the folder it was cloned into.
 
 If you do not want this surface, set `new_session = false` in
 `config.toml` and restart the dashboard: `/api/dirs` then answers `404` and
-`/api/new-session`, `/api/mkdir` and `/api/pins` answer `503`.
+`/api/new-session`, `/api/mkdir`, `/api/pins` and `/api/clone` answer
+`503`. To keep New session and remove only cloning, set
+`new_session_clone = false`.
 
 ## What crr does *not* do
 

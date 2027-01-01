@@ -166,7 +166,12 @@ MACHINES_CONTRACT_VERSION = 1
 #    `prompt` (whether a first prompt would be accepted now; see
 #    DIRS_PROMPT_STATES). A v1 consumer would show a picker with no pins and
 #    no idea that a prompt needs the login.
-DIRS_CONTRACT_VERSION = 2
+# v3 adds `clone`: whether `POST /api/clone` is on offer right now and, if
+#    not, why (DIRS_CLONE_STATES), so the picker shows a clone control only
+#    when it would work and otherwise says what is missing. A v2 consumer
+#    would offer nothing, which is safe; the bump is because the key set is
+#    exact.
+DIRS_CONTRACT_VERSION = 3
 # The Settings modal's tunnel-provider row (spec 2026-09-08, tunnel slice 2).
 # Brand new: no prior unversioned shape to backfill.
 # v2 adds override_tunnel_name/override_hostname (UX rework 2026-09-09): the
@@ -829,6 +834,7 @@ MACHINES_PAYLOAD_KEYS = ("contract", "machines")
 DIRS_PAYLOAD_KEYS = (
     "contract", "path", "parent", "home", "entries", "hidden", "truncated",
     "trusted", "suggested", "pinned", "pinned_degraded", "limits", "prompt",
+    "clone",
 )
 DIR_ENTRY_KEYS = ("name", "path")
 DIR_PIN_KEYS = ("path", "exists")
@@ -838,6 +844,10 @@ DIRS_LIMIT_KEYS = ("prompt_max_bytes", "max_live", "live")
 # login pending or switched off), so a prompt would be refused; the picker
 # shows why instead of a box that fails on submit.
 DIRS_PROMPT_STATES = ("available", "login-required")
+# Whether `POST /api/clone` would be attempted right now. "login-required"
+# as above; "no-git": there is no `git` where the dashboard runs; "off":
+# `new_session_clone = false` (the endpoint answers 503).
+DIRS_CLONE_STATES = ("available", "login-required", "no-git", "off")
 TUNNEL_PAYLOAD_KEYS = (
     "contract", "provider", "origin", "override", "config_default",
     "cloudflare_tunnel_name", "cloudflare_hostname",
@@ -1215,6 +1225,7 @@ def validate_dirs_payload(payload: Any) -> None:
         if limits["live"] < 0:
             raise ContractError("/api/dirs 'limits.live' must be >= 0")
     _require_enum(payload["prompt"], DIRS_PROMPT_STATES, "/api/dirs 'prompt'")
+    _require_enum(payload["clone"], DIRS_CLONE_STATES, "/api/dirs 'clone'")
 
 
 # --------------------------------------------------------------------------

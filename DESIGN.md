@@ -285,9 +285,28 @@ under the adopted placeholder and the watchdog re-keys it.
   carries the new folder's `path`, which is null exactly when `ok` is
   false.
 
+- **Clone is decided in the core and run by a port.** `crr.core.clone`
+  is pure: `clean_url` (an allowlist of three address shapes, returned
+  unchanged or refused), `clone_argv` (fixed apart from the address and
+  the destination), `clone_env`, and `error_tail` for what git printed.
+  The `GitCloner` port's adapter owns the process and the folder: it
+  claims the destination with `os.mkdir` (so "exists" is atomic and "this
+  call created it" is a recorded device and inode), runs the argv with no
+  stdin in its own session, kills the process group at the time limit,
+  and on failure removes that directory only. The allowlist, `--`, and
+  git's protocol policy (`-c protocol.*` and `GIT_ALLOW_PROTOCOL`) are
+  three independent refusals of the same addresses; the adapter tests run
+  the real git against `ext::`, `file://` and a local path with the
+  allowlist bypassed to show the last one holds on its own. The route
+  needs `logged_in`, and the provider re-checks
+  `_login_enabled_with_passphrase` (cli.py), the single answer to "is the
+  dashboard login enabled" that `/api/dirs` also reports from (`prompt`,
+  `clone`; contract v3).
+
 Deliberately absent: starting `claude` with permission-skipping flags,
-cloning a repository, and opening a terminal tab (the
-session is for the phone; `crr untrack` re-homes it into a tab later).
+git options on a clone (branch, depth, submodules), and opening a terminal
+tab (the session is for the phone; `crr untrack` re-homes it into a tab
+later).
 
 ### Restore-prompt UX (Phase 3)
 

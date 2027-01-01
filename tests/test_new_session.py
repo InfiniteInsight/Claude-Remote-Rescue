@@ -121,6 +121,7 @@ def _browse(path, **kw):
     kw.setdefault("cap", 500)
     kw.setdefault("limits", _DIR_LIMITS)
     kw.setdefault("prompt", "login-required")
+    kw.setdefault("clone", "login-required")
     return new_session.browse(FakeBrowser(_TREE, denied={"/root"}), path, **kw)
 
 
@@ -188,7 +189,7 @@ def test_browse_caps_the_listing_and_says_so():
     tree = {"/big": [f"d{i:03d}" for i in range(30)]}
     out = new_session.browse(FakeBrowser(tree), "/big", home="/big",
                              show_hidden=False, cap=10, limits=_DIR_LIMITS,
-                             prompt="login-required")
+                             prompt="login-required", clone="off")
     assert len(out["entries"]) == 10
     assert out["truncated"] is True
     # The cap keeps the FIRST names in sort order, not an arbitrary ten.
@@ -236,10 +237,12 @@ def test_browse_carries_the_pins_the_limits_and_the_prompt_state():
     out = _browse("/home/u", pinned=pinned, pinned_degraded=True, limits=limits,
                   prompt="available")
     contracts.validate_dirs_payload(out)
-    assert out["contract"] == 2
+    assert out["contract"] == 3
     assert out["pinned"] == pinned and out["pinned_degraded"] is True
     assert out["limits"] == limits
     assert out["prompt"] == "available"
+    for state in contracts.DIRS_CLONE_STATES:
+        assert _browse("/home/u", clone=state)["clone"] == state
     # Nothing to say about pins is an empty list, not a missing key.
     bare = _browse("/home/u")
     assert bare["pinned"] == [] and bare["pinned_degraded"] is False
@@ -250,7 +253,7 @@ def test_browse_drops_names_that_could_not_be_a_single_path_component():
     # into a "name" the page will send back as a path.
     tree = {"/x": ["ok", "a/b", "", "..", "."]}
     out = new_session.browse(FakeBrowser(tree), "/x", home="/x", show_hidden=True, cap=50,
-                             limits=_DIR_LIMITS, prompt="login-required")
+                             limits=_DIR_LIMITS, prompt="login-required", clone="off")
     assert [e["name"] for e in out["entries"]] == ["ok"]
 
 

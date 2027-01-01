@@ -437,6 +437,40 @@ class DirectoryMaker(Protocol):
         ...
 
 
+class CloneRun(NamedTuple):
+    """What one ``GitCloner.clone`` call did.
+
+    ``status`` is ``"cloned"`` (the repository is at the destination
+    because of this call) or the reason it is not: ``"exists"`` (something
+    was already at the destination; nothing was run), ``"missing"`` /
+    ``"denied"`` (the destination could not be created), ``"no-git"``,
+    ``"timeout"`` (stopped after the time allowed) or ``"failed"``.
+    ``stderr_tail`` is the raw end of what git wrote, for the core to clean
+    and bound. ``removed`` is False only when the folder this call created
+    could not be taken away again after a failure.
+    """
+
+    status: str
+    stderr_tail: bytes = b""
+    removed: bool = True
+
+
+class GitCloner(Protocol):
+    """Runs one ``git clone`` for the folder picker. Implementations never
+    raise, never prompt, and on any failure remove the destination folder
+    if, and only if, this call created it."""
+
+    def available(self) -> bool:
+        """Is there a ``git`` to run?"""
+        ...
+
+    def clone(self, argv: Sequence[str], dest: str, *, timeout: float) -> CloneRun:
+        """Create the directory ``dest`` (refusing if anything is there)
+        and run ``argv`` (built by ``crr.core.clone.clone_argv``, which
+        ends with ``dest``) for at most ``timeout`` seconds."""
+        ...
+
+
 class FolderTrust(Protocol):
     """Has Claude Code's folder-trust dialog been accepted for a directory?
 

@@ -333,6 +333,7 @@ def handle_request(
     new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
     mkdir_provider: Callable[[str, str], tuple[bool, str, str | None]] | None = None,
     pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
+    clone_provider: Callable[[str, str, str | None], tuple[bool, str, str | None]] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode: bool = False,
@@ -795,6 +796,43 @@ def handle_request(
             if mkdir_provider is None:
                 return _plain(503, "new sessions unavailable")
             ok, message, made = mkdir_provider(data["parent"], data["name"])
+            return _json(200 if ok else 409, _folder_result(ok, message, made))
+
+        if path == "/api/clone":
+            # Clone a repository into a new folder inside `parent`
+            # (crr.core.clone). The body is {"parent", "url"} and,
+            # optionally, "name": there is no field for a branch, a depth,
+            # submodules or any other git option. Off with New session or
+            # with `new_session_clone = false` (no provider, 503).
+            #
+            # This is the one picker endpoint that makes the host fetch
+            # from an address the request chose, so it needs a LOGGED-IN
+            # request: with the dashboard login pending or switched off,
+            # `logged_in` is False and the answer is 403. The provider owns
+            # every rule about the address, the name and the parent.
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            if not isinstance(data, dict) \
+                    or not {"parent", "url"} <= set(data) <= {"parent", "url", "name"} \
+                    or not all(isinstance(data[k], str) and data[k] for k in ("parent", "url")) \
+                    or not isinstance(data.get("name", ""), str):
+                return _plain(400, 'expected {"parent": "<absolute path>", '
+                                   '"url": "<repository address>", "name": "<optional folder name>"}')
+            if clone_provider is None:
+                return _plain(503, "cloning unavailable")
+            if not logged_in:
+                return _json(403, _folder_result(
+                    False,
+                    "cloning a repository needs the dashboard login: turn it on in "
+                    "Settings (set a passphrase) and log in.",
+                    None))
+            ok, message, made = clone_provider(data["parent"], data["url"],
+                                               data.get("name") or None)
             return _json(200 if ok else 409, _folder_result(ok, message, made))
 
         if path == "/api/pins":

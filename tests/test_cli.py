@@ -12,6 +12,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -11070,6 +11071,260 @@ def test_web_pins_are_off_with_new_session(tmp_path, monkeypatch):
     captured, _fake, _home, _sd, _sleeps = _new_session_web(
         monkeypatch, tmp_path, overrides={"new_session": False})
     assert captured["pins_provider"] is None
+
+
+# --- cloning a repository from the picker ----------------------------------
+
+class FakeGitCloner:
+    """Stands in for adapters.git_clone.SubprocessGitCloner: records the
+    argv it was asked to run and creates the destination, nothing else."""
+
+    calls: list = []
+    has_git = True
+    gate = None                 # a threading.Event to hold a clone open
+    started = threading.Event()
+
+    def available(self):
+        return type(self).has_git
+
+    def clone(self, argv, dest, *, timeout):
+        from crr.core.ports import CloneRun
+        type(self).calls.append((list(argv), dest, timeout))
+        type(self).started.set()
+        if type(self).gate is not None:
+            type(self).gate.wait(10)
+        if os.path.lexists(dest):
+            return CloneRun("exists")
+        os.mkdir(dest)
+        return CloneRun("cloned")
+
+
+def _clone_web(monkeypatch, tmp_path, overrides=None, login=True):
+    from crr.adapters import git_clone
+    FakeGitCloner.calls = []
+    FakeGitCloner.has_git = True
+    FakeGitCloner.gate = None
+    FakeGitCloner.started = threading.Event()
+    monkeypatch.setattr(git_clone, "SubprocessGitCloner", FakeGitCloner)
+    captured, fake, home, sd, sleeps = _new_session_web(monkeypatch, tmp_path,
+                                                        overrides=overrides)
+    if login:
+        _enable_login(captured)
+    return captured, home, sd
+
+
+_REPO = "https://github.com/acme/widget.git"
+
+
+@_posix_paths
+def test_web_clone_runs_the_fixed_git_command_into_a_new_folder(tmp_path, monkeypatch):
+    from crr.core import clone
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+    ok, message, path = captured["clone_provider"](parent, _REPO, None)
+    assert ok, message
+    assert path == f"{parent}/widget" and message == f"cloned into {parent}/widget"
+    assert FakeGitCloner.calls == [
+        (clone.clone_argv(_REPO, f"{parent}/widget"), f"{parent}/widget",
+         cfg.DEFAULTS["new_session_clone_timeout_seconds"])]
+    # The picker can list it straight away.
+    names = [e["name"] for e in captured["dirs_provider"](parent, False)["entries"]]
+    assert names == ["crr", "widget"]
+
+
+@_posix_paths
+def test_web_clone_uses_a_given_name_and_the_configured_time_limit(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(
+        monkeypatch, tmp_path, overrides={"new_session_clone_timeout_seconds": 7})
+    ok, _message, path = captured["clone_provider"](str(home / "projects"), _REPO, "mine")
+    assert ok and path == str(home / "projects" / "mine")
+    assert FakeGitCloner.calls[0][2] == 7
+
+
+@_posix_paths
+@pytest.mark.parametrize("url", [
+    "ext::sh -c touch% /tmp/pwned",
+    "--upload-pack=touch /tmp/pwned",
+    "-oProxyCommand=x@host.example:repo.git",
+    "git@-oProxyCommand=x:repo.git",
+    "file:///etc",
+    "/etc",
+    "https://github.com/acme/widget.git\nx",
+    "https://github.com/acme/widget.git\x00",
+    "http://github.com/acme/widget.git",
+    "https://user:secret@github.com/acme/widget.git",
+])
+def test_web_clone_refuses_a_hostile_address_and_runs_nothing(tmp_path, monkeypatch, url):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    ok, message, path = captured["clone_provider"](str(home / "projects"), url, None)
+    assert not ok and path is None and message.startswith("clone: ")
+    assert FakeGitCloner.calls == []
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+
+
+@_posix_paths
+@pytest.mark.parametrize("name", ["..", "a/b", "../../escape", "-rf", "x\x00"])
+def test_web_clone_refuses_a_name_that_is_not_one_plain_component(tmp_path, monkeypatch, name):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    ok, _message, path = captured["clone_provider"](str(home / "projects"), _REPO, name)
+    assert not ok and path is None and FakeGitCloner.calls == []
+
+
+@_posix_paths
+def test_web_clone_refuses_a_parent_that_is_not_an_existing_directory(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    (home / "file.txt").write_text("x")
+    for parent in (str(home / "nope"), str(home / "file.txt"), "relative", "~"):
+        ok, _message, path = captured["clone_provider"](parent, _REPO, None)
+        assert not ok and path is None
+    assert FakeGitCloner.calls == [] and not (home / "nope").exists()
+
+
+@_posix_paths
+def test_web_clone_never_lands_on_something_that_exists(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    (home / "projects" / "crr" / "keep.txt").write_text("keep")
+    ok, message, path = captured["clone_provider"](str(home / "projects"), _REPO, "crr")
+    assert not ok and path is None and "already exists" in message
+    assert (home / "projects" / "crr" / "keep.txt").read_text() == "keep"
+
+
+@_posix_paths
+def test_web_clone_provider_refuses_while_the_login_is_off(tmp_path, monkeypatch):
+    # Pending first, then dismissed: neither is a login.
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path, login=False)
+    parent = str(home / "projects")
+    ok, message, path = captured["clone_provider"](parent, _REPO, None)
+    assert not ok and path is None and "login" in message
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert not captured["clone_provider"](parent, _REPO, None)[0]
+    assert FakeGitCloner.calls == [] and not (home / "projects" / "widget").exists()
+    # Enabled, then disabled again.
+    _enable_login(captured)
+    assert captured["clone_provider"](parent, _REPO, None)[0]
+    assert captured["dashboard_auth_provider"]({"op": "disable", "current": "correct horse"})[0]
+    assert not captured["clone_provider"](parent, _REPO, "again")[0]
+    assert len(FakeGitCloner.calls) == 1
+
+
+@_posix_paths
+def test_web_clone_is_one_at_a_time(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+    FakeGitCloner.gate = threading.Event()
+    results = []
+    first = threading.Thread(
+        target=lambda: results.append(captured["clone_provider"](parent, _REPO, "one")))
+    first.start()
+    try:
+        # (time.sleep is stubbed in these tests; wait on the event.)
+        assert FakeGitCloner.started.wait(10), "the first clone never started"
+        ok, message, path = captured["clone_provider"](parent, _REPO, "two")
+        assert not ok and path is None and "another clone" in message
+        assert len(FakeGitCloner.calls) == 1
+    finally:
+        FakeGitCloner.gate.set()
+        first.join(10)
+    assert results and results[0][0] is True
+    # The slot is free again afterwards.
+    assert captured["clone_provider"](parent, _REPO, "two")[0]
+
+
+@_posix_paths
+def test_web_clone_slot_is_released_when_the_clone_raises(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path)
+    parent = str(home / "projects")
+
+    state = {"broken": True}
+    real = FakeGitCloner.clone
+
+    def sometimes(self, argv, dest, *, timeout):
+        if state["broken"]:
+            raise RuntimeError("adapter bug")
+        return real(self, argv, dest, timeout=timeout)
+
+    monkeypatch.setattr(FakeGitCloner, "clone", sometimes)
+    with pytest.raises(RuntimeError):
+        captured["clone_provider"](parent, _REPO, None)
+    state["broken"] = False
+    ok, message, _path = captured["clone_provider"](parent, _REPO, None)
+    assert ok, message
+
+
+@_posix_paths
+def test_web_clone_can_be_switched_off_on_its_own(tmp_path, monkeypatch):
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path,
+                                     overrides={"new_session_clone": False})
+    assert captured["clone_provider"] is None
+    # The rest of New session is untouched.
+    assert captured["new_session_provider"] is not None
+    assert captured["mkdir_provider"] is not None
+    assert captured["dirs_provider"]("", False)["clone"] == "off"
+
+
+@_posix_paths
+def test_web_clone_is_off_with_new_session(tmp_path, monkeypatch):
+    captured, _home, _sd = _clone_web(monkeypatch, tmp_path, overrides={"new_session": False})
+    assert captured["clone_provider"] is None
+
+
+@_posix_paths
+def test_web_dirs_payload_says_whether_cloning_is_on_offer(tmp_path, monkeypatch):
+    captured, _home, _sd = _clone_web(monkeypatch, tmp_path, login=False)
+    assert captured["dirs_provider"]("", False)["clone"] == "login-required"     # pending
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    assert captured["dirs_provider"]("", False)["clone"] == "login-required"     # dismissed
+    _enable_login(captured)
+    out = captured["dirs_provider"]("", False)
+    contracts.validate_dirs_payload(out)
+    assert out["clone"] == "available"
+    # No git on the host: said before the login, since logging in would not help.
+    FakeGitCloner.has_git = False
+    assert captured["dirs_provider"]("", False)["clone"] == "no-git"
+    assert captured["dashboard_auth_provider"]({"op": "disable", "current": "correct horse"})[0]
+    assert captured["dirs_provider"]("", False)["clone"] == "no-git"
+
+
+@_posix_paths
+def test_web_clone_route_end_to_end_needs_the_login(tmp_path, monkeypatch):
+    # The real closures and a real auth store, through the router.
+    from crr.core import web as web_mod
+    captured, home, _sd = _clone_web(monkeypatch, tmp_path, login=False)
+    body = {"parent": str(home / "projects"), "url": _REPO}
+
+    def post(cookie=None):
+        headers = {"Host": "localhost", "Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        return web_mod.handle_request(
+            "POST", "/api/clone", headers, json.dumps(body).encode(),
+            sessions_provider=captured["provider"],
+            clone_provider=captured["clone_provider"],
+            login_provider=captured["login_provider"],
+            auth_enabled=bool(captured["auth_enabled_fn"]()),
+            auth_check=captured["auth_check"],
+            setup_mode=bool(captured["setup_mode_fn"]()),
+            allowed_hosts={"localhost"}, allowed_suffixes=(".ts.net",))
+
+    assert post().status == 401                          # setup pending: nothing is served
+    assert captured["dashboard_auth_provider"]({"op": "dismiss-bootstrap"})[0]
+    r = post()
+    assert r.status == 403 and FakeGitCloner.calls == []
+    contracts.validate_folder_result(json.loads(r.body))
+
+    _enable_login(captured)
+    assert post().status == 401                          # login on, not logged in
+    assert post(cookie="crr_session=forged").status == 401
+    _ok, _err, extra = captured["login_provider"]("correct horse")
+    cookie = extra["Set-Cookie"].split(";", 1)[0]
+    r = post(cookie=cookie)
+    assert r.status == 200, r.body
+    reply = json.loads(r.body)
+    contracts.validate_folder_result(reply)
+    assert reply["path"] == str(home / "projects" / "widget")
+    assert (home / "projects" / "widget").is_dir()
+    assert post(cookie=cookie).status == 409             # it exists now
 
 
 # --- _login_enabled_with_passphrase: "is the dashboard login ENABLED?" ------
