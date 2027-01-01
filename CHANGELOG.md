@@ -266,6 +266,19 @@ No tag or release has been cut yet. This section describes everything on
   reads the host's journal at all (it failed on that 1 GB journal and passed
   in CI): it fakes `journalctl` at the adapter boundary and fails if the real
   command is run.
+- `crr tunnel up` points the tunnel at the port the dashboard really answers
+  on (#182). It used `dashboard_port` from settings, which only reaches the
+  dashboard after `crr systemd --install` and a crr-web restart; in between,
+  the tunnel served a port where nothing answered. It now resolves the port
+  the way `crr service status` and `crr qr` do: the running crr-web's
+  `--port`, then the installed unit's, then settings, with the same note on
+  stderr when they disagree. `crr tunnel status` and the tunnel line of
+  `crr reachable-at-boot` judge health against that port too. With no
+  running or installed crr-web unit to read (macOS, or `crr web` started by
+  hand), `crr tunnel up` still uses the settings value and says on stderr
+  that it could not tell which port the dashboard is running on. The
+  dashboard's own tunnel controls (Start, the status in Settings, the
+  "Add a device" QR) use the port that dashboard process is serving on.
 - Revived sessions find the tools on your shell's PATH again (#205). Since
   #189 a revival ran with only the PATH baked into the watchdog unit (crr's
   dir, the dirs of tmux, ps and claude, the system dirs). On 2026-12-04 a

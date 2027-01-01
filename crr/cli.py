@@ -1995,7 +1995,8 @@ def _qr_json(config: cfg.Config, provider, port: int, degraded: bool) -> int:
     return 0
 
 
-def _resolved_dashboard_port(config: cfg.Config, who: str) -> int:
+def _resolved_dashboard_port(config: cfg.Config, who: str, *,
+                             say_unconfirmed: bool = False) -> int:
     """The port the dashboard actually answers on (R26).
 
     In order: the RUNNING crr-web's ``--port`` (its MainPID's argv), then the
@@ -2004,6 +2005,11 @@ def _resolved_dashboard_port(config: cfg.Config, who: str) -> int:
     does not restart a running crr-web, so the process can be on an older
     port than either. A disagreement with the config is noted on stderr
     (prefixed with the calling command ``who``).
+
+    With neither a running crr-web nor an installed unit to read (macOS, or
+    ``crr web`` started by hand), the config's port is all there is. A caller
+    that ACTS on the port passes ``say_unconfirmed`` so that is said on
+    stderr, not passed off as the dashboard's port (#182).
     """
     port = config.get("dashboard_port")
     actual = systemd.running_web_port(
@@ -2013,6 +2019,10 @@ def _resolved_dashboard_port(config: cfg.Config, who: str) -> int:
         actual = systemd.installed_web_port(Path.home())
         where, fix = "installed", ["crr systemd --install"]
     if actual is None:
+        if say_unconfirmed:
+            print(f"{who}: could not tell which port the dashboard is running "
+                  "on (no running or installed crr-web unit to read it from); "
+                  f"using dashboard_port {port} from settings", file=sys.stderr)
         return port
     if actual != port:
         print(f"{who}: dashboard_port is {port} in settings but the "
@@ -2079,10 +2089,12 @@ def _tunnel_provider(config: cfg.Config, sel: tunnel.TunnelSelection,
     return None
 
 
-def _tunnel_payload(config: cfg.Config, sd) -> dict:
+def _tunnel_payload(config: cfg.Config, sd, dashboard_port: int | None = None) -> dict:
     """The /api/tunnel GET payload. Never raises: a corrupt override renders
     provider="invalid" with the ValueError text as health_detail (the modal
-    must show the problem; a 500 would show nothing)."""
+    must show the problem; a 500 would show nothing). ``dashboard_port`` is
+    the port the calling dashboard serves on (#182), as for
+    ``_tunnel_provider``."""
     store = settings.SettingsStore(sd)
     override = store.read_tunnel()
     try:
@@ -2103,7 +2115,7 @@ def _tunnel_payload(config: cfg.Config, sd) -> dict:
             "health": "unknown", "health_detail": str(exc),
             "url": None, "degraded": store.is_degraded(),
         }
-    provider = _tunnel_provider(config, sel)
+    provider = _tunnel_provider(config, sel, dashboard_port=dashboard_port)
     if provider is None:
         health, detail, url = "none", "no tunnel provider selected", None
     else:
@@ -2123,22 +2135,27 @@ def _tunnel_payload(config: cfg.Config, sd) -> dict:
     }
 
 
-def _tunnel_action(config: cfg.Config, sd, action: str) -> dict:
+def _tunnel_action(config: cfg.Config, sd, action: str,
+                   dashboard_port: int | None = None) -> dict:
     """Dashboard tunnel lifecycle. A refused start/stop is ok=False with the
-    provider's message — a result the modal renders, never a 4xx/500."""
+    provider's message — a result the modal renders, never a 4xx/500.
+    ``dashboard_port`` is the port the calling dashboard serves on, which is
+    where ``up`` must point the tunnel (#182); the config's otherwise."""
+    port = dashboard_port if dashboard_port is not None else config.get("dashboard_port")
     try:
         sel = _tunnel_selection(config, sd)
     except ValueError as exc:
-        return {"ok": False, "message": str(exc), "tunnel": _tunnel_payload(config, sd)}
-    provider = _tunnel_provider(config, sel)
+        return {"ok": False, "message": str(exc),
+                "tunnel": _tunnel_payload(config, sd, port)}
+    provider = _tunnel_provider(config, sel, dashboard_port=port)
     if provider is None:
         return {"ok": False, "message": "tunnel provider is none — pick one first",
-                "tunnel": _tunnel_payload(config, sd)}
+                "tunnel": _tunnel_payload(config, sd, port)}
     if action == "up":
-        ok, msg = provider.start(config.get("dashboard_port"))
+        ok, msg = provider.start(port)
     else:
         ok, msg = provider.stop()
-    return {"ok": ok, "message": msg, "tunnel": _tunnel_payload(config, sd)}
+    return {"ok": ok, "message": msg, "tunnel": _tunnel_payload(config, sd, port)}
 
 
 def _machines_payload(config: cfg.Config, sd) -> dict:
@@ -2187,14 +2204,23 @@ def _cmd_tunnel(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"crr tunnel: {exc}", file=sys.stderr)
         return 2
-    provider = _tunnel_provider(config, sel)
+    # #182: the port the dashboard really answers on, not the one in settings
+    # (a changed dashboard_port only reaches the dashboard after a reinstall
+    # and a restart). One value for `up`, for health and for the URL, so they
+    # cannot disagree. `down` needs no port; `up` acts on it, so it says when
+    # the settings value is all it had.
+    port = None
+    if args.action == "status" or (args.action == "up" and sel.provider != "none"):
+        port = _resolved_dashboard_port(config, f"crr tunnel {args.action}",
+                                        say_unconfirmed=args.action == "up")
+    provider = _tunnel_provider(config, sel, dashboard_port=port)
     if provider is None:
         print(f"tunnel provider: none ({sel.origin}) — nothing to manage")
         if args.action == "status":
-            _warn_other_providers_still_up(config, sel)
+            _warn_other_providers_still_up(config, sel, port)
         return 0
     if args.action == "up":
-        ok, msg = provider.start(config.get("dashboard_port"))
+        ok, msg = provider.start(port)
         if not ok:
             print(f"crr tunnel up: {msg}", file=sys.stderr)
             return 2
@@ -2214,22 +2240,24 @@ def _cmd_tunnel(args: argparse.Namespace) -> int:
     print(f"health: {h.state} — {h.detail}")
     url = provider.advertise_url()
     print(f"url: {url}" if url else "url: (not derivable)")
-    _warn_other_providers_still_up(config, sel)
+    _warn_other_providers_still_up(config, sel, port)
     return 0
 
 
 def _warn_other_providers_still_up(config: cfg.Config,
-                                   sel: tunnel.TunnelSelection) -> None:
+                                   sel: tunnel.TunnelSelection,
+                                   dashboard_port: int | None = None) -> None:
     """Print a note for any tunnel provider OTHER than the active/selected
     one (including when the selection is "none") that is still healthy, so
     `crr tunnel status` never claims nothing is running while something
-    still is (spec 2026-09-02)."""
+    still is (spec 2026-09-02). ``dashboard_port`` as for ``_tunnel_provider``."""
     for other_name in ("tailscale", "cloudflare"):
         if other_name == sel.provider:
             continue
         other = _tunnel_provider(
             config, tunnel.TunnelSelection(other_name, sel.tunnel_name,
-                                           sel.hostname, sel.origin))
+                                           sel.hostname, sel.origin),
+            dashboard_port=dashboard_port)
         if other is not None and other.available() and other.health().state == "up":
             print(f"note: {other_name} is also up — `crr tunnel down` does not "
                   f"touch it; switch tunnel_provider and run down to stop it")
@@ -5616,6 +5644,12 @@ def _cmd_web(args: argparse.Namespace) -> int:
             "bootstrap_dismissed": auth_store.bootstrap_dismissed(),
         }
 
+    # The port THIS process serves on (bound at the end of this function).
+    # The tunnel controls below start, judge and advertise the tunnel against
+    # it, not against `dashboard_port` in settings, which a unit that still
+    # passes the old `--port` does not follow (#182).
+    serving_port = args.port if args.port is not None else config.get("dashboard_port")
+
     def qr_svg_provider() -> str | None:
         # Lazy (real subprocess probes) — only runs when "Add a device"
         # is opened. Follows the ACTIVE tunnel provider (spec 2026-09-02).
@@ -5623,7 +5657,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
             sel = _tunnel_selection(config, sd)
         except ValueError:
             return None
-        provider = _tunnel_provider(config, sel)
+        provider = _tunnel_provider(config, sel, dashboard_port=serving_port)
         url = provider.advertise_url() if provider is not None else None
         return qr.to_svg(url) if url else None
 
@@ -5982,7 +6016,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         return settings_provider()
 
     def tunnel_settings_provider() -> dict:
-        payload = _tunnel_payload(config, sd)
+        payload = _tunnel_payload(config, sd, serving_port)
         contracts.validate_tunnel_payload(payload)  # validate our own output
         return payload
 
@@ -6002,7 +6036,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         # Explicit up/down from the dashboard's Settings modal — see
         # _tunnel_action's docstring for why a refusal is ok=False, never
         # an exception/4xx.
-        return _tunnel_action(config, sd, action)
+        return _tunnel_action(config, sd, action, serving_port)
 
     def dirs_provider(path: str, show_hidden: bool) -> dict:
         # Lazy (only while the folder picker is open): one directory read,
@@ -6117,7 +6151,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
     # skews the served page against this process's loaded code.
     web.load_page()
 
-    port = args.port if args.port is not None else config.get("dashboard_port")
+    port = serving_port
     # Bind loopback ONLY; the tailnet (or a user proxy) is the auth boundary.
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     print(f"crr web: serving on http://127.0.0.1:{port}/ (loopback only)")
@@ -6546,7 +6580,10 @@ def _reachable_at_boot_report(system: str, wsl: bool, config: cfg.Config) -> int
         _print_bool_fact("autologin enabled", facts.autologin)
     try:
         sel = _tunnel_selection(config, state_dir.state_dir())
-        provider = _tunnel_provider(config, sel)
+        # Health is judged against the port the dashboard really answers on (#182).
+        provider = _tunnel_provider(
+            config, sel,
+            dashboard_port=_resolved_dashboard_port(config, "crr reachable-at-boot"))
     except ValueError as exc:
         print(f"tunnel: misconfigured — {exc}")
     else:

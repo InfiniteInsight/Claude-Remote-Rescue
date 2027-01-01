@@ -8404,6 +8404,7 @@ def test_tunnel_action_provider_none_refuses(tmp_path, monkeypatch):
 
 def test_tunnel_up_starts_active_provider_and_prints_url(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    set_home(monkeypatch, tmp_path)   # no installed crr-web unit to read a port from
     fake = _FakeTunnelProvider()
     monkeypatch.setattr(cli, "_tunnel_provider", lambda config, sel, dashboard_port=None: fake)
     rc = cli.main(["tunnel", "up"])
@@ -8606,7 +8607,7 @@ def test_tunnel_status_names_the_other_provider_when_it_is_also_up(
     active = _FakeTunnelProvider(name="cloudflare")
     other = _FakeTunnelProvider(name="tailscale", health_state="up")
 
-    def pick(config, sel):
+    def pick(config, sel, dashboard_port=None):
         return active if sel.provider == "cloudflare" else other
 
     monkeypatch.setattr(cli, "_tunnel_provider", pick)
@@ -8626,7 +8627,7 @@ def test_tunnel_status_with_none_still_names_a_live_provider(tmp_path, monkeypat
     monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
     live = _FakeTunnelProvider(name="cloudflare", health_state="up")
 
-    def pick(config, sel):
+    def pick(config, sel, dashboard_port=None):
         return None if sel.provider == "none" else live
 
     monkeypatch.setattr(cli, "_tunnel_provider", pick)
