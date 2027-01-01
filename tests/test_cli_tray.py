@@ -4,6 +4,7 @@ report what became of them.
 """
 
 import json
+import os
 import time
 
 import pytest
@@ -338,6 +339,10 @@ def test_the_tray_tier_is_wsl_only(sd, monkeypatch):
     assert cli._tab_spawner(cfg.Config())[0] is None
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="the tray tier runs only inside WSL; on Windows a reader that has the "
+           "queue file open makes the writer's os.replace fail, which POSIX never does")
 @pytest.mark.real_tray_tier
 def test_end_to_end_a_tab_goes_through_the_queue_and_the_two_commands(sd, monkeypatch, capsys):
     # The spawner cli builds, against the real file queue, with a thread
@@ -377,14 +382,8 @@ def test_end_to_end_a_tab_goes_through_the_queue_and_the_two_commands(sd, monkey
 
 # --- crr doctor -------------------------------------------------------------
 
-class _Boot:
-    def current(self):
-        return "boot-a"
-
-
 def _doctor(sd, monkeypatch, capsys, config_toml=None):
     monkeypatch.setattr(cli.host, "is_wsl", lambda: True)
-    monkeypatch.setattr(cli.boot_identity, "detect", lambda: _Boot())
     if config_toml is not None:
         (sd / "config.toml").write_text(config_toml, encoding="utf-8")
     cli.main(["doctor"])
@@ -433,6 +432,5 @@ def test_doctor_warns_about_a_queue_it_cannot_read(sd, monkeypatch, capsys):
 
 def test_doctor_has_no_tray_line_off_wsl(sd, monkeypatch, capsys):
     monkeypatch.setattr(cli.host, "is_wsl", lambda: False)
-    monkeypatch.setattr(cli.boot_identity, "detect", lambda: _Boot())
     cli.main(["doctor"])
     assert "tray app" not in capsys.readouterr().out
