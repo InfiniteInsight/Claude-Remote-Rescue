@@ -1117,6 +1117,26 @@ No tag or release has been cut yet. This section describes everything on
   (`$true -eq 1` is True in PowerShell) and now holds only on an integer `1`;
   that takes effect when the boot task is next installed. Nothing crr writes
   was ever affected: it has always written the integer.
+- Sessions from before a reboot that nothing can revive are no longer silent
+  (#100). After a reboot a new shell can register on a reused pid, which moves
+  the conversation that pid held into the archive (`superseded-on-register`).
+  The revive pass at shell start brings it back, but only with tmux. With tmux
+  not installed it stayed in the archive: on no dashboard card, not in
+  `crr status`, visible only in `crr archive --list` and the Discoverable
+  panel. Now, while that is the case:
+  - every interactive shell start prints one line, for example
+    `crr: 2 conversation(s) from before the last reboot are waiting and cannot
+    be revived: tmux is not installed — 'crr archive --list' lists them`. It is
+    printed at each shell start, not once per boot, and costs one read of the
+    archive (the journal, `ps` and tmux are not touched on that path);
+  - `crr doctor` has a `sessions awaiting revival` line: `[WARN]` with the
+    count when tmux is missing, `[ok]` when none wait or tmux is there to
+    revive them, and `[unkn]` when the boot identity or an archive file could
+    not be read.
+
+  Counted: archive records the reviver would still revive (any reason that is
+  not a final one such as `closed`, `dismissed` or `gave-up`) from an earlier
+  boot. Installing tmux is the fix; the next shell start then revives them.
 
 ### Security
 

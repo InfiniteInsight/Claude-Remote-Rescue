@@ -170,3 +170,112 @@ def test_legacy_marker_for_another_kernel_is_not_adopted(tmp_path):
     (tmp_path / "rescue-prompted-other-kernel").touch()
     assert not rescue.already_prompted(tmp_path, f"{_K}@100")
     assert rescue.claim_prompt(tmp_path, f"{_K}@100") is True
+
+
+# --- #100: archived sessions nothing can revive (tmux is not installed) --------
+
+_NOW_BOOT = "boot-now@100"
+_OLD_BOOT = "boot-before@100"
+
+
+def _archived(n: int, reason: str, boot_id: str = _OLD_BOOT) -> dict:
+    sid = f"{n:08d}-1111-4111-8111-111111111111"
+    return {"v": 1, "reason": reason, "archived_at": "2026-11-06T00:00:00+00:00",
+            "entry": {"pid": 100 + n, "boot_id": boot_id, "cwd": f"/home/u/p{n}",
+                      "claude": {"session_id": sid}}}
+
+
+def test_awaiting_revival_is_the_revivers_candidates_from_an_earlier_boot():
+    records = [
+        _archived(1, "superseded-on-register"),
+        _archived(2, "superseded-on-launch"),
+        _archived(3, "shell-exited"),
+        _archived(4, "ghost-restored"),
+        # Terminal homes: the reviver never touches these, so they wait for nothing.
+        _archived(5, "closed"), _archived(6, "dismissed"), _archived(7, "gave-up"),
+        _archived(8, "untracked"), _archived(9, "exited"), _archived(10, "host-crash-loop"),
+        # This boot's: not "from before the reboot".
+        _archived(11, "shell-exited", boot_id=_NOW_BOOT),
+    ]
+    waiting = rescue.awaiting_revival(records, _NOW_BOOT)
+    assert [r["entry"]["pid"] for r in waiting] == [101, 102, 103, 104]
+
+
+def test_awaiting_revival_reads_every_terminal_reason_from_the_reviver():
+    # One list of terminal reasons, the reviver's own: a reason added there
+    # must stop counting here without a second edit.
+    from crr.core import contracts, reviver
+    for reason in contracts.ARCHIVE_REASONS:
+        waiting = rescue.awaiting_revival([_archived(1, reason)], _NOW_BOOT)
+        assert bool(waiting) == (reason not in reviver.TERMINAL_ARCHIVE_REASONS), reason
+
+
+def test_awaiting_revival_compares_boots_the_one_way():
+    # A record journaled before #138 carries the bare kernel id; it is this
+    # boot's record, as classifier.same_boot says.
+    legacy = _archived(1, "shell-exited", boot_id="boot-now")
+    assert rescue.awaiting_revival([legacy], _NOW_BOOT) == []
+
+
+def test_awaiting_revival_claims_nothing_without_a_boot_identity():
+    # Unknown boot: "from before the reboot" cannot be said of any record.
+    assert rescue.awaiting_revival([_archived(1, "superseded-on-register")], None) == []
+
+
+def test_stranded_notice_is_one_line_naming_the_cause_and_the_listing_command():
+    line = rescue.stranded_notice(3)
+    assert "\n" not in line
+    assert line.startswith("crr: 3 conversation(s) from before the last reboot")
+    assert "tmux is not installed" in line
+    assert "crr archive --list" in line
+
+
+def _check(records, **kw):
+    kw.setdefault("current_boot", _NOW_BOOT)
+    kw.setdefault("tmux_available", False)
+    kw.setdefault("unreadable", 0)
+    return rescue.stranded_check(records, **kw)
+
+
+def test_stranded_check_warns_when_sessions_wait_and_tmux_is_missing():
+    ok, detail = _check([_archived(1, "superseded-on-register"),
+                         _archived(2, "shell-exited"), _archived(3, "closed")])
+    assert ok is False
+    assert "2 session(s) from before the last reboot" in detail
+    assert "tmux is not installed" in detail and "crr archive --list" in detail
+
+
+def test_stranded_check_is_ok_when_nothing_waits():
+    assert _check([]) == (True, "none waiting")
+    assert _check([_archived(1, "closed")])[0] is True
+
+
+def test_stranded_check_is_ok_with_tmux_and_says_how_many_wait():
+    ok, detail = _check([_archived(1, "superseded-on-register")], tmux_available=True)
+    assert ok is True
+    assert "1 session(s) from before the last reboot" in detail
+    assert "next revive pass" in detail
+    assert _check([], tmux_available=True) == (True, "none waiting")
+
+
+def test_stranded_check_is_unknown_without_a_boot_identity():
+    ok, detail = _check([_archived(1, "superseded-on-register")], current_boot=None)
+    assert ok is None
+    assert "boot identity" in detail
+
+
+def test_stranded_check_never_says_ok_over_archive_files_it_could_not_read():
+    # Nothing readable waits, but two files could not be read: one of them
+    # may be a waiting session. Not ok.
+    ok, detail = _check([], unreadable=2)
+    assert ok is None
+    assert "2 archive file(s) could not be read" in detail
+    # A warning it can already stand behind stays a warning, and says more
+    # may be waiting.
+    ok, detail = _check([_archived(1, "superseded-on-register")], unreadable=1)
+    assert ok is False
+    assert "at least 1 session(s)" in detail and "1 archive file(s) could not be read" in detail
+    # With tmux present the reviver will find whatever is there, but the
+    # count is still not a count.
+    ok, detail = _check([], tmux_available=True, unreadable=1)
+    assert ok is None

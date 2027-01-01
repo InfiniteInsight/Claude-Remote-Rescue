@@ -2670,8 +2670,9 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         # line below renders exactly as it does when boot identity isn't
         # available on this platform at all.
         pass
-    _check("tmux (revival substrate)", shutil.which("tmux") is not None,
-           shutil.which("tmux") or "MISSING — revival unavailable")
+    tmux_path = shutil.which("tmux")
+    _check("tmux (revival substrate)", tmux_path is not None,
+           tmux_path or "MISSING — revival unavailable")
     _check("journalctl (diagnose)", shutil.which("journalctl") is not None,
            "" if shutil.which("journalctl") else "absent — diagnose degrades")
 
@@ -2682,10 +2683,20 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     scan = store.scan()
     cards = [e for e in scan.entries if e.get("claude") is not None]
     _check("state dir", sd.exists(), str(sd))
+    archive_scan = archive.scan()
     print(f"         {len(scan.entries)} shell(s) journaled, {len(cards)} with a claude "
-          f"session, {len(archive.scan().records)} archived")
+          f"session, {len(archive_scan.records)} archived")
     for name, reason in scan.problems:
         _check(f"journal file {name}", False, reason)
+    # #100: pre-reboot sessions that sit in the archive waiting for a
+    # revival. With no tmux none can happen, and they are on no card; the
+    # tmux line above says tmux is missing, this one says what that costs
+    # right now. Tri-state: unknown without a boot identity, or when an
+    # archive file that could be one of them cannot be read.
+    _check(rescue.STRANDED_LABEL, *rescue.stranded_check(
+        archive_scan.records, current_boot=current_boot_id,
+        tmux_available=tmux_path is not None,
+        unreadable=len(archive_scan.problems)))
 
     # Tab-spawn health: which launcher tier last opened a tab. Read from the
     # store, never probed — probing wt.exe opens a GUI window (spec
@@ -5330,6 +5341,11 @@ def _cmd_rescue_check(args: argparse.Namespace) -> int:
     empty line (Enter) defaults to yes. Headless (no tab spawner) degrades
     to a one-line notice instead of a prompt.
 
+    With tmux not installed there is nothing to restore and nothing to
+    offer. Then, at every interactive shell start, one line says how many
+    pre-reboot conversations wait in the archive and cannot be revived, and
+    names the command that lists them (#100; `rescue.stranded_notice`).
+
     Once-per-boot is enforced by `rescue.claim_prompt` — an atomic
     O_CREAT|O_EXCL marker claim taken AFTER candidates are found but
     BEFORE either visible outcome (the [Y/n] prompt or the headless
@@ -5371,11 +5387,23 @@ def _rescue_check(_args: argparse.Namespace) -> int:
         return 0
 
     tmux_spawner = _real_tmux(config)
+    if not tmux_spawner.available():
+        # #100's remaining gap: with no tmux nothing below can act (no
+        # revive pass, no live session to offer), and a pre-reboot session
+        # archived as superseded-on-register is on no card and in no
+        # `crr status`. Say so, on stdout (the shims drop stderr), at every
+        # shell start while it stays true: the restore prompt's per-boot
+        # marker is not claimed, because nothing was restored. One archive
+        # scan is the whole cost; the journal and `ps` are not read.
+        waiting = rescue.awaiting_revival(ArchiveStore(sd).scan().records, boot_id)
+        if waiting:
+            print(rescue.stranded_notice(len(waiting)))
+        return 0
     # #100: run a revive pass before scanning for rescued sessions so that
     # archived entries (superseded-on-register after reboot PID reuse) get
     # tmux sessions even when the watchdog has not run yet. Gated by a
     # dedicated per-boot marker so the sweep runs once, not every shell.
-    if tmux_spawner.available() and not rescue.already_revived(sd, boot_id):
+    if not rescue.already_revived(sd, boot_id):
         probe = process_probe.PsProcessProbe(config.get("interop_timeout_seconds"))
         store = JournalStore(sd)
         archive = ArchiveStore(sd)
@@ -5401,8 +5429,8 @@ def _rescue_check(_args: argparse.Namespace) -> int:
                 exits=transcript_source.RealExitLog(),
             )
         rescue.mark_revived(sd, boot_id)
-    live = tmux_spawner.list_sessions() if tmux_spawner.available() else set()
-    attached = tmux_spawner.attached_sessions() if tmux_spawner.available() else set()
+    live = tmux_spawner.list_sessions()
+    attached = tmux_spawner.attached_sessions()
     if live is None or attached is None:
         # F16 tri-state: never prompt on an unconfirmed tmux state. Same
         # stderr note as `crr rescued`; the interactive shims redirect this
