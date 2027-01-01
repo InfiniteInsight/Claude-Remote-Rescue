@@ -136,7 +136,7 @@ def browse(
 
 def _epoch(stamp: Any) -> float:
     """Epoch seconds of an ISO timestamp; unparseable sorts last, never as
-    "now" (the same rule as ``discovery._recency_key``)."""
+    "now"."""
     try:
         return datetime.fromisoformat(stamp).timestamp()
     except (TypeError, ValueError):
