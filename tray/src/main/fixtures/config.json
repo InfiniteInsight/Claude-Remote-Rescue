@@ -1,6 +1,6 @@
 {
   "contract": 2,
-  "defaults_version": 33,
+  "defaults_version": 40,
   "keys": {
     "archive_retention_days": {
       "value": 14,
@@ -286,6 +286,18 @@
         "zero_ok": false
       }
     },
+    "diagnose_window_minutes": {
+      "value": 60,
+      "default": 60,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 52560000,
+        "zero_ok": true
+      }
+    },
     "discover_exclude_dirs": {
       "value": [
         ".claude-mem",
@@ -491,6 +503,38 @@
       "apply": "restart-web",
       "range": null
     },
+    "new_session_clone": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
+    "new_session_clone_error_chars": {
+      "value": 300,
+      "default": 300,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2000,
+        "zero_ok": true
+      }
+    },
+    "new_session_clone_timeout_seconds": {
+      "value": 90,
+      "default": 90,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 5,
+        "max": 3600,
+        "zero_ok": false
+      }
+    },
     "new_session_dir_cap": {
       "value": 500,
       "default": 500,
@@ -500,6 +544,42 @@
       "range": {
         "min": 1,
         "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "new_session_max_live": {
+      "value": 8,
+      "default": 8,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "new_session_pin_cap": {
+      "value": 20,
+      "default": 20,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "new_session_prompt_max_bytes": {
+      "value": 8000,
+      "default": 8000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 11264,
         "zero_ok": false
       }
     },
@@ -691,6 +771,18 @@
       "apply": "live",
       "range": null
     },
+    "remote_control_unknown_warn_fraction": {
+      "value": 0.5,
+      "default": 0.5,
+      "origin": "default",
+      "type": "float",
+      "apply": "live",
+      "range": {
+        "min": 0.01,
+        "max": 1.0,
+        "zero_ok": true
+      }
+    },
     "remote_control_watch": {
       "value": true,
       "default": true,
@@ -725,6 +817,118 @@
       "origin": "default",
       "type": "int",
       "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "session_chat_message_max_chars": {
+      "value": 8000,
+      "default": 8000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_chat_page_messages": {
+      "value": 50,
+      "default": 50,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_chat_tool_summary_chars": {
+      "value": 160,
+      "default": 160,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_input": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
+    "session_input_key_delay_seconds": {
+      "value": 0.3,
+      "default": 0.3,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": true
+      }
+    },
+    "session_input_max_chars": {
+      "value": 10000,
+      "default": 10000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_pane_max_chars": {
+      "value": 20000,
+      "default": 20000,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_pane_scrollback_lines": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "session_view": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
+    "session_view_poll_seconds": {
+      "value": 2,
+      "default": 2,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
       "range": {
         "min": 1,
         "max": 2147483,
@@ -786,6 +990,66 @@
       "type": "str",
       "apply": "restart-web",
       "range": null
+    },
+    "tray_claim_timeout_seconds": {
+      "value": 8.0,
+      "default": 8.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": false
+      }
+    },
+    "tray_heartbeat_fresh_polls": {
+      "value": 5,
+      "default": 5,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": true
+      }
+    },
+    "tray_poll_interval_seconds": {
+      "value": 2.0,
+      "default": 2.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.5,
+        "max": 2147483.0,
+        "zero_ok": false
+      }
+    },
+    "tray_result_timeout_seconds": {
+      "value": 30.0,
+      "default": 30.0,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": false
+      }
+    },
+    "tray_wait_step_seconds": {
+      "value": 0.1,
+      "default": 0.1,
+      "origin": "default",
+      "type": "float",
+      "apply": "restart-web",
+      "range": {
+        "min": 0.01,
+        "max": 2147483.0,
+        "zero_ok": false
+      }
     },
     "tunnel_provider": {
       "value": "tailscale",
