@@ -344,6 +344,60 @@ class TabSpawner(Protocol):
         ...
 
 
+@runtime_checkable
+class TrayQueue(Protocol):
+    """The tab requests crr hands to the Windows tray app, and the app's
+    heartbeat (#161). The shapes and every state change are pure functions in
+    ``crr.core.tray_handoff``; an implementation only has to apply each one
+    ATOMICALLY against the others, so that a claim and a withdrawal of the
+    same request can never both succeed.
+
+    Two sides use it. crr's spawn tier calls ``heartbeat``, ``enqueue``,
+    ``get``, ``withdraw`` and ``forget``; the app, through ``crr tray poll``
+    and ``crr tray done``, reaches ``poll`` and ``complete``.
+
+    ``heartbeat`` and ``get`` may raise (``OSError``, ``ContractError``) when
+    the store cannot be read; so may every writer. None of them answers a
+    guess: a store that cannot be read is an unknown, and the caller decides
+    what an unknown means where it stands.
+    """
+
+    def heartbeat(self) -> Mapping[str, Any] | None:
+        """The app's last recorded poll, or None when there is none."""
+        ...
+
+    def enqueue(self, request: Mapping[str, Any], *, now: float, retention: float) -> None:
+        """Add a pending request (and drop records older than ``retention``)."""
+        ...
+
+    def get(self, request_id: str) -> Mapping[str, Any] | None:
+        """The request as it stands now, or None when the queue has none."""
+        ...
+
+    def withdraw(self, request_id: str) -> str:
+        """Withdraw the request if, and only if, it is still pending. Returns
+        the state it is in afterwards (``"missing"`` when it is gone): only
+        ``"withdrawn"`` means no app will ever be handed it."""
+        ...
+
+    def forget(self, request_id: str) -> None:
+        """Remove a request its requester has finished reading."""
+        ...
+
+    def poll(self, heartbeat: Mapping[str, Any], *, now: float, claim_timeout: float,
+             retention: float) -> list[dict[str, Any]]:
+        """Record ``heartbeat`` and claim every pending request, returning
+        the claimed ones. A pending request older than ``claim_timeout`` is
+        withdrawn instead, never returned."""
+        ...
+
+    def complete(self, request_id: str, *, ok: bool | None, detail: str, now: float) -> str:
+        """Record the app's answer for a request it claimed. Returns
+        ``"recorded"``, or the state that refused it (``"missing"`` when the
+        queue has no such request)."""
+        ...
+
+
 class TunnelHealth(NamedTuple):
     """A tunnel provider's liveness, TRI-STATE (F16 — same discipline as
     ``TranscriptProbe.exists`` and ``PowerSource.on_ac``): ``"up"`` (confirmed

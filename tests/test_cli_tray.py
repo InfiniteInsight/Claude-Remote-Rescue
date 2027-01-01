@@ -1,0 +1,213 @@
+"""`crr tray poll` and `crr tray done` (#161, step 4): the two commands the
+Windows tray app runs through `wsl.exe` to take tab requests from crr and
+report what became of them.
+"""
+
+import json
+import time
+
+import pytest
+
+from crr import cli
+from crr.adapters import state_dir, tray_queue
+from crr.core import config as cfg
+from crr.core import contracts, tray_handoff
+
+ARGV = ["tmux", "attach", "-t", "crr-12345678"]
+ID = "ab" * 16
+
+
+@pytest.fixture
+def sd(tmp_path, monkeypatch):
+    monkeypatch.setattr(state_dir, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_load_config", lambda: cfg.Config())
+    return tmp_path
+
+
+def _enqueue(sd, request_id=ID, now=None, **over):
+    fields = dict(argv=ARGV, cwd="/home/u/proj", title="", distro="Ubuntu", profile="")
+    fields.update(over)
+    now = time.time() if now is None else now
+    request = tray_handoff.new_request(request_id, now=now, **fields)
+    tray_queue.FileTrayQueue(sd).enqueue(request, now=now, retention=1e6)
+    return request
+
+
+def _poll(capsys, *extra):
+    rc = cli.main(["tray", "poll", "--json", "--app-version", "0.1.0", "--pid", "4242", *extra])
+    return rc, capsys.readouterr()
+
+
+def test_poll_with_nothing_queued(sd, capsys):
+    before = time.time()
+    rc, cap = _poll(capsys)
+    payload = json.loads(cap.out)
+    contracts.validate_tray_poll_payload(payload)
+    assert rc == 0
+    assert payload == {
+        "contract": contracts.TRAY_POLL_CONTRACT_VERSION,
+        "poll_interval_seconds": cfg.DEFAULTS["tray_poll_interval_seconds"],
+        "requests": [],
+    }
+    assert cap.err == ""
+    # Every poll records the heartbeat: app version, its pid, the time.
+    beat = tray_queue.FileTrayQueue(sd).heartbeat()
+    contracts.validate_tray_heartbeat(beat)
+    assert (beat["app_version"], beat["pid"]) == ("0.1.0", 4242)
+    assert before <= beat["at"] <= time.time()
+
+
+def test_poll_claims_a_pending_request_exactly_once(sd, capsys):
+    request = _enqueue(sd, profile="Ubuntu (crr)")
+    rc, cap = _poll(capsys)
+    payload = json.loads(cap.out)
+    contracts.validate_tray_poll_payload(payload)
+    assert rc == 0
+    assert payload["requests"] == [{
+        "id": ID, "argv": ARGV, "cwd": "/home/u/proj", "title": "",
+        "created_at": request["created_at"], "distro": "Ubuntu", "profile": "Ubuntu (crr)",
+    }]
+    assert tray_queue.FileTrayQueue(sd).get(ID)["state"] == "claimed"
+    rc, cap = _poll(capsys)
+    assert json.loads(cap.out)["requests"] == []
+
+
+def test_poll_never_hands_out_a_withdrawn_request(sd, capsys):
+    _enqueue(sd)
+    assert tray_queue.FileTrayQueue(sd).withdraw(ID) == "withdrawn"
+    rc, cap = _poll(capsys)
+    assert json.loads(cap.out)["requests"] == []
+
+
+def test_poll_expires_a_request_older_than_the_claim_timeout(sd, capsys):
+    stale = time.time() - cfg.DEFAULTS["tray_claim_timeout_seconds"] - 5
+    _enqueue(sd, now=stale)
+    rc, cap = _poll(capsys)
+    assert json.loads(cap.out)["requests"] == []
+    assert tray_queue.FileTrayQueue(sd).get(ID)["state"] == "withdrawn"
+
+
+def test_poll_serves_the_configured_interval(sd, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_load_config",
+                        lambda: cfg.Config(overrides={"tray_poll_interval_seconds": 3.5}))
+    rc, cap = _poll(capsys)
+    assert json.loads(cap.out)["poll_interval_seconds"] == 3.5
+
+
+def test_poll_needs_json_the_version_and_the_pid(sd, capsys):
+    for argv in (["tray", "poll", "--app-version", "0.1.0", "--pid", "1"],
+                 ["tray", "poll", "--json", "--pid", "1"],
+                 ["tray", "poll", "--json", "--app-version", "0.1.0"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(argv)
+        assert exc.value.code == 2
+    capsys.readouterr()
+    assert tray_queue.FileTrayQueue(sd).heartbeat() is None
+
+
+@pytest.mark.parametrize("extra", [["--pid", "0"], ["--pid", "-3"],
+                                   ["--app-version", ""], ["--app-version", "x" * 65]])
+def test_poll_refuses_a_heartbeat_it_could_not_store(sd, capsys, extra):
+    _enqueue(sd)
+    rc, cap = _poll(capsys, *extra)
+    assert rc == 2
+    assert cap.out == ""
+    assert "crr tray poll:" in cap.err
+    # Nothing was claimed and no heartbeat was recorded.
+    queue = tray_queue.FileTrayQueue(sd)
+    assert queue.get(ID)["state"] == "pending"
+    assert queue.heartbeat() is None
+
+
+def test_poll_with_an_unreadable_queue_fails_without_a_heartbeat(sd, capsys):
+    (sd / tray_handoff.QUEUE_FILENAME).write_text('{"v": 99, "requests": []}', encoding="utf-8")
+    rc, cap = _poll(capsys)
+    assert rc == 1
+    assert cap.out == ""
+    assert "crr tray poll:" in cap.err and tray_handoff.QUEUE_FILENAME in cap.err
+    assert tray_queue.FileTrayQueue(sd).heartbeat() is None
+
+
+def test_poll_does_not_take_the_mutation_lock(sd, capsys):
+    # The requester waits for this poll while holding the mutation lock.
+    with cli.mutation_lock(sd):
+        _enqueue(sd)
+        rc, cap = _poll(capsys)
+    assert [r["id"] for r in json.loads(cap.out)["requests"]] == [ID]
+
+
+def _done(capsys, *args):
+    rc = cli.main(["tray", "done", *args])
+    return rc, capsys.readouterr()
+
+
+@pytest.mark.parametrize("flags,expected", [
+    (["--ok"], (True, "")),
+    (["--error", "refused: argv[0] 'sh' is not allowed"],
+     (False, "refused: argv[0] 'sh' is not allowed")),
+    (["--unconfirmed", "wt.exe did not exit within 15s"],
+     (None, "wt.exe did not exit within 15s")),
+])
+def test_done_records_the_answer(sd, capsys, flags, expected):
+    _enqueue(sd)
+    _poll(capsys)
+    before = time.time()
+    rc, cap = _done(capsys, "--id", ID, *flags)
+    assert rc == 0
+    assert cap.err == ""
+    record = tray_queue.FileTrayQueue(sd).get(ID)
+    assert record["state"] == "done"
+    assert (record["result"]["ok"], record["result"]["detail"]) == expected
+    assert before <= record["result"]["at"] <= time.time()
+
+
+def test_done_needs_exactly_one_answer(sd, capsys):
+    for flags in ([], ["--ok", "--error", "x"], ["--error", "x", "--unconfirmed", "y"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["tray", "done", "--id", ID, *flags])
+        assert exc.value.code == 2
+    capsys.readouterr()
+
+
+def test_done_for_a_request_the_app_never_claimed_is_refused(sd, capsys):
+    _enqueue(sd)
+    rc, cap = _done(capsys, "--id", ID, "--ok")
+    assert rc == 1
+    assert "never claimed" in cap.err
+    assert tray_queue.FileTrayQueue(sd).get(ID)["state"] == "pending"
+
+
+def test_done_for_a_withdrawn_request_is_refused(sd, capsys):
+    _enqueue(sd)
+    tray_queue.FileTrayQueue(sd).withdraw(ID)
+    rc, cap = _done(capsys, "--id", ID, "--ok")
+    assert rc == 1
+    assert "withdrawn" in cap.err
+
+
+def test_done_twice_keeps_the_first_answer(sd, capsys):
+    _enqueue(sd)
+    _poll(capsys)
+    assert _done(capsys, "--id", ID, "--ok")[0] == 0
+    rc, cap = _done(capsys, "--id", ID, "--error", "late")
+    assert rc == 1
+    assert "already" in cap.err
+    assert tray_queue.FileTrayQueue(sd).get(ID)["result"]["ok"] is True
+
+
+def test_done_for_an_unknown_id_is_refused(sd, capsys):
+    rc, cap = _done(capsys, "--id", ID, "--ok")
+    assert rc == 1
+    assert "no request" in cap.err
+
+
+@pytest.mark.parametrize("bad", ["nope", "AB" * 16, "ab" * 15, "../../etc/passwd"])
+def test_done_refuses_an_id_that_is_not_one(sd, capsys, bad):
+    rc, cap = _done(capsys, "--id", bad, "--ok")
+    assert rc == 2
+    assert "crr tray done:" in cap.err
+
+
+def test_tray_without_a_subcommand_is_a_usage_error(sd, capsys):
+    assert cli.main(["tray"]) == 2
+    assert "usage: crr tray" in capsys.readouterr().err

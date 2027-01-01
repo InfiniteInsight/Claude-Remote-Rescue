@@ -51,6 +51,7 @@ from crr.adapters import boot_linux, boot_macos, boot_windows
 from crr.adapters import launchd, process_probe, session_state, state_dir, systemd, tab_spawn, tailscale, tmux, transcript_source
 from crr.adapters import diagnostics_windows, host, scheduled_task, tab_spawn_linux, tab_spawn_windows
 from crr.adapters import interactive_path
+from crr.adapters import tray_queue
 from crr.adapters import claude_trust, dir_browser
 from crr.adapters import (power_hold_linux, power_hold_macos,
                           power_hold_windows, power_source, power_state)
@@ -64,6 +65,7 @@ from crr.core import harden
 from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
 from crr.core import artifact_stamp, revive_path, terminal_reopen
+from crr.core import tray_handoff
 from crr.core import new_session
 from crr.core import chat
 from crr.core import pane
@@ -1127,6 +1129,48 @@ def _build_parser() -> argparse.ArgumentParser:
         help="keep following the journal as new lines arrive (Ctrl-C to stop)",
     )
     logs.set_defaults(func=_cmd_logs)
+
+    # Tray-app-facing commands (#161): run by the Windows tray app through
+    # wsl.exe, never by a person.
+    tray = sub.add_parser(
+        "tray",
+        help="[tray app] hand terminal tabs to the Windows tray app, which opens "
+             "them from the interactive Windows session",
+    )
+    tray_sub = tray.add_subparsers(dest="tray_action", metavar="{poll,done}")
+    tray_poll = tray_sub.add_parser(
+        "poll",
+        help="record the app's heartbeat and claim the pending tab requests; "
+             "each request is handed out exactly once",
+    )
+    tray_poll.add_argument(
+        "--json", action="store_true", required=True,
+        help="print the contracted JSON payload (the claimed requests and how "
+             "long to wait before the next poll); there is no other form",
+    )
+    tray_poll.add_argument("--app-version", required=True, metavar="VERSION",
+                           help="the tray app's own version, for the heartbeat")
+    tray_poll.add_argument("--pid", type=int, required=True,
+                           help="the tray app's Windows process id, for the heartbeat")
+    tray_done = tray_sub.add_parser(
+        "done",
+        help="report what became of a claimed request: the tab opened, it "
+             "certainly did not, or the app could not tell",
+    )
+    tray_done.add_argument("--id", required=True, help="the request's id, from `crr tray poll`")
+    tray_answer = tray_done.add_mutually_exclusive_group(required=True)
+    tray_answer.add_argument("--ok", action="store_true", help="the tab opened")
+    tray_answer.add_argument(
+        "--error", metavar="TEXT",
+        help="no tab opened, and why (a refused request, a launcher that failed); "
+             "crr then tries its own launchers",
+    )
+    tray_answer.add_argument(
+        "--unconfirmed", metavar="TEXT",
+        help="the launcher was started but the app cannot tell whether a tab "
+             "appeared; crr reports that and opens nothing itself",
+    )
+    tray.set_defaults(func=_cmd_tray)
 
     # Shim-facing commands (called by the shell hooks, by absolute path).
     reg = sub.add_parser("register", help="[shim] journal a shell at start")
@@ -8098,6 +8142,78 @@ def _cmd_service(args: argparse.Namespace) -> int:
         return _service_action(action, args.service)
     print("usage: crr service {status|start|stop|restart} ...", file=sys.stderr)
     return 2
+
+
+def _tray_queue() -> tray_queue.FileTrayQueue:
+    """The tab-request queue shared with the Windows tray app (#161)."""
+    return tray_queue.FileTrayQueue(state_dir.state_dir())
+
+
+# Why `crr tray done` turned an answer away, by the state that refused it.
+_TRAY_DONE_REFUSALS = {
+    tray_handoff.MISSING: "there is no request with that id (it may have been cleared)",
+    tray_handoff.STATE_PENDING: "that request was never claimed by a poll",
+    tray_handoff.STATE_WITHDRAWN: "that request was withdrawn before it was claimed",
+    tray_handoff.STATE_DONE: "that request already has an answer; the first one stands",
+}
+
+
+def _cmd_tray(args: argparse.Namespace) -> int:
+    """`crr tray poll` / `crr tray done` (#161): the Windows tray app's side
+    of the tab handoff. See crr.core.tray_handoff for the protocol.
+
+    Neither takes crr's mutation lock: the op that asked for the tab is
+    holding it while it waits for exactly these two commands.
+    """
+    action = getattr(args, "tray_action", None)
+    if action not in ("poll", "done"):
+        print("usage: crr tray {poll|done} ...", file=sys.stderr)
+        return 2
+    config = _load_config()
+    queue = _tray_queue()
+    now = time.time()
+    if action == "poll":
+        beat = tray_handoff.heartbeat_document(args.app_version, args.pid, now)
+        try:
+            contracts.validate_tray_heartbeat(beat)
+        except contracts.ContractError as exc:
+            print(f"crr tray poll: {exc}", file=sys.stderr)
+            return 2
+        claim_timeout = config.get("tray_claim_timeout_seconds")
+        try:
+            claimed = queue.poll(
+                beat, now=now, claim_timeout=claim_timeout,
+                retention=tray_handoff.retention_seconds(
+                    claim_timeout, config.get("tray_result_timeout_seconds")))
+        except (OSError, contracts.ContractError) as exc:
+            # No heartbeat was recorded: crr goes on using its own launchers.
+            print(f"crr tray poll: cannot use {tray_handoff.QUEUE_FILENAME} in "
+                  f"{state_dir.state_dir()}: {exc}", file=sys.stderr)
+            return 1
+        payload = tray_handoff.poll_payload(claimed, config.get("tray_poll_interval_seconds"))
+        contracts.validate_tray_poll_payload(payload)
+        print(json.dumps(payload))
+        return 0
+    if not contracts.valid_tray_request_id(args.id):
+        print(f"crr tray done: {args.id!r} is not a request id", file=sys.stderr)
+        return 2
+    if args.ok:
+        ok, detail = True, ""
+    elif args.error is not None:
+        ok, detail = False, args.error
+    else:
+        ok, detail = None, args.unconfirmed
+    try:
+        outcome = queue.complete(args.id, ok=ok, detail=detail, now=now)
+    except (OSError, contracts.ContractError) as exc:
+        print(f"crr tray done: cannot use {tray_handoff.QUEUE_FILENAME} in "
+              f"{state_dir.state_dir()}: {exc}", file=sys.stderr)
+        return 1
+    if outcome != tray_handoff.RECORDED:
+        print(f"crr tray done: {_TRAY_DONE_REFUSALS.get(outcome, outcome)}", file=sys.stderr)
+        return 1
+    print("recorded")
+    return 0
 
 
 _SCHTASKS_INSTALL_REASON = (

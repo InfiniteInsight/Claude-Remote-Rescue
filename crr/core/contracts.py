@@ -212,6 +212,16 @@ SERVICE_CONTRACT_VERSION = 1
 # port, so a URL beside `dashboard_reachable: true` no longer rides on another
 # app's serve handler; with none, `url` is null and `hint` says how to set up.)
 QR_CONTRACT_VERSION = 1
+# `crr tray poll --json` (#161) — what the Windows tray app reads every couple
+# of seconds: the tab requests it has just claimed, and how long to wait
+# before it asks again.
+# v1: brand new, no prior shape. Each request carries its own `distro` and
+# Windows Terminal `profile`, so the app opens the tab where crr asked rather
+# than where its own picker points; `cwd` is null, never "", when crr named
+# no directory; `poll_interval_seconds` is crr's tray_poll_interval_seconds,
+# served so the app's polling and crr's idea of a fresh heartbeat (a multiple
+# of it) cannot drift apart.
+TRAY_POLL_CONTRACT_VERSION = 1
 
 # --------------------------------------------------------------------------
 # The three dashboard-managed STORES (#36). These matter more than the
@@ -255,6 +265,21 @@ INTERACTIVE_PATH_STORE_VERSION = 1
 # whole and the revival runs on its caller's PATH, as a task installed
 # before #191 does. Brand new: no prior shape.
 REVIVE_TASK_PATH_STORE_VERSION = 1
+# v1: tray_queue.json (#161) — the tab requests crr hands to the Windows tray
+# app, `{"v", "requests": [request]}`. A request is `{"id", "argv", "cwd",
+# "title", "distro", "profile", "created_at", "state", "claimed_at",
+# "result"}`; `state` walks pending -> claimed -> done, or pending ->
+# withdrawn, and never any other way (that is what keeps one tab from
+# opening twice). `result` is `{"ok", "detail", "at"}` with `ok` TRI-STATE:
+# true (the tab opened), false (it certainly did not), null (the app could
+# not tell). Times are epoch seconds. Unlike the older stores an unstamped
+# file is refused too: there is no legacy shape. Brand new.
+TRAY_QUEUE_STORE_VERSION = 1
+# v1: tray_heartbeat.json (#161) — the tray app's last `crr tray poll`,
+# `{"v", "app_version", "pid", "at"}` (`pid` is the app's Windows pid, `at`
+# epoch seconds). crr hands tabs to the app only while this is fresh. Brand
+# new: no prior shape; anything else reads as "no tray app".
+TRAY_HEARTBEAT_STORE_VERSION = 1
 
 
 def store_version_ok(raw: Any, current: int) -> bool:
@@ -949,6 +974,16 @@ QR_PAYLOAD_KEYS = (
     "degraded",
 )
 
+TRAY_REQUEST_STATES = ("pending", "claimed", "withdrawn", "done")
+# What the app is served (`crr tray poll --json`) ...
+TRAY_POLL_REQUEST_KEYS = ("id", "argv", "cwd", "title", "created_at", "distro", "profile")
+# ... and what crr keeps beside it in tray_queue.json.
+TRAY_REQUEST_KEYS = TRAY_POLL_REQUEST_KEYS + ("state", "claimed_at", "result")
+TRAY_RESULT_KEYS = ("ok", "detail", "at")
+TRAY_QUEUE_KEYS = ("v", "requests")
+TRAY_HEARTBEAT_KEYS = ("v", "app_version", "pid", "at")
+TRAY_POLL_PAYLOAD_KEYS = ("contract", "poll_interval_seconds", "requests")
+
 CONFIG_PAYLOAD_KEYS = ("contract", "defaults_version", "keys", "degraded")
 CONFIG_KEY_FIELDS = ("value", "default", "origin", "type", "apply", "range")
 CONFIG_RANGE_FIELDS = ("min", "max", "zero_ok")
@@ -1377,3 +1412,130 @@ def validate_holder_hold(record: Any) -> None:
         _require_type(record[key], int, f"holder hold '{key}'")
         if isinstance(record[key], bool):
             raise ContractError(f"holder hold '{key}' must be int, got bool")
+
+
+# --------------------------------------------------------------------------
+# Tab handoff to the Windows tray app (#161): the request queue, the app's
+# heartbeat, and the `crr tray poll --json` payload.
+# --------------------------------------------------------------------------
+
+_TRAY_REQUEST_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+# The app's own version string, as it reports it; bounded so a heartbeat
+# cannot grow the state dir.
+TRAY_APP_VERSION_MAX = 64
+
+
+def valid_tray_request_id(request_id: Any) -> bool:
+    """Is this a tray request id (32 lowercase hex digits)? `crr tray done
+    --id` checks it before looking anything up."""
+    return isinstance(request_id, str) and _TRAY_REQUEST_ID_RE.match(request_id) is not None
+
+
+def _require_epoch(value: Any, what: str) -> None:
+    """A time in epoch seconds: a finite int or float, never a bool."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractError(f"{what} must be a number, got {type(value).__name__}")
+    if not math.isfinite(value):
+        raise ContractError(f"{what} must be finite, got {value!r}")
+
+
+def _validate_tray_request_fields(request: Mapping[str, Any], what: str) -> None:
+    """The seven fields a stored request and a served one share."""
+    if not valid_tray_request_id(request["id"]):
+        raise ContractError(f"{what} 'id' must be 32 lowercase hex digits, got {request['id']!r}")
+    argv = request["argv"]
+    _require_type(argv, list, f"{what} 'argv'")
+    if not argv:
+        raise ContractError(f"{what} 'argv' must not be empty")
+    for arg in argv:
+        _require_type(arg, str, f"{what} 'argv' item")
+        if "\x00" in arg:
+            raise ContractError(f"{what} 'argv' item contains a NUL")
+    if argv[0] == "":
+        raise ContractError(f"{what} 'argv' must name a program")
+    _require_type(request["cwd"], (str, type(None)), f"{what} 'cwd'")
+    if request["cwd"] == "":
+        raise ContractError(f"{what} 'cwd' must be null, not empty, when there is none")
+    for field in ("title", "distro", "profile"):
+        _require_type(request[field], str, f"{what} '{field}'")
+    if request["distro"] == "":
+        raise ContractError(f"{what} 'distro' must name a distro")
+    _require_epoch(request["created_at"], f"{what} 'created_at'")
+
+
+def validate_tray_request(request: Any) -> None:
+    """Raise ContractError unless ``request`` is a valid stored tray request.
+
+    The state and its two companions are checked together, so a record can
+    never say two things at once: only a claimed or done request has a
+    ``claimed_at``, and only a done one has a ``result``.
+    """
+    request = _require_mapping(request, "tray request")
+    _require_exact_keys(request, TRAY_REQUEST_KEYS, "tray request")
+    _validate_tray_request_fields(request, "tray request")
+    state = request["state"]
+    _require_enum(state, TRAY_REQUEST_STATES, "tray request 'state'")
+    if state in ("claimed", "done"):
+        _require_epoch(request["claimed_at"], "tray request 'claimed_at'")
+    elif request["claimed_at"] is not None:
+        raise ContractError(f"tray request 'claimed_at' must be null while {state}")
+    if state != "done":
+        if request["result"] is not None:
+            raise ContractError(f"tray request 'result' must be null while {state}")
+        return
+    result = _require_mapping(request["result"], "tray request 'result'")
+    _require_exact_keys(result, TRAY_RESULT_KEYS, "tray request 'result'")
+    if result["ok"] is not None:
+        _require_type(result["ok"], bool, "tray request 'result' 'ok'")
+    _require_type(result["detail"], str, "tray request 'result' 'detail'")
+    _require_epoch(result["at"], "tray request 'result' 'at'")
+
+
+def validate_tray_queue(document: Any) -> None:
+    """Raise ContractError unless ``document`` is a valid tray_queue.json."""
+    document = _require_mapping(document, "tray queue")
+    _require_exact_keys(document, TRAY_QUEUE_KEYS, "tray queue")
+    if isinstance(document["v"], bool) or document["v"] != TRAY_QUEUE_STORE_VERSION:
+        raise ContractError(
+            f"tray queue 'v' is {document['v']!r}, this build reads {TRAY_QUEUE_STORE_VERSION}")
+    _require_type(document["requests"], list, "tray queue 'requests'")
+    seen: set[str] = set()
+    for request in document["requests"]:
+        validate_tray_request(request)
+        if request["id"] in seen:
+            raise ContractError(f"tray queue holds id {request['id']} twice")
+        seen.add(request["id"])
+
+
+def validate_tray_heartbeat(document: Any) -> None:
+    """Raise ContractError unless ``document`` is a valid tray_heartbeat.json."""
+    document = _require_mapping(document, "tray heartbeat")
+    _require_exact_keys(document, TRAY_HEARTBEAT_KEYS, "tray heartbeat")
+    if isinstance(document["v"], bool) or document["v"] != TRAY_HEARTBEAT_STORE_VERSION:
+        raise ContractError(
+            f"tray heartbeat 'v' is {document['v']!r}, "
+            f"this build reads {TRAY_HEARTBEAT_STORE_VERSION}")
+    _require_type(document["app_version"], str, "tray heartbeat 'app_version'")
+    if not 0 < len(document["app_version"]) <= TRAY_APP_VERSION_MAX:
+        raise ContractError(
+            f"tray heartbeat 'app_version' must be 1 to {TRAY_APP_VERSION_MAX} characters")
+    _require_type(document["pid"], int, "tray heartbeat 'pid'")
+    if document["pid"] <= 0:
+        raise ContractError("tray heartbeat 'pid' must be positive")
+    _require_epoch(document["at"], "tray heartbeat 'at'")
+
+
+def validate_tray_poll_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid `crr tray poll --json` body."""
+    payload = _require_mapping(payload, "tray poll payload")
+    _require_exact_keys(payload, TRAY_POLL_PAYLOAD_KEYS, "tray poll payload")
+    _require_contract(payload, TRAY_POLL_CONTRACT_VERSION, "tray poll")
+    interval = payload["poll_interval_seconds"]
+    _require_epoch(interval, "tray poll 'poll_interval_seconds'")
+    if interval <= 0:
+        raise ContractError("tray poll 'poll_interval_seconds' must be above 0")
+    _require_type(payload["requests"], list, "tray poll 'requests'")
+    for request in payload["requests"]:
+        request = _require_mapping(request, "tray poll request")
+        _require_exact_keys(request, TRAY_POLL_REQUEST_KEYS, "tray poll request")
+        _validate_tray_request_fields(request, "tray poll request")

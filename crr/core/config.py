@@ -154,7 +154,13 @@ from crr.core import contracts
 # session_chat_tool_summary_chars (the dashboard's Terminal and Chat views:
 # read a tmux-held session's pane and transcript, and type into the pane;
 # see crr.core.pane and crr.core.chat)
-CONFIG_DEFAULTS_VERSION = 37
+# v38: (held by a branch being merged alongside this one; its line replaces this)
+# v39: added tray_poll_interval_seconds / tray_heartbeat_fresh_polls /
+# tray_claim_timeout_seconds / tray_result_timeout_seconds /
+# tray_wait_step_seconds (#161 — the `tray` tab-spawn tier: while the Windows
+# tray app's heartbeat is fresh, crr hands it the tab instead of launching
+# wt.exe itself; see crr.core.tray_handoff)
+CONFIG_DEFAULTS_VERSION = 39
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -222,6 +228,30 @@ DEFAULTS: dict[str, Any] = {
     # (a named prior, not a magic default).
     "terminal": "auto",
     "wt_profile": "",  # Windows Terminal profile for a WSL reopen ("" = default)
+    # tab handoff to the Windows tray app (#161; crr.core.tray_handoff). The
+    # app runs in the interactive Windows session, where a tab it opens
+    # reliably appears; crr's services do not.
+    # How long the app waits after one `crr tray poll` before the next. crr
+    # serves this to the app with every poll, so the app's pace and crr's
+    # idea of a fresh heartbeat (below) cannot drift apart. 2s keeps a
+    # reopened tab feeling immediate; each poll starts wsl.exe and crr.
+    "tray_poll_interval_seconds": 2.0,
+    # The app is alive while its last poll is at most this many intervals
+    # old (5 x 2s = 10s). One poll takes a second or two on top of the
+    # interval, so this rides out a couple of slow ones. Too generous only
+    # costs a wait (the claim timeout) before the other tiers run. 0 = never
+    # hand a tab to the app: the off switch for the tier.
+    "tray_heartbeat_fresh_polls": 5,
+    # How long a request may sit unclaimed before crr withdraws it and runs
+    # the next tier. A live app claims within one poll cycle (about 3.5s);
+    # 8s covers two.
+    "tray_claim_timeout_seconds": 8.0,
+    # Once the app has claimed a request: how long crr waits for its answer
+    # before reporting "could not confirm" (it never opens a second tab).
+    # The app gives wt.exe 15s and needs one more wsl.exe call to report.
+    "tray_result_timeout_seconds": 30.0,
+    # How often the waiting spawner re-reads the queue file.
+    "tray_wait_step_seconds": 0.1,
     # restore prompt
     "rescue_prompt_timeout_seconds": 15,  # [Y/n] wait before defaulting to "not now"
     "rescue_auto_open": True,        # skip [Y/n] and auto-open tabs for restored sessions
@@ -547,6 +577,13 @@ APPLY_RULES: dict[str, str] = {
     "host_allowlist_extras": "restart-web",
     "terminal": "restart-web",
     "wt_profile": "restart-web",
+    # The dashboard builds its tab spawner from the config it loaded at
+    # startup; `crr tray poll` and the watchdog read these afresh.
+    "tray_poll_interval_seconds": "restart-web",
+    "tray_heartbeat_fresh_polls": "restart-web",
+    "tray_claim_timeout_seconds": "restart-web",
+    "tray_result_timeout_seconds": "restart-web",
+    "tray_wait_step_seconds": "restart-web",
     "confirm_arm_seconds": "restart-web",
     "notice_seconds": "restart-web",
     "reload_delay_ms": "restart-web",
@@ -740,6 +777,17 @@ BOUNDS: dict[str, Bounds] = {
     # the opposite of what a 0 here would look like it asks for.
     "wsl_repair_run_timeout_seconds": _seconds(),
     "wsl_repair_interval_seconds": _seconds(),
+    # --- tab handoff to the tray app (#161) ----------------------------------
+    # The app will not poll more often than twice a second (each poll starts
+    # wsl.exe and crr), so a smaller interval would only shrink what counts
+    # as a fresh heartbeat until none ever is.
+    "tray_poll_interval_seconds": Bounds(0.5, float(_MAX_SECONDS), False),
+    "tray_heartbeat_fresh_polls": _count(zero_ok=True),   # 0 = the tier is off
+    # 0 withdraws the request before the app can poll; 0 gives up on a
+    # claimed request before the app can answer.
+    "tray_claim_timeout_seconds": _float_seconds(),
+    "tray_result_timeout_seconds": _float_seconds(),
+    "tray_wait_step_seconds": _float_seconds(),           # 0 is a busy loop
     # --- diagnostics / logs ---------------------------------------------------
     # `journalctl -b -0` is the CURRENT boot, which the payload would then
     # report as the previous one.

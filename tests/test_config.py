@@ -126,7 +126,19 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # v35, v36: not used.
     # v37 (2027-01-01): the session_* keys (the dashboard's Terminal and
     # Chat views; see tests/test_session_config.py).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 37
+    # v38: held by a branch merged alongside this one.
+    # v39 (2027-01-01): tray_poll_interval_seconds / tray_heartbeat_fresh_polls /
+    # tray_claim_timeout_seconds / tray_result_timeout_seconds /
+    # tray_wait_step_seconds (#161 — tab handoff to the Windows tray app).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 39
+    assert cfg.DEFAULTS["tray_poll_interval_seconds"] == 2.0
+    assert cfg.DEFAULTS["tray_heartbeat_fresh_polls"] == 5
+    assert cfg.DEFAULTS["tray_claim_timeout_seconds"] == 8.0
+    assert cfg.DEFAULTS["tray_result_timeout_seconds"] == 30.0
+    assert cfg.DEFAULTS["tray_wait_step_seconds"] == 0.1
+    # 0 polls is the tier's off switch; a 0s timeout is not a timeout.
+    assert cfg.BOUNDS["tray_heartbeat_fresh_polls"].zero_ok is True
+    assert cfg.BOUNDS["tray_claim_timeout_seconds"].zero_ok is False
     assert cfg.DEFAULTS["diagnose_scan_cap"] == 5000
     assert cfg.DEFAULTS["logs_default_lines"] == 200
     assert cfg.APPLY_RULES["logs_default_lines"] == "live"
