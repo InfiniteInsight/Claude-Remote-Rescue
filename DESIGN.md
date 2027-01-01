@@ -413,7 +413,7 @@ resolves the PATH as the systemd install does and records it in the state
 dir (`revive_task_path.json`); every revival reads it when no systemd unit
 has one. The task's command is unchanged, so a task from an older crr still
 runs, with the caller's PATH as before. Not run on real Windows: see
-`tray/OPERATOR-VERIFY.md`, section H.
+`tray/OPERATOR-VERIFY.md`, section K.
 
 ### Tab spawn adapter
 
