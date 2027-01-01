@@ -1154,9 +1154,11 @@ def test_page_offers_take_over_on_an_adopted_running_session():
     assert "if (run) { run(b); }" in page
 
 
-def test_page_version_is_82():
-    """v82: a "+ New session" header button and its folder picker, which
-    browses /api/dirs and posts the chosen folder to /api/new-session.
+def test_page_version_is_83():
+    """v83: the folder picker's trust warning explains that a git repository
+    needs its own trust, even inside a folder that is already trusted.
+    (v82: a "+ New session" header button and its folder picker, which
+    browses /api/dirs and posts the chosen folder to /api/new-session.)
     (v80: a "running elsewhere" badge, Take over on an adopted card, and a
     confirm on Reopen for those cards (#158, #159).)
     (v79: Discoverable and Adopt copy stop promising a second copy from
@@ -1265,7 +1267,7 @@ def test_page_version_is_82():
     (v47: the card reports whether the phone can reach this session, from
     Claude Code's own connection state (spec 2026-08-09, Phases 1-3)
     (v46 gave parked cards Kick/Close, #58)."""
-    assert web.PAGE_VERSION == 82
+    assert web.PAGE_VERSION == 83
 
 
 def test_tunnel_payload_v2_carries_override_fields_separately():
@@ -3223,3 +3225,5 @@ def test_folder_picker_warns_only_on_a_confirmed_untrusted_folder():
     # trusted is tri-state: null (unknown) must not draw the warning.
     script = _new_session_script(web.render_page())
     assert "nsState.trusted === false" in script
+    # A clone under a trusted folder warns too; the text says why.
+    assert "A git repository needs its own trust" in script

@@ -2762,7 +2762,7 @@ function nsTrustNote() {
   var show = nsState.trusted === false && typed === nsState.path;
   warn.hidden = !show;
   warn.textContent = show
-    ? "Claude Code has not been trusted in this folder. A new session here stops at its folder-trust prompt, which has to be answered on this machine (crr shows the tmux command) before you can use it from your phone."
+    ? "Claude Code has not been trusted in this folder. A git repository needs its own trust, even inside a folder you already trusted. A new session here stops at its folder-trust prompt, which has to be answered on this machine (crr shows the tmux command) before you can use it from your phone."
     : "";
 }
 

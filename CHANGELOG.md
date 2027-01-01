@@ -30,7 +30,11 @@ No tag or release has been cut yet. This section describes everything on
     `$CLAUDE_CONFIG_DIR/.claude.json`) read-only: the picker warns when the
     folder has no trust record, and a session started there is reported as
     started-with-a-warning, with the `tmux attach` command to answer the
-    prompt on the host.
+    prompt on the host. The reader follows Claude Code's documented keying:
+    inside a git repository the record that counts is the repository
+    root's, so a clone or `git init` under a trusted parent folder warns
+    (a trusted parent does not cover a nested repository), and a subfolder
+    of a trusted repository does not.
   - A session whose tmux pane is gone `new_session_settle_seconds` (1.0)
     after the start is reported as a failure and its journal entry is
     removed, so a missing `claude` on the service's PATH does not show up
@@ -39,7 +43,7 @@ No tag or release has been cut yet. This section describes everything on
     answers 404, `/api/new-session` 503). Config defaults v32 adds
     `new_session`, `new_session_dir_cap`, `new_session_suggest_cap` (8) and
     `new_session_settle_seconds`; all four apply on a dashboard restart.
-    Page v82.
+    Page v82, then v83 for the nested-repository wording of the warning.
   - Not verified against a real Claude Code session in this change: the
     end-to-end run used a stand-in `claude` script. What Claude Code does
     at the trust prompt under `--remote-control` is not documented, so the

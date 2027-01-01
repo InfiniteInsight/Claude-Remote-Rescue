@@ -116,10 +116,82 @@ def test_trusted_is_false_when_neither_the_folder_nor_a_parent_is_accepted(tmp_p
 
 
 def test_trusted_is_unknown_when_only_a_parent_is_accepted(tmp_path):
-    # Whether a parent's acceptance covers a subfolder is not documented, so
-    # crr claims neither answer.
+    # Claude Code's docs say a trusted parent covers a plain subfolder, but
+    # also that the dialog "appears again" when the subfolder carries its own
+    # allow rules. crr does not read those, so it claims neither answer.
     trust = _trust(tmp_path, {"projects": {"/home/u": {"hasTrustDialogAccepted": True}}})
     assert trust.trusted("/home/u/p/deep") is None
+
+
+def _accepted(*folders):
+    return {"projects": {str(f): {"hasTrustDialogAccepted": True} for f in folders}}
+
+
+def test_a_git_repository_under_a_trusted_parent_is_not_trusted(tmp_path):
+    # Claude Code's permissions docs: a parent's trust covers its subfolders
+    # "apart from a git repository nested inside it, such as a clone".
+    projects = tmp_path / "projects"
+    clone = projects / "clone"
+    (clone / ".git").mkdir(parents=True)
+    (projects / "plain").mkdir()
+    trust = _trust(tmp_path, _accepted(projects))
+    assert trust.trusted(str(clone)) is False
+    assert trust.trusted(str(projects / "plain")) is None  # unchanged
+
+
+def test_a_folder_inside_a_nested_repository_follows_that_repository(tmp_path):
+    projects = tmp_path / "projects"
+    deep = projects / "clone" / "src" / "pkg"
+    deep.mkdir(parents=True)
+    (projects / "clone" / ".git").mkdir()
+    assert _trust(tmp_path, _accepted(projects)).trusted(str(deep)) is False
+
+
+def test_a_git_file_marks_a_repository_too(tmp_path):
+    # A submodule or a linked worktree has a `.git` FILE, not a directory.
+    projects = tmp_path / "projects"
+    sub = projects / "repo" / "vendor" / "sub"
+    sub.mkdir(parents=True)
+    (projects / "repo" / ".git").mkdir()
+    (sub / ".git").write_text("gitdir: ../../.git/modules/sub\n")
+    trust = _trust(tmp_path, _accepted(projects / "repo"))
+    assert trust.trusted(str(sub)) is False
+
+
+def test_trust_in_a_repository_is_keyed_on_its_root(tmp_path):
+    # "In a repository, Claude Code keys the trust on the git repository
+    # root, so the trust covers the whole repository".
+    repo = tmp_path / "repo"
+    inner = repo / "src"
+    inner.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    trust = _trust(tmp_path, _accepted(repo))
+    assert trust.trusted(str(repo)) is True
+    assert trust.trusted(str(inner)) is True
+
+
+def test_a_record_for_a_folder_inside_an_untrusted_repository_is_unknown(tmp_path):
+    # The record names this folder, but the documented key is the repository
+    # root, which is not accepted: two readings, so crr claims neither.
+    repo = tmp_path / "repo"
+    inner = repo / "src"
+    inner.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    assert _trust(tmp_path, _accepted(inner)).trusted(str(inner)) is None
+
+
+def test_trust_is_unknown_when_a_git_marker_cannot_be_checked(tmp_path, monkeypatch):
+    projects = tmp_path / "projects"
+    (projects / "p").mkdir(parents=True)
+
+    def denied(_path):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(claude_trust.os, "lstat", denied)
+    # Even for a folder the record accepts by name: whether it sits inside a
+    # repository is part of the answer.
+    assert _trust(tmp_path, _accepted(projects)).trusted(str(projects / "p")) is None
+    assert _trust(tmp_path, {"projects": {}}).trusted(str(projects / "p")) is None
 
 
 def test_trusted_is_false_when_the_record_has_no_projects_at_all(tmp_path):

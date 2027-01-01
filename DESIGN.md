@@ -237,7 +237,10 @@ under the adopted placeholder and the watchdog re-keys it.
   refuse without starting anything (F16: "could not tell" is never read as
   "fine").
 - **Folder trust is read, never written.** The `FolderTrust` port answers
-  True / False / None from Claude Code's own record. False is shown as a
+  True / False / None from Claude Code's own record, keyed the way its
+  documentation describes: on the git repository root inside a repository,
+  on the folder itself outside one, and never inherited by a repository
+  from a trusted folder above it. False is shown as a
   warning in the picker and as a degraded success after the start; crr
   does not pre-accept the folder and does not type into the pane.
 - **A start is confirmed.** After `new_session_settle_seconds` crr asks

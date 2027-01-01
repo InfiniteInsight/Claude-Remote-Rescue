@@ -91,7 +91,9 @@ under that name. Two things to know:
   warns when the chosen folder has no trust record, and a session started
   there waits at that prompt until you answer it on the host
   (`tmux attach -t crr-<session id>`; the notice gives the exact command).
-  Folders you have already used with Claude Code are not affected.
+  Folders you have already used with Claude Code are not affected. A git
+  repository needs its own trust even inside a folder you trusted, so a
+  fresh clone under a trusted `~/projects` warns too.
 - **What it exposes.** Anyone who can use the dashboard can list the
   directory names the service user can read and start `claude` in any of
   them. Set `new_session = false` in `config.toml` to turn both endpoints

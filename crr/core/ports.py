@@ -432,11 +432,12 @@ class FolderTrust(Protocol):
     """
 
     def trusted(self, path: str) -> bool | None:
-        """True (Claude Code records the dialog as accepted for exactly this
-        path), False (its record is readable and neither this path nor any
-        parent is accepted), or None (unreadable, or only a parent is
-        accepted — whether that covers a subfolder is not documented).
-        Never raises."""
+        """True (Claude Code's record covers this folder: its git
+        repository root is accepted, or, outside a repository, the folder
+        itself), False (the record is readable and does not cover it — a
+        git repository is never covered by a trusted folder above it), or
+        None (crr cannot tell: the record is unreadable, or outside a
+        repository only a parent is accepted). Never raises."""
         ...
 
 
