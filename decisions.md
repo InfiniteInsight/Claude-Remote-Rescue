@@ -500,6 +500,39 @@ a phone, a panel on a desktop, with a Chat tab and a Terminal tab.
   phone width; the dialog does not trap keyboard focus (same as the
   page's other dialogs).
 
+## D23. The #100 gap, a golden baseline (#41), and two small items
+
+- **#100, the remaining gap:** with tmux not installed, crr can revive
+  nothing. It now says so: one line at each interactive shell start
+  ("N sessions from before the reboot are waiting", with the command that
+  lists them), and a `sessions awaiting revival` line in `crr doctor`.
+  - **What counts as waiting?** Every still-revivable archived session
+    from an earlier boot, not only the `superseded-on-register` kind the
+    issue names. They are equally stranded.
+  - **With tmux present and sessions waiting,** doctor reads `[ok]` with
+    the count, because the watchdog will revive them.
+  - With this I would close #100. Not verified across a real reboot.
+- **#41, golden baseline:** a fixed made-up journal (20 entries, 11
+  scenarios) and the exact `/api/sessions` payload it must produce. A
+  change to a threshold or a derived badge now fails a test until the
+  author regenerates the pin on purpose
+  (`python tests/test_golden_sessions.py --regenerate`). The worker
+  planted 17 logic changes and all 17 were caught.
+  - The baseline records one existing behaviour without judging it: a
+    crashed duplicate card reads `reachable` through its live sibling.
+    You may want that looked at.
+- **The "most sessions unknown" threshold is now a setting:**
+  `remote_control_unknown_warn_fraction`, default 0.5 (config v40). It
+  was a bare number in the code (D15).
+- **Version checks on stored files are strict now (your open question in
+  D14).** crr's Python accepted a holder file whose version was `true` or
+  `1.0`; the tray app rejected it. Python now refuses anything but the
+  integer, in four readers, and so does the generated PowerShell holder
+  launcher. The PowerShell change has not been run on Windows and takes
+  effect at the next boot-task install.
+- **Tray sample settings file refreshed** to the current 103 settings so
+  the tray tests exercise every one.
+
 ---
 
 ## Issues that look done (for the owner to close)
@@ -522,16 +555,13 @@ Will close when pull request #209 merges (`Closes #N` in its body):
 - **#191**, **#46** watchdog PATH and version stamps.
 - **#164** Take over progress, **#176** slow journal scans, **#42**
   polling constant.
+- **#100** (the tmux-less gap is now reported; see D23) and **#41**
+  golden baseline.
 
-Left open on purpose, for the owner to decide:
+Earlier notes, now settled:
 
-- **#100** post-reboot pid reuse. The fix (a revive pass at shell start)
-  is on `main`, and this branch adds an end-to-end test that fails without
-  it. One gap remains: with tmux not installed nothing revives, and the
-  superseded session is visible only in `crr archive --list` and the
-  Discoverable panel. Close it, or keep it open for that gap.
-- **#176** slow diagnostics on a large journal. The test no longer reads
-  the host journal, and the four `journalctl` queries now run side by
-  side, so the wait is one timeout instead of four. Not done: bounding
-  the two full-boot scans with a time window, which needs a new config
-  key.
+- **#100** was left open for its tmux-less gap. That gap is now reported
+  to the user (D23), so it is in the list above.
+- **#176** was left open for the time window on the two full-boot scans.
+  That landed with `diagnose_window_minutes` (D19), so it is in the list
+  above.
