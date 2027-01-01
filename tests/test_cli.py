@@ -11148,9 +11148,11 @@ def test_login_is_not_on_when_the_signing_secret_is_not_hex(tmp_path):
 def test_web_mkdir_creates_one_real_folder_and_the_listing_then_shows_it(tmp_path, monkeypatch):
     captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
     parent = str(home / "projects")
-    ok, message, degraded = captured["mkdir_provider"](parent, "fresh idea")
-    assert ok and not degraded, message
+    ok, message, path = captured["mkdir_provider"](parent + "/", "fresh idea")
+    assert ok, message
     assert (home / "projects" / "fresh idea").is_dir()
+    # The reply names the folder, so the picker can go straight into it.
+    assert path == f"{parent}/fresh idea"
     assert message == f"created {parent}/fresh idea"
     names = [e["name"] for e in captured["dirs_provider"](parent, False)["entries"]]
     assert names == ["crr", "fresh idea"]
@@ -11162,8 +11164,8 @@ def test_web_mkdir_creates_one_real_folder_and_the_listing_then_shows_it(tmp_pat
 def test_web_mkdir_refuses_a_name_that_is_not_one_plain_component(tmp_path, monkeypatch, name):
     captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
     before = sorted(p.name for p in tmp_path.rglob("*"))
-    ok, message, _degraded = captured["mkdir_provider"](str(home / "projects"), name)
-    assert not ok and "folder name" in message
+    ok, message, path = captured["mkdir_provider"](str(home / "projects"), name)
+    assert not ok and path is None and "folder name" in message
     assert sorted(p.name for p in tmp_path.rglob("*")) == before
 
 
@@ -11172,8 +11174,8 @@ def test_web_mkdir_refuses_a_parent_that_is_not_an_existing_directory(tmp_path, 
     captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
     (home / "file.txt").write_text("x")
     for parent in (str(home / "nope"), str(home / "file.txt"), "relative", "~"):
-        ok, _message, _degraded = captured["mkdir_provider"](parent, "x")
-        assert not ok
+        ok, _message, path = captured["mkdir_provider"](parent, "x")
+        assert not ok and path is None
     assert not (home / "nope").exists()          # no parents were made
 
 
@@ -11181,8 +11183,8 @@ def test_web_mkdir_refuses_a_parent_that_is_not_an_existing_directory(tmp_path, 
 def test_web_mkdir_never_overwrites(tmp_path, monkeypatch):
     captured, _fake, home, _sd, _sleeps = _new_session_web(monkeypatch, tmp_path)
     (home / "projects" / "crr" / "keep.txt").write_text("keep")
-    ok, message, _degraded = captured["mkdir_provider"](str(home / "projects"), "crr")
-    assert not ok and "already exists" in message
+    ok, message, path = captured["mkdir_provider"](str(home / "projects"), "crr")
+    assert not ok and path is None and "already exists" in message
     assert (home / "projects" / "crr" / "keep.txt").read_text() == "keep"
 
 

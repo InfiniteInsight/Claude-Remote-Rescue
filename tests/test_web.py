@@ -3266,28 +3266,29 @@ def _mkdir_post(body, provider=None, ctype="application/json", **kw):
                    mkdir_provider=provider, **kw)
 
 
-def test_mkdir_post_passes_parent_and_name_and_answers_with_the_action_envelope():
+def test_mkdir_post_passes_parent_and_name_and_answers_with_the_folder_it_made():
     seen = []
 
     def provider(parent, name):
         seen.append((parent, name))
-        return True, "created /home/u/new", False
+        return True, "created /home/u/new", "/home/u/new"
 
     r = _mkdir_post({"parent": "/home/u", "name": "new"}, provider)
     assert r.status == 200
     assert seen == [("/home/u", "new")]
     body = json.loads(r.body)
-    contracts.validate_action_result(body)
-    assert body["ok"] is True and body["message"] == "created /home/u/new"
+    contracts.validate_folder_result(body)
+    assert body == {"contract": contracts.FOLDER_RESULT_CONTRACT_VERSION, "ok": True,
+                    "message": "created /home/u/new", "path": "/home/u/new"}
 
 
 def test_mkdir_post_reports_a_refusal_as_409():
     r = _mkdir_post({"parent": "/home/u", "name": ".."},
-                    lambda parent, name: (False, "new folder: folder name cannot be ..", False))
+                    lambda parent, name: (False, "new folder: folder name cannot be ..", None))
     assert r.status == 409
     body = json.loads(r.body)
-    contracts.validate_action_result(body)
-    assert body["ok"] is False
+    contracts.validate_folder_result(body)
+    assert body["ok"] is False and body["path"] is None
 
 
 @pytest.mark.parametrize("body", [
@@ -3307,7 +3308,7 @@ def test_mkdir_post_reports_a_refusal_as_409():
 ])
 def test_mkdir_post_rejects_a_bad_body_before_the_provider_runs(body):
     called = []
-    r = _mkdir_post(body, lambda parent, name: called.append(name) or (True, "x", False))
+    r = _mkdir_post(body, lambda parent, name: called.append(name) or (True, "x", "/home/u/x"))
     assert r.status == 400
     assert called == []
 
@@ -3328,7 +3329,7 @@ def test_mkdir_post_without_a_provider_is_503():
 
 def test_mkdir_post_is_behind_the_host_allowlist_and_the_login_gate():
     called = []
-    provider = lambda parent, name: called.append(name) or (True, "x", False)  # noqa: E731
+    provider = lambda parent, name: called.append(name) or (True, "x", "/home/u/x")  # noqa: E731
     body = {"parent": "/home/u", "name": "x"}
     assert _mkdir_post(body, provider, host="evil.com").status == 403
     assert _mkdir_post(body, provider, auth_enabled=True,
@@ -3339,7 +3340,7 @@ def test_mkdir_post_is_behind_the_host_allowlist_and_the_login_gate():
 
 def test_mkdir_is_not_a_get():
     assert _handle("GET", "/api/mkdir",
-                   mkdir_provider=lambda parent, name: (True, "x", False)).status == 404
+                   mkdir_provider=lambda parent, name: (True, "x", "/home/u/x")).status == 404
 
 
 # --- POST /api/pins (pin / unpin a folder) -----------------------------------

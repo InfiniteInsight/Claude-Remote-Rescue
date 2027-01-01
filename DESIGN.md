@@ -281,7 +281,9 @@ under the adopted placeholder and the watchdog re-keys it.
   unchanged or refused), and calls the `DirectoryMaker` port, whose adapter
   is a single `os.mkdir`: no parents, and a failure if anything is already
   there. The write side is its own port and adapter so `dir_browser` stays
-  a read.
+  a read. The reply is the folder result (`validate_folder_result`): it
+  carries the new folder's `path`, which is null exactly when `ok` is
+  false.
 
 Deliberately absent: starting `claude` with permission-skipping flags,
 cloning a repository, and opening a terminal tab (the

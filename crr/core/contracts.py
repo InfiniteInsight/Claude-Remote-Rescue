@@ -140,6 +140,13 @@ SETTINGS_CONTRACT_VERSION = 1
 # which is how #49 widened them from {ok, message} to {ok, message, degraded}
 # with no version to bump and no validator to update.
 ACTION_CONTRACT_VERSION = 1
+# v1: what a picker endpoint that MAKES a folder returns (`POST /api/mkdir`,
+# `POST /api/clone`): `{contract, ok, message, path}`. `path` is the folder
+# this request created, so the picker can go straight into it without
+# working the path out itself (a clone's default name comes from its URL);
+# it is null exactly when `ok` is false. Not the action envelope: that has
+# no `path`, and its `degraded` has no meaning here.
+FOLDER_RESULT_CONTRACT_VERSION = 1
 # The launcher's machines panel (#N — Launcher/Machines Panel). Lists the
 # tailnet peers running crr, each row's reachability, and which one is this
 # machine. Brand new: no prior unversioned shape to backfill.
@@ -816,6 +823,7 @@ EXCLUSIONS_PAYLOAD_KEYS = (
 )
 SETTINGS_PAYLOAD_KEYS = ("contract", "autokick", "resolved", "config_default", "degraded")
 ACTION_RESULT_KEYS = ("contract", "ok", "message", "degraded")
+FOLDER_RESULT_KEYS = ("contract", "ok", "message", "path")
 MACHINE_ROW_KEYS = ("name", "url", "online", "is_self", "os")
 MACHINES_PAYLOAD_KEYS = ("contract", "machines")
 DIRS_PAYLOAD_KEYS = (
@@ -977,6 +985,23 @@ def validate_action_result(payload: Any) -> None:
     for field in ("ok", "degraded"):
         _require_type(payload[field], bool, f"action result '{field}'")
     _require_type(payload["message"], str, "action result 'message'")
+
+
+def validate_folder_result(payload: Any) -> None:
+    """The result of /api/mkdir and /api/clone. `path` and `ok` cannot
+    disagree: a success names the folder it made, and a refusal names
+    none, so a client can never walk into a folder that was not created."""
+    payload = _require_mapping(payload, "folder result")
+    _require_exact_keys(payload, FOLDER_RESULT_KEYS, "folder result")
+    _require_contract(payload, FOLDER_RESULT_CONTRACT_VERSION, "folder result")
+    _require_type(payload["ok"], bool, "folder result 'ok'")
+    _require_type(payload["message"], str, "folder result 'message'")
+    if payload["ok"]:
+        _require_type(payload["path"], str, "folder result 'path'")
+        if not payload["path"].startswith("/"):
+            raise ContractError("folder result 'path' must be an absolute path")
+    elif payload["path"] is not None:
+        raise ContractError("folder result 'path' must be null when 'ok' is false")
 
 
 def validate_settings_payload(payload: Any) -> None:

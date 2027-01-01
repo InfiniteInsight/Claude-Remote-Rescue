@@ -5086,7 +5086,7 @@ def make_web_handler(
     tunnel_action_provider: Callable[[str], dict] | None = None,
     dirs_provider: Callable[[str, bool], dict] | None = None,
     new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
-    mkdir_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
+    mkdir_provider: Callable[[str, str], tuple[bool, str, str | None]] | None = None,
     pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
@@ -6180,13 +6180,13 @@ def _cmd_web(args: argparse.Namespace) -> int:
                                  prompt=prompt)
         return res.ok, res.message, res.degraded
 
-    def mkdir_provider(parent: str, name: str) -> tuple[bool, str, bool]:
+    def mkdir_provider(parent: str, name: str) -> tuple[bool, str, str | None]:
         # The picker's "New folder": exactly one directory, inside a folder
         # that exists, never over anything (new_session.make_folder).
         res = new_session.make_folder(
             dir_browser.OsDirectoryBrowser(), dir_maker.OsDirectoryMaker(),
             parent=parent, name=name)
-        return res.ok, res.message, False
+        return res.ok, res.message, res.path
 
     # One writer at a time: pin and unpin each read the list and write it
     # back. Only this process writes the file, so a thread lock is enough.

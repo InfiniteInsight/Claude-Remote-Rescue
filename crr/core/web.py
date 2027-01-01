@@ -277,6 +277,18 @@ def _json(status: int, obj: Any) -> Response:
     return _resp(status, "application/json", json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
 
+def _folder_result(ok: bool, message: str, path: str | None) -> dict:
+    """The stamped reply of the endpoints that make a folder (/api/mkdir,
+    /api/clone). A refusal never names a folder, whatever the provider
+    handed back."""
+    return {
+        "contract": contracts.FOLDER_RESULT_CONTRACT_VERSION,
+        "ok": bool(ok),
+        "message": str(message),
+        "path": path if ok else None,
+    }
+
+
 def _action_result(ok: bool, message: str, degraded: bool) -> dict:
     """The stamped envelope both action endpoints return (#55).
 
@@ -319,7 +331,7 @@ def handle_request(
     tunnel_action_provider: Callable[[str], dict[str, Any]] | None = None,
     dirs_provider: Callable[[str, bool], dict[str, Any]] | None = None,
     new_session_provider: Callable[[str, str | None], tuple[bool, str, bool]] | None = None,
-    mkdir_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
+    mkdir_provider: Callable[[str, str], tuple[bool, str, str | None]] | None = None,
     pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
@@ -767,8 +779,9 @@ def handle_request(
             # {"parent": "<path>", "name": "<name>"}: there is no switch for
             # creating missing parents, choosing a mode or replacing what is
             # there. The provider owns the path and name rules
-            # (new_session.make_folder) and reports a refusal as ok=False
-            # (409) in the action envelope.
+            # (new_session.make_folder) and returns (ok, message, path); a
+            # refusal is ok=False (409). The reply is the folder result,
+            # which names the folder that was made.
             ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
                 return _plain(415, "content-type must be application/json")
@@ -781,8 +794,8 @@ def handle_request(
                 return _plain(400, 'expected {"parent": "<absolute path>", "name": "<folder name>"}')
             if mkdir_provider is None:
                 return _plain(503, "new sessions unavailable")
-            ok, message, degraded = mkdir_provider(data["parent"], data["name"])
-            return _json(200 if ok else 409, _action_result(ok, message, degraded))
+            ok, message, made = mkdir_provider(data["parent"], data["name"])
+            return _json(200 if ok else 409, _folder_result(ok, message, made))
 
         if path == "/api/pins":
             # Pin or unpin a folder for the picker (crr.core.pins). Same

@@ -330,6 +330,45 @@ def test_dirs_payload_rejects_a_wrong_shape(over):
         contracts.validate_dirs_payload(_dirs_payload(**over))
 
 
+# --- the folder result (/api/mkdir, /api/clone) ----------------------------
+
+def _folder_result(**over):
+    base = {"contract": contracts.FOLDER_RESULT_CONTRACT_VERSION, "ok": True,
+            "message": "created /home/u/new", "path": "/home/u/new"}
+    base.update(over)
+    return base
+
+
+def test_folder_result_roundtrips():
+    assert contracts.FOLDER_RESULT_CONTRACT_VERSION == 1
+    contracts.validate_folder_result(_folder_result())
+    contracts.validate_folder_result(_folder_result(ok=False, message="no", path=None))
+
+
+@pytest.mark.parametrize("over", [
+    {"contract": 2},
+    {"ok": "yes"},
+    {"message": None},
+    {"path": 5},
+    {"path": None},                               # ok without the folder it made
+    {"ok": False, "path": "/home/u/new"},         # a refusal that names a folder
+    {"path": ""},
+    {"path": "relative"},
+])
+def test_folder_result_rejects_a_wrong_shape(over):
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_folder_result(_folder_result(**over))
+
+
+def test_folder_result_rejects_a_missing_or_extra_key():
+    short = _folder_result()
+    del short["path"]
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_folder_result(short)
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_folder_result({**_folder_result(), "degraded": False})
+
+
 def test_dirs_payload_rejects_a_missing_or_extra_key():
     short = _dirs_payload()
     del short["truncated"]

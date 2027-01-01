@@ -244,8 +244,9 @@ No tag or release has been cut yet. This section describes everything on
     `claude "query"` form.
 - **Create a folder from the New session endpoints.** `POST /api/mkdir`
   with `{"parent": "<absolute path>", "name": "<folder name>"}` makes one
-  new directory inside a folder that exists, and answers with the action
-  envelope. The page has no control for it yet.
+  new directory inside a folder that exists, and answers `{contract, ok,
+  message, path}` (folder result v1), where `path` is the folder it made.
+  The page has no control for it yet.
   - Exactly one directory: missing parents are never created, and anything
     already at that path (a folder, a file, a symlink) is a refusal.
   - The name must be a single component: no `/`, no NUL, not `.` or `..`,
