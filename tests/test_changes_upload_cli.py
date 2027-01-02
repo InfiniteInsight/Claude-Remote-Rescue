@@ -31,10 +31,17 @@ from crr.core import config as cfg
 from crr.core import contracts, upload, web
 from crr.core.journal import JournalStore, new_entry
 
-from test_session_cli import _NAME, _PASS, _PID, FakePaneTmux, Web  # tests/ is on sys.path
+from test_session_cli import _PASS, _PID, FakePaneTmux, Web  # tests/ is on sys.path
 
 _OCTET = {"Content-Type": "application/octet-stream"}
-_needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+# The "what changed" view is POSIX-only by design: crr.core.changes takes only
+# a folder that starts with "/", and the git reader stops git by its process
+# group. On native Windows (not a supported host; WSL is) a journaled folder
+# is "C:\\...", which the view reports as unknown, so these have nothing to
+# read there. tests/test_changes_git.py carries the same platform mark.
+_needs_git = pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("git") is None,
+    reason="needs git on a POSIX host")
 _posix = pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory handles")
 
 
