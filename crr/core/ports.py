@@ -677,6 +677,30 @@ class GitCloner(Protocol):
         ...
 
 
+class NotifyResult(NamedTuple):
+    """What one ``Notifier.post`` did. ``kind`` is ``"sent"`` when ``ok``,
+    else the reason as one word that is safe to log: ``"refused"`` (an
+    address crr does not post to; nothing was sent), ``"timeout"``,
+    ``"unreachable"`` (no connection), ``"tls"`` (the certificate was not
+    accepted), ``"redirect"`` (the server answered with a redirect, which is
+    never followed), ``"http-<status>"`` or ``"failed"``. Never the address,
+    a header or anything the server said."""
+
+    ok: bool
+    kind: str
+
+
+class Notifier(Protocol):
+    """Sends one phone notification: a single HTTP ``POST`` of ``body`` with
+    ``headers`` to ``url`` (built by ``crr.core.notify``). Implementations
+    never raise, never follow a redirect (it would carry the token to
+    another host), never retry, and give up after ``timeout`` seconds."""
+
+    def post(self, url: str, body: bytes, headers: Mapping[str, str], *,
+             timeout: float) -> NotifyResult:
+        ...
+
+
 class FolderTrust(Protocol):
     """Has Claude Code's folder-trust dialog been accepted for a directory?
 

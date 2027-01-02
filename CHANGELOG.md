@@ -620,6 +620,57 @@ No tag or release has been cut yet. This section describes everything on
     with the watchdog pass called under a controlled clock. Not tried
     against a real Claude Code, under a real systemd or launchd timer, or
     across a real sleep.
+- **"Needs you": crr knows when a session is waiting on you** (opt-in,
+  backend; the dashboard page's badge comes separately).
+  - `crr hooks --install` now also adds an entry on Claude Code's
+    `Notification` hook (async, 30-second timeout, no matcher), beside the
+    SessionEnd one. On a machine that already has the SessionEnd entry it
+    adds only the missing one; `crr hooks --uninstall` removes both;
+    `crr hooks` and `crr doctor` report each separately. Both entries are
+    printed before one write, and a settings file crr cannot follow at
+    either place is refused whole. crr never installs a `PermissionRequest`
+    hook and never decides a permission.
+  - `crr hook notification` (what the entry runs) records a wait in
+    `attention/<session id>.json` for a permission prompt left unanswered, a
+    question, or a finished turn with nothing typed since; every other
+    notification is ignored. It prints nothing, always exits 0, and logs one
+    line per notification to `notification_hook.log` (never the message).
+  - Sessions contract v24: each card has `attention` (`null`, or `kind` =
+    `permission` / `question` / `idle`, `message`, `since`), and the payload
+    has `attention_hook_installed` (`true`, `false`, or `null` when the
+    settings file could not be read). `crr status` marks a waiting session
+    `[needs you: <kind>]`.
+  - The mark clears when the transcript is written to more than
+    `attention_clear_margin_seconds` (2) after the record, when the session
+    stops running or is revived, or after `attention_max_age_hours` (24).
+    The watchdog pass deletes stale records; `crr gc` does too.
+  - **Phone notifications**: `crr notify set URL [--token-stdin]
+    [--include-details] [--click-url URL]`, `crr notify status`, `crr notify
+    test`, `crr notify off`. One POST per wait to an ntfy-compatible topic
+    URL. Off until set. By default it carries one fixed line and nothing
+    about the project; `--include-details` adds the folder name and Claude
+    Code's message. https only (or a server on this machine), redirects not
+    followed, one attempt, at most one per session and kind per
+    `notify_min_interval_seconds` (60). The URL and token live in a private
+    file in the state directory: not in `config.toml`, not reachable from
+    the dashboard, never printed. `crr doctor` has a line for it.
+  - **Answering a numbered prompt**: pane contract v2 adds `choices` and
+    `choices_digest` to `GET /api/pane`, and `POST /api/pane-input` accepts
+    `{"choice": {"send", "digest"}}` in place of text or a key. crr reads
+    the terminal again and types the one digit only if the same prompt is
+    still showing; otherwise "the prompt changed; look again". Same login
+    and gates as any typing.
+  - Config defaults v43 adds `attention_clear_margin_seconds` (2),
+    `attention_max_age_hours` (24), `attention_hook_check_seconds` (30),
+    `attention_log_max_bytes` (65536; 0 = no log), `notify_timeout_seconds`
+    (5), `notify_min_interval_seconds` (60) and `notify_permission`,
+    `notify_question`, `notify_idle` (all on).
+  - Built from Claude Code's hooks documentation and not yet run against a
+    real Claude Code: when the notification fires, whether answering always
+    writes the transcript promptly, whether `async` is honoured, and that a
+    digit alone selects an option are unconfirmed. Verified against real
+    tmux with a stand-in program in place of `claude` and stand-in HTTP
+    servers on 127.0.0.1; never sent to a real notification service.
 
 ### Changed
 
@@ -657,6 +708,10 @@ No tag or release has been cut yet. This section describes everything on
   key.** `crr config --effective --json` reports each numeric key's `range`
   (`min`, `max`, `zero_ok`; `null` for other keys), which makes it config
   contract v2.
+- `crr hooks --install` writes two entries where it wrote one (see "Needs
+  you" above). If you installed the SessionEnd hook earlier, run
+  `crr hooks --install` again to get the Notification entry; nothing adds it
+  for you. `crr hooks --uninstall` removes both.
 
 ### Fixed
 

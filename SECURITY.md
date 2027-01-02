@@ -461,6 +461,24 @@ allowed typing, and shows the server's reason otherwise; that is for
 clarity, not protection. The checks that protect a session are the
 server's, above, and they run on every request whatever the page shows.
 
+**Answering a numbered prompt.** `GET /api/pane` also reports the numbered
+options of a prompt at the bottom of the terminal, when there is one
+(`choices`), with a digest of the prompt they belong to. `POST
+/api/pane-input` accepts `{"choice": {"send": "<digit>", "digest": "..."}}`
+in place of text or a key, never beside them. It is the same endpoint with
+the same gates: the login, the pid-only target, the session-id check, the
+log line. It adds one check and removes none: crr captures the terminal
+again at the moment of the request, recomputes the options and the digest
+(which covers the lines above the options, so the same "Yes / No" under a
+different command is a different prompt), and types only if the digest is
+unchanged and the digit is one of the options now on screen. Otherwise
+nothing is typed and the answer is "the prompt changed; look again". What
+is typed is the single digit, with no Enter. crr does not know what an
+option means and does not choose one: a choice is a keystroke you sent,
+like any other. The options are found by reading screen text, so treat
+them as a convenience; a prompt crr does not recognise simply has no
+buttons, and the terminal view still works.
+
 To turn it off: `session_input = false` removes typing and keeps the two
 reads; `session_view = false` removes all three endpoints (the reads then
 answer `404` and the input `503`). Both apply on a dashboard restart.
@@ -516,20 +534,118 @@ adopted back. The hook cannot start, resume or type into anything.
 
 To turn it off: `crr hooks --uninstall`.
 
+## The Notification hook and the phone notification (opt-in)
+
+`crr hooks --install` adds a second entry to the same file, by the same
+rules as the one above (printed first, only crr's own entry changed, atomic
+write, backup, refusal of anything it does not understand; both entries are
+decided before one write, and a file crr cannot follow at either place is
+refused whole). `--uninstall` removes both.
+
+What the entry is: a `Notification` command hook with no matcher,
+`"async": true` and a 30-second `timeout`, so Claude Code runs
+`<absolute path to crr> hook notification --installed-by=crr-hooks/1` when it
+raises a notification, without waiting for it.
+
+**crr never installs a `PermissionRequest` hook, and the Notification hook
+cannot decide anything.** `crr.core.claude_hooks` can build an entry for
+exactly two events and raises for any other. The command prints nothing on
+stdout and exits 0 on any input, which for a Notification hook means "no
+effect"; it has no way to allow, deny or answer a prompt.
+
+What the hook command does with its input: it reads one JSON object on
+stdin (at most 1 MiB), requires `hook_event_name` to be `Notification` and a
+session id that is a UUID, and, for a notification type that means the
+session is waiting, writes one small file, `attention/<session id>.json`
+(mode 0600), in crr's state directory. The session id is the file name, so
+nothing else in the input can choose a path. The message Claude Code sent is
+kept as one printable line of at most 300 characters: control characters,
+escape sequences and bidirectional overrides are dropped before it is
+stored, and the dashboard contract refuses anything else. Every other
+notification, and anything malformed, writes nothing but a line in
+`notification_hook.log` (capped at `attention_log_max_bytes`), which names
+the type, the kind and the session id and never the message or the folder.
+The hook takes no lock and starts no process. The watchdog deletes records
+that have stopped counting; the hook only ever writes one.
+
+What that adds to the boundary: a process running as you can forge a hook
+input, which can mark one of your sessions as waiting (with a short message
+of its choosing, shown as plain text) and, if you turned notifications on,
+send you one notification per session and kind per
+`notify_min_interval_seconds`. It cannot start, resume, answer or type into
+anything.
+
+**The one request crr sends off the machine on its own.** Only after you run
+`crr notify set URL` on the host, the hook command sends one HTTP `POST` to
+that URL for each recorded wait. Exactly what it carries:
+
+- the body: one fixed sentence for the kind of wait ("A Claude session is
+  waiting for a permission answer", "... for an answer to a question",
+  "... has finished and is waiting for you");
+- the headers `Title` (fixed), `Priority` and `Tags` (fixed per kind),
+  `Content-Type` and `User-Agent: crr`;
+- `Authorization: Bearer <token>` if you gave a token, and `Click: <url>` if
+  you gave a click URL.
+
+Nothing else: no folder, no session id, no host name, no conversation text.
+With `--include-details`, and only then, the body gains a second line with
+the base name of the session's folder and Claude Code's own one-line
+message (for example which tool it wants to use). That is a privacy
+decision you make per server: the operator of the server, and anyone who
+knows the topic on a public one, can read it.
+
+How the request is constrained:
+
+- **The destination is set only by `crr notify set`, on the host.** It is
+  stored in `notify.json` in the state directory (mode 0600), not in
+  `config.toml`, and no dashboard endpoint reads or writes it: a web route
+  that sets an outbound URL would let anyone who reaches the dashboard point
+  this machine at an address of their choosing (request forgery), with your
+  token attached. The token is read from stdin, never from the command
+  line.
+- **https only**, except `http://` to a loopback address (a server on this
+  machine). A URL with a user name or password, a query or a fragment is
+  refused. The address is checked when it is set, when it is read back, and
+  again by the code that opens the connection.
+- **Redirects are not followed.** A 3xx answer is a failure; the token is
+  never sent to a host you did not name.
+- **One attempt, bounded.** It gives up after `notify_timeout_seconds` for
+  the whole request, is never retried, and is held to one per session and
+  kind per `notify_min_interval_seconds` (the attempt is recorded before it
+  is made, so a dead server is not hammered). A failure is logged as one
+  word (`timeout`, `unreachable`, `tls`, `redirect`, `http-403`...) and the
+  session's card is unaffected.
+- **The topic and the token are never printed or logged.** `crr notify
+  status`, `crr doctor` and the hook's log name at most the host.
+- A loopback URL is never sent through a proxy. For any other host the
+  environment's proxy settings apply, as for any program; TLS certificates
+  are verified by Python's defaults.
+
+To turn it off: `crr notify off` (removes the address and the token), and
+`crr hooks --uninstall` for the hook itself.
+
 ## What crr does *not* do
 
 - It does not write any file outside its own state directory and the
   service definitions you install, with one exception you have to ask for:
-  the `SessionEnd` hook entry above.
+  the two hook entries above.
+- It does not install a `PermissionRequest` hook, and does not allow, deny
+  or answer a Claude Code prompt on its own. A prompt is answered only by a
+  key someone typed, at the terminal or through the logged-in dashboard.
 
 - It does not open any inbound port beyond the loopback dashboard.
 - It does not phone home, and has **zero runtime dependencies** (stdlib-only
   server, dependency-free shell shims) — the supply-chain surface is the
-  Python standard library.
-- It does not send your conversation content to any third party. It does
-  serve it to whoever can use your own dashboard: the last-prompt line on
-  each card, and (unless `session_view = false`) a session's conversation
-  and terminal text, as described above.
+  Python standard library. The only request it sends to another machine on
+  its own is the phone notification above, to the one URL you set, and only
+  after you set it.
+- It does not send your conversation content to any third party, with one
+  exception you have to ask for: `crr notify set --include-details` adds
+  the folder name and Claude Code's one-line notification message to each
+  notification. It does serve conversation content to whoever can use your
+  own dashboard: the last-prompt line on each card, the "needs you" message,
+  and (unless `session_view = false`) a session's conversation and terminal
+  text, as described above.
 
 ## Reporting a vulnerability
 

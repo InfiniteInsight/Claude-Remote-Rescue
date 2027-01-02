@@ -414,6 +414,9 @@ def handle_request(
     pane_input_provider: (
         Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
     ) = None,
+    pane_choice_provider: (
+        Callable[[int, str, str, str | None], tuple[bool, str]] | None
+    ) = None,
     chat_provider: Callable[[int, str | None, str | None], dict[str, Any]] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
@@ -1072,12 +1075,42 @@ def handle_request(
             # looked up in pane.KEYS (the provider sends the mapped tmux
             # key, never this string). "sid" is a check, never a target: the
             # conversation the page believes it is typing into.
-            if not isinstance(data, dict) or not set(data) <= {"pid", "text", "key", "sid"}:
+            #
+            # Or, INSTEAD of "text"/"key", a "choice": {"send": "<digit>",
+            # "digest": "<hex>"}: one of the numbered options /api/pane
+            # offered, with that payload's `choices_digest`. Never both: a
+            # choice is answered by its digit alone.
+            if not isinstance(data, dict) \
+                    or not set(data) <= {"pid", "text", "key", "sid", "choice"}:
                 return _plain(400, 'expected {"pid": N, "text": "..."} and/or "key", '
+                                   'or {"pid": N, "choice": {"send", "digest"}}, '
                                    'optionally "sid"')
             pid = data.get("pid")
             if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
                 return _plain(400, "pid must be a positive integer")
+            if "choice" in data:
+                if "text" in data or "key" in data:
+                    return _plain(400, '"choice" cannot be combined with "text" or "key"')
+                choice = data["choice"]
+                if not isinstance(choice, dict) or set(choice) != {"send", "digest"}:
+                    return _plain(400, 'expected "choice": {"send": "<digit>", '
+                                       '"digest": "<from /api/pane>"}')
+                send, digest = choice["send"], choice["digest"]
+                if not isinstance(send, str) or send not in contracts.PANE_CHOICE_SENDS:
+                    return _plain(400, "a choice sends one digit from 1 to 9")
+                if not contracts.valid_choices_digest(digest):
+                    return _plain(400, "invalid choice digest")
+                sid = data.get("sid")
+                if "sid" in data and not contracts.valid_session_id(sid):
+                    return _plain(400, "invalid sid")
+                if pane_choice_provider is None:
+                    return _plain(503, "session input unavailable")
+                # The provider captures the pane again NOW and types the
+                # digit only if it still shows the prompt this digest names
+                # (pane.send_choice): a tap must never land on a different
+                # question than the one the person read.
+                ok, message = pane_choice_provider(pid, send, digest, sid)
+                return _json(200 if ok else 409, _action_result(ok, message, False))
             if "text" not in data and "key" not in data:
                 return _plain(400, 'expected "text", "key", or both')
             text = key = sid = None

@@ -52,7 +52,7 @@ import pytest  # noqa: E402
 
 from crr import cli  # noqa: E402
 from crr.adapters import session_state  # noqa: E402
-from crr.core import auth, contracts, power, status  # noqa: E402
+from crr.core import attention, auth, contracts, power, status  # noqa: E402
 from crr.core import config as cfg  # noqa: E402
 from crr.core.journal import JournalStore  # noqa: E402
 
@@ -66,6 +66,12 @@ REGENERATE = "python tests/test_golden_sessions.py --regenerate"
 GOLDEN_PINS: dict[int, tuple[str, str]] = {
     1: ("805e76fdc7f6a197d853cd0bcb0f40731b2d3f90daa39196834b43d959781d3b",
         "first baseline (#41): sessions contract v22, config defaults v40"),
+    2: ("cd53bce71244a925585a6c224c80ca00ef02be2033edf7e77fe106eea0912186",
+        "sessions contract v24 (needs you): every card gains `attention` and the payload "
+        "gains `attention_hook_installed`; the fixture gains `probes.attention` (records at "
+        "and one step past attention_clear_margin_seconds and attention_max_age_hours) and "
+        "two scenarios for the hook-installed fact being false and unknown. No existing "
+        "value moved other than `contract`"),
 }
 
 
@@ -164,6 +170,7 @@ def build_payload(fixture: dict[str, Any], scenario: str, workdir: Path,
         report, cli._nothing_held_reason(report, withheld), cli._NO_REASON)
 
     settings = probes["settings"]
+    waits = probes["attention"]
     payload = status.assemble_sessions(
         entries, boot, table,
         tail_facts=tail_facts,
@@ -187,6 +194,14 @@ def build_payload(fixture: dict[str, Any], scenario: str, workdir: Path,
         auth_source=login.source,
         auth_reauth_state=probes["reauth"]["state"],
         keep_awake=keep_awake,
+        attention_records={
+            sid: attention.Record(sid, rec["kind"], rec["message"], float(rec["at"]))
+            for sid, rec in waits["records"].items()},
+        attention_transcript_mtimes=waits["transcript_mtimes"],
+        attention_now=float(now),
+        attention_clear_margin_seconds=config.get("attention_clear_margin_seconds"),
+        attention_max_age_hours=config.get("attention_max_age_hours"),
+        attention_hook_installed=waits["hook_installed"],
     )
     contracts.validate_sessions_payload(payload)
     return payload
@@ -362,6 +377,15 @@ def test_a_changed_autokick_default_is_caught():
     assert _moved_fields(cfg.Config({"remote_control_autokick": not default})) == {"autokick"}
 
 
+@pytest.mark.parametrize("key", ["attention_clear_margin_seconds", "attention_max_age_hours"])
+@pytest.mark.parametrize("step", [-1, 1])
+def test_a_moved_needs_you_prior_is_caught(key, step):
+    # One card sits exactly AT each threshold and one a single step past it,
+    # so a move in either direction changes what a card says.
+    moved = _moved_fields(cfg.Config({key: cfg.DEFAULTS[key] + step}))
+    assert moved == {"attention"}, _NOTHING_AT_THRESHOLD.format(what=key)
+
+
 def test_the_difference_report_names_the_scenario_the_card_and_the_field():
     expected = load_expected()
     got = json.loads(json.dumps(expected))
@@ -409,7 +433,14 @@ def test_every_card_state_and_badge_value_is_in_the_baseline():
     assert "" in seen("model") and len(seen("model")) > 1
     assert 0 in seen("revive_strikes") and max(seen("revive_strikes")) > 0
 
+    waiting = [card["attention"] for card in cards if card["attention"] is not None]
+    assert {wait["kind"] for wait in waiting} == set(contracts.ATTENTION_KINDS)
+    assert {card["state"] for card in cards if card["attention"]} == {"live", "parked"}
+    assert any(card["attention"] is None for card in cards)
+    assert "" in {wait["message"] for wait in waiting} and len(waiting) > 1
+
     payloads = list(expected.values())
+    assert {p["attention_hook_installed"] for p in payloads} == {True, False, None}
     assert {p["auth_state"] for p in payloads} == set(contracts.AUTH_STATES)
     assert {p["auth_source"] for p in payloads} == set(contracts.AUTH_SOURCES)
     assert {p["auth_reauth_state"] for p in payloads} == set(contracts.REAUTH_STATES)

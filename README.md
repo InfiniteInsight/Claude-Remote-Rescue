@@ -372,10 +372,15 @@ Claude Code has a documented
 says why a session ended. crr can use it, **only if you ask**:
 
 ```sh
-crr hooks              # shows whether it is installed and the exact entry; changes nothing
-crr hooks --install    # adds crr's one entry to ~/.claude/settings.json
-crr hooks --uninstall  # removes that entry and nothing else
+crr hooks              # shows whether it is installed and the exact entries; changes nothing
+crr hooks --install    # adds crr's entries to ~/.claude/settings.json
+crr hooks --uninstall  # removes those entries and nothing else
 ```
+
+`--install` adds two entries: this one, and the `Notification` hook described
+in [Know when a session needs you](#know-when-a-session-needs-you-optional).
+Both are printed before anything is written. There is no flag to install
+only one; `--uninstall` removes both.
 
 - **It is opt-in.** Nothing else in crr installs it: not the bootstrap, not
   `crr systemd --install`, not the dashboard. `crr doctor` says whether it is
@@ -417,11 +422,108 @@ crr hooks --uninstall  # removes that entry and nothing else
   the end of each session, which Claude Code documents as a non-blocking
   error: the session ends as usual.
 
+## Know when a session needs you (optional)
+
+A session that stops to ask permission, asks a question, or finishes and
+sits at the prompt looks the same from outside as one that is working. With
+the second entry `crr hooks --install` adds, it says so.
+
+Claude Code runs its documented
+[`Notification` hook](https://code.claude.com/docs/en/hooks.md#notification)
+when it wants your attention. crr's entry on that hook runs
+`crr hook notification`, which records the wait in crr's state directory.
+From then on:
+
+- the session's entry in `GET /api/sessions` carries `attention` (the kind of
+  wait, Claude Code's one-line message, and since when), and `crr status`
+  marks the line `[needs you: permission]`, `[needs you: question]` or
+  `[needs you: idle]`;
+- if you ran `crr notify set`, your phone gets a notification (below).
+
+Three kinds of wait are recorded: a permission prompt nobody has answered
+(`permission_prompt`), a question (`elicitation_dialog`,
+`elicitation_url_dialog`, `agent_needs_input`) and a finished turn with
+nothing typed since (`idle_prompt`). Every other notification is ignored.
+
+**crr observes; it never decides.** The hook command prints nothing and
+always exits 0, and Claude Code runs it `async`, so it cannot allow, deny,
+answer or delay anything. crr does not install a `PermissionRequest` hook
+and never will: what Claude may do stays between you and Claude Code.
+
+**When the mark goes away.** Claude Code does not tell a hook that a prompt
+was answered, so crr works it out: the mark clears when the session's
+transcript is written to more than `attention_clear_margin_seconds` (2) after
+the wait was recorded, when the session stops running or crr revives it, or
+after `attention_max_age_hours` (24). The watchdog removes the stale record
+on its next pass. A session that is answered and immediately asks again gets
+a new record from the next notification.
+
+**What is not known.** The hook's behaviour is taken from Claude Code's
+documentation and has not been checked against a running Claude Code: how
+long after a prompt appears the notification fires, whether answering always
+writes the transcript promptly, and whether your version honours `async`
+(the entry also sets a 30-second `timeout`). Claude Code runs no user hook
+while `disableAllHooks` is set, under an administrator's
+`allowManagedHooksOnly`, or in a folder whose trust dialog has not been
+accepted, so a session waiting at that dialog is not marked.
+`notification_hook.log` in crr's state directory has one line per
+notification with the type Claude Code gave, so you can see what your
+version sends.
+
+### A notification on your phone
+
+```sh
+crr notify set https://ntfy.sh/<a-long-random-topic>   # on; replaces any earlier setting
+crr notify set URL --token-stdin < token-file           # with an access token
+crr notify status                                       # on or off, and the host only
+crr notify test                                         # send one now
+crr notify off                                          # off; forgets the URL and token
+```
+
+crr sends one HTTP `POST` per wait to the URL you give, in the form
+[ntfy](https://docs.ntfy.sh/publish/) documents and several self-hosted
+servers accept. It is off until you run `crr notify set`; there is no
+default server.
+
+- **What is sent, by default:** a fixed line such as "A Claude session is
+  waiting for a permission answer", a fixed title, a priority and a tag. No
+  folder, no session id, no machine name and nothing Claude said: the
+  message passes through a server crr does not run and lands on a lock
+  screen. `--include-details` adds the session's folder name (its last path
+  component) and Claude Code's message to the body, for a server you trust.
+- **Where it goes is set only here.** The URL and the token are stored in
+  `notify.json` in crr's state directory, readable only by you. They are not
+  in `config.toml`, the dashboard cannot read or change them, and no crr
+  command prints the topic or the token again (`crr notify status` and
+  `crr doctor` name the host). The topic is a secret on a public server:
+  anyone who knows it can read what is posted there.
+- **https only**, except `http://` to a server on this machine. Redirects are
+  not followed (one would carry your token to another host).
+  `--click-url URL` sets what a tap on the notification opens, for example
+  this dashboard.
+- **At most one per session and kind every `notify_min_interval_seconds`
+  (60).** `notify_permission`, `notify_question` and `notify_idle` choose
+  which kinds notify (all on). A failed send is logged by kind and not
+  retried; it gives up after `notify_timeout_seconds` (5).
+
+### Answering a numbered prompt from the dashboard
+
+When the last lines of a session's terminal show a numbered prompt (two to
+nine options, one of them marked by the cursor), `GET /api/pane` lists them
+as `choices`, with a `choices_digest` of the prompt they belong to. A
+`POST /api/pane-input` with `{"pid": N, "choice": {"send": "2", "digest":
+"<that digest>"}}` types that one digit and nothing else. crr reads the
+terminal again first and refuses ("the prompt changed; look again") unless
+it still shows the same prompt, so a tap never lands on a different question
+than the one you read. It is typing into a session, so everything that
+applies to typing applies: the dashboard login, `session_input`, and a log
+line per choice.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `crr status [--json]` | List journaled sessions and their state (live / ghost / crashed) |
+| `crr status [--json]` | List journaled sessions and their state (live / ghost / crashed); a session waiting on you is marked `[needs you: ...]` when the Notification hook is installed |
 | `crr revive` | Revive crashed claude sessions into detached tmux (the watchdog runs this) |
 | `crr reopen --pid N` (alias `crr restore --pid N`) | Revive one specific crashed or ghost session now (ghost: closes the orphaned shell and archives the conversation for revival) |
 | `crr reopen --sid ID` / `crr reopen --host-crash-loop` | Restore a session the reviver parked as `host-crash-loop` (its host kept going down shortly after each revival, so it stopped reviving it) — host-death and strike counters reset. `--sid` restores one and reopens it now; `--host-crash-loop` restores all of them and the watchdog revives them on its next pass. Strike give-ups (`gave-up`) are not eligible |
@@ -438,8 +540,10 @@ crr hooks --uninstall  # removes that entry and nothing else
 | `crr adopt SID [--takeover] [--wait N]` | Adopt a discoverable session id. Plain, this is identical to `crr discover --adopt SID` — a session recorded as recoverable, not attached to any process. With `--takeover` (**destructive, default off**): first locate the live `claude --resume SID` process, wait for it to reach a clean turn boundary (an idle transcript ending in a finished assistant turn — never mid-tool-call or mid-reply), stop it in a way the shim's repair loop won't silently respawn, then adopt — so the watchdog's later revive is a genuine takeover: the sole `claude --resume SID` on that conversation, not a second one racing the first. Refuses (never kills) if: no live `--resume SID` process can be found (a freshly-started, non-`--resume` claude generates its sid internally and can't be located this way — start it with `--resume` first, or adopt without `--takeover`); it's still actively writing past `--wait` seconds (default: config `takeover_max_wait_seconds`, 180s); it goes quiet but is parked mid-turn or mid-reply, not a safe boundary; or the sid becomes tracked by something else in the small window before the kill Also works on a crashed session the watchdog is leaving alone: it stops the other copy, and the watchdog revives the session. |
 | `crr rescued` | List conversations the reviver already parked in tmux from a previous boot, awaiting re-home |
 | `crr diagnose [--json]` | Explain why the previous boot / sessions may have died |
-| `crr gc` | Drop archive records past the retention window, and deliberate ends the SessionEnd hook recorded more than `session_end_keep_days` (30) ago |
-| `crr hooks [--install\|--uninstall] [--crr-bin PATH]` | Report on (or install/uninstall) crr's opt-in Claude Code `SessionEnd` hook: one entry in your `~/.claude/settings.json`, written only by this command. Bare, it prints the entry and changes nothing. See [Ending a session without `/exit`](#ending-a-session-without-exit-optional) |
+| `crr gc` | Drop archive records past the retention window, deliberate ends the SessionEnd hook recorded more than `session_end_keep_days` (30) ago, and "needs you" records that no longer count |
+| `crr hooks [--install\|--uninstall] [--crr-bin PATH]` | Report on (or install/uninstall) crr's two opt-in Claude Code hooks, `SessionEnd` and `Notification`: one entry each in your `~/.claude/settings.json`, written only by this command. Bare, it prints the entries and changes nothing. See [Ending a session without `/exit`](#ending-a-session-without-exit-optional) and [Know when a session needs you](#know-when-a-session-needs-you-optional) |
+| `crr hook notification` | [hooks] What the `Notification` entry runs; not for running by hand. Reads Claude Code's Notification JSON on stdin, records that the session is waiting on you, sends the phone notification if `crr notify set` was run, prints nothing and always exits 0 |
+| `crr notify set URL [--token-stdin] [--include-details] [--click-url URL]` / `status` / `test` / `off` | Phone notifications for a waiting session: one POST to an ntfy-compatible topic URL. Off until `set`. The URL and token live in a private file in crr's state directory, never in `config.toml` and never behind a dashboard endpoint; `status` names only the host. See [A notification on your phone](#a-notification-on-your-phone) |
 | `crr hook session-end` | [hooks] What that entry runs; not for running by hand. Reads Claude Code's SessionEnd JSON on stdin, records an end Claude Code reports as `prompt_input_exit` so the watchdog won't revive it, always exits 0 |
 | `crr archive --list` | List archived (revival-preserved) sessions: reason, archived-at, sid8, cwd |
 | `crr recall <query> [--pid N \| --sid ID \| --all] [--cwd DIR] [-n N]` | Search a session's transcript for earlier conversation (print-only, never re-injects) |

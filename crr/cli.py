@@ -54,6 +54,7 @@ from crr.adapters import diagnostics_windows, host, scheduled_task, tab_spawn_li
 from crr.adapters import interactive_path
 from crr.adapters import tray_queue
 from crr.adapters import claude_trust, dir_browser, dir_maker, git_clone
+from crr.adapters import notify_http
 from crr.adapters import (power_hold_linux, power_hold_macos,
                           power_hold_windows, power_source, power_state)
 from crr.adapters import harden_windows
@@ -67,7 +68,7 @@ from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
 from crr.core import artifact_stamp, revive_path, terminal_reopen
 from crr.core import tray_handoff
-from crr.core import claude_hooks, session_end
+from crr.core import attention, claude_hooks, notify, session_end
 from crr.core import clone as clone_mod
 from crr.core import new_session, pins, saved_starts
 from crr.core import chat
@@ -830,7 +831,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "hook",
         help="[hooks] emit crr context for a Claude Code hook event",
     )
-    hk.add_argument("event", choices=["session-start", "session-end"])
+    hk.add_argument("event", choices=["session-start", "session-end", "notification"])
     # Written into the settings entry by `crr hooks --install`, which is how
     # `crr hooks --uninstall` knows the entry is crr's. Read by nothing here.
     hk.add_argument("--installed-by", default=None, help=argparse.SUPPRESS)
@@ -839,16 +840,45 @@ def _build_parser() -> argparse.ArgumentParser:
     hks = sub.add_parser(
         "hooks",
         help="report on (or --install/--uninstall) crr's opt-in Claude Code "
-             "SessionEnd hook in the user's ~/.claude/settings.json",
+             "hooks (SessionEnd, Notification) in the user's ~/.claude/settings.json",
     )
     hks.add_argument("--install", action="store_true",
-                     help="add crr's one entry to ~/.claude/settings.json "
+                     help="add crr's two entries to ~/.claude/settings.json "
                           "(printed first; a backup is kept beside the file)")
     hks.add_argument("--uninstall", action="store_true",
-                     help="remove crr's entry and nothing else")
+                     help="remove crr's entries and nothing else")
     hks.add_argument("--crr-bin", default=None,
-                     help="absolute crr path to bake into the entry (default: this crr binary)")
+                     help="absolute crr path to bake into the entries (default: this crr binary)")
     hks.set_defaults(func=_cmd_hooks)
+
+    nt = sub.add_parser(
+        "notify",
+        help="phone notifications when a session needs you: one POST to an "
+             "ntfy-compatible URL you choose (off until `crr notify set`)",
+    )
+    nt_sub = nt.add_subparsers(dest="notify_action", metavar="{set,status,test,off}")
+    nt_set = nt_sub.add_parser(
+        "set", help="turn notifications on and say where they go (replaces any "
+                    "earlier setting; stored in a private file, never config.toml)")
+    nt_set.add_argument("url", metavar="URL",
+                        help="the full topic URL, e.g. https://ntfy.sh/<a-long-random-topic>; "
+                             "https only, except a server on this machine")
+    # There is deliberately no --token VALUE: a command line is visible to
+    # every process on the machine and kept in shell history.
+    nt_set.add_argument("--token-stdin", action="store_true",
+                        help="read an access token from stdin (sent as "
+                             "Authorization: Bearer)")
+    nt_set.add_argument("--include-details", action="store_true",
+                        help="also send the session's folder name and Claude Code's "
+                             "message (default: a fixed line that says nothing about "
+                             "the project)")
+    nt_set.add_argument("--click-url", default=None, metavar="URL",
+                        help="what tapping the notification opens, e.g. this dashboard")
+    nt_sub.add_parser("status", help="on or off, and the host it posts to (never the "
+                                     "topic or the token)")
+    nt_sub.add_parser("test", help="send one test notification now")
+    nt_sub.add_parser("off", help="turn notifications off and forget the URL and token")
+    nt.set_defaults(func=_cmd_notify)
 
     adp = sub.add_parser(
         "adopt",
@@ -2818,6 +2848,10 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     # The opt-in SessionEnd hook (#170): whether crr's entry is in the user's
     # Claude Code settings. Read-only, like everything doctor does.
     _check(*_session_end_hook_line())
+    # "Needs you": the opt-in Notification hook, and where (if anywhere) a
+    # phone notification goes. The host only; never the topic or the token.
+    _check(*_notification_hook_line())
+    _check(*_notify_line())
 
     # The Windows tray app (#161): whether crr would hand it a tab right now.
     # Needs `config`, so it sits here rather than beside the tab-spawn line.
@@ -3143,6 +3177,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         autokick_global_override=settings_store.effective_global_autokick(),
         autokick_degraded=settings_store.is_degraded(),
         autokick_session_overrides=settings_store.read_session_overrides(),
+        **_attention_inputs(sd, config, hook_installed=_attention_hook_installed()),
     )
     # Validate our own output before emitting it (the P7 validator doubles
     # as a debug guard — both surfaces validate their own output; the web
@@ -3190,7 +3225,11 @@ def _status_line(card: dict, max_strikes: int = cfg.DEFAULTS["zombie_strikes"]) 
     strike_tag = (f" ⚠ strike {strikes}/{max_strikes} — process died upon revival"
                   if strikes > 0 else "")
     held = " [running elsewhere]" if card.get("running_elsewhere") else ""
-    return (f"#{card['pid']} · {card['sid8']} [{shown}]{held}{model} "
+    # A session the opt-in Notification hook reported as waiting on the
+    # person, and that still is (`attention.verdict`).
+    waiting = card.get("attention")
+    needs = f" [needs you: {waiting['kind']}]" if waiting else ""
+    return (f"#{card['pid']} · {card['sid8']} [{shown}]{held}{needs}{model} "
             f"{card['cwd']}{dup}{sid_tag}{strike_tag}")
 
 
@@ -3773,6 +3812,16 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
                 # the opt-in SessionEnd hook recorded as ended at the prompt.
                 exits=_exit_log(sd),
             )
+    # "Needs you" records that stopped counting (answered, too old, session
+    # not running). The hook only ever writes one; this pass, every
+    # `watchdog` interval, is what takes them away again. After the lock:
+    # it touches no journal file, and it must not hold up a revival.
+    try:
+        _sweep_attention(sd, config, JournalStore(sd).scan().entries, boot, probe,
+                         tmux_spawner.list_sessions())
+    except Exception as exc:
+        print(f"crr revive: the needs-you sweep failed ({type(exc).__name__}: {exc}); "
+              "revival is not affected", file=sys.stderr)
     for name, reason in scan.problems:
         print(f"crr revive: skipped unreadable journal file {name}: {reason}", file=sys.stderr)
     # Scheduled saved starts, after the revivals and held by the same things.
@@ -5371,10 +5420,13 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     tracked — a hook must never break session startup.
 
     ``session-end`` is the command `crr hooks --install` registers (#170):
-    see ``_hook_session_end``.
+    see ``_hook_session_end``. ``notification`` is the other one it
+    registers: see ``_hook_notification``.
     """
     if args.event == "session-end":
         return _hook_session_end()
+    if args.event == "notification":
+        return _hook_notification()
     if args.event != "session-start":
         return 0
     try:
@@ -5442,22 +5494,399 @@ def _hook_session_end() -> int:
     return 0
 
 
+def _hook_notification() -> int:
+    """[hooks] Claude Code's Notification hook: record that a session is
+    waiting on the person, and tell their phone if they asked for that.
+
+    Reads the hook's JSON on stdin. For a notification that means the
+    session is waiting (``attention.KIND_OF_TYPE``: a permission prompt left
+    unanswered, a question, a finished turn with nothing typed since) it
+    writes ``attention/<session id>.json`` in crr's state dir, which the
+    session's card then shows, and, only where the owner ran ``crr notify
+    set``, sends one notification (``_send_notification``). Any other
+    notification, and anything malformed, writes nothing.
+
+    It observes and never decides: crr installs no PermissionRequest hook,
+    and this command prints nothing on stdout and always exits 0, so it
+    cannot answer, allow, deny or block anything. Claude Code runs it
+    ``async`` with a timeout (``claude_hooks``), so it does not hold the
+    session up either. What happened goes to ``notification_hook.log`` in
+    the state dir (never the message, the folder, or where notifications
+    go); a refusal also goes to stderr. It takes no lock and starts no
+    process.
+    """
+    try:
+        sd = state_dir.state_dir()
+        config = _load_config()
+        now = time.time()
+        stdin = sys.stdin
+        if stdin is None:
+            outcome = attention.Outcome(attention.REFUSED, None, "no stdin")
+        elif stdin.isatty():
+            # Run by hand. Claude Code gives a hook a pipe.
+            outcome = attention.Outcome(
+                attention.REFUSED, None, "stdin is a terminal, not Claude Code's input")
+        else:
+            raw = stdin.buffer.read(attention.MAX_INPUT_BYTES + 1)
+            outcome = attention.handle(raw, attention.AttentionStore(sd), now=now)
+        # The record is on disk before anything is sent, so a slow or dead
+        # notification server cannot cost the card its "needs you".
+        sent = (_send_notification(sd, config, outcome.event, now)
+                if outcome.kind == attention.RECORDED else "")
+        attention.log(sd, outcome, _now(), notify=sent,
+                      max_bytes=config.get("attention_log_max_bytes"))
+        if outcome.kind == attention.REFUSED:
+            print(f"crr hook notification: refused ({outcome.detail}); nothing recorded",
+                  file=sys.stderr)
+    except Exception as exc:
+        try:
+            print(f"crr hook notification: {type(exc).__name__}: {exc}; nothing recorded",
+                  file=sys.stderr)
+        except Exception:
+            pass
+    return 0
+
+
+def _send_notification(sd: Path, config: cfg.Config, event: attention.HookEvent,
+                       now: float) -> str:
+    """Send the phone notification for one recorded wait, if one is due.
+    Returns one word for the hook's log: ``sent``, why nothing was sent
+    (``notify.decide``'s answers), or how the attempt failed
+    (``ports.NotifyResult.kind``). Never raises, and never returns text that
+    holds the address or the token.
+
+    One attempt. The attempt is recorded BEFORE it is made, so a server that
+    is down is not tried again for the same session and kind until
+    ``notify_min_interval_seconds`` has passed.
+    """
+    try:
+        target, degraded = notify.NotifyStore(sd).read()
+        attempts = notify.SentStore(sd)
+        decision = notify.decide(
+            target, degraded,
+            kind_enabled=bool(config.get(f"notify_{event.kind}")),
+            last_sent=attempts.last(event.session_id, event.kind) if target else None,
+            now=now, min_interval_seconds=config.get("notify_min_interval_seconds"))
+        if decision != notify.SEND:
+            return decision
+        try:
+            attempts.mark(event.session_id, event.kind, now)
+        except (OSError, ValueError):
+            # Without the mark nothing would hold the next one back.
+            return "not-marked"
+        message = notify.message_for(event.kind, target, folder=event.folder,
+                                     message=event.message)
+        return notify_http.UrllibNotifier().post(
+            target.url, message.body, message.headers,
+            timeout=config.get("notify_timeout_seconds")).kind
+    except Exception:
+        # Deliberately not the exception's text: it could quote the address.
+        return "error"
+
+
 def _claude_settings_path() -> Path:
     return claude_settings.settings_path(os.environ, Path.home())
 
 
 _HOOKS_REMOVE = "remove it with: crr hooks --uninstall"
+_HOOK_LABELS = {
+    claude_hooks.SESSION_END: "SessionEnd hook",
+    claude_hooks.NOTIFICATION: "Notification hook",
+}
+# What each entry is for, printed by `crr hooks` before anything is written.
+_HOOK_DOES = {
+    claude_hooks.SESSION_END: (
+        "It runs when a Claude Code session ends. crr then records an end that "
+        "Claude Code reports as prompt_input_exit (\"User exited while prompt "
+        "input was visible\") so the watchdog does not revive it; every other "
+        "end still revives."),
+    claude_hooks.NOTIFICATION: (
+        "It runs when Claude Code raises a notification: a permission prompt "
+        "nobody has answered, a question, or a finished turn with nothing typed "
+        "since. crr records that the session is waiting for you, so its card says "
+        "so, and sends a phone notification if you set one up (crr notify). It "
+        "only observes: crr installs no PermissionRequest hook and never answers "
+        "a prompt for you."),
+}
 
 
 def _session_end_hook_line() -> tuple[str, bool | None, str]:
-    """`crr doctor`'s line on the opt-in SessionEnd hook (#170): the
-    ``(label, ok, detail)`` ``_check`` takes. Read-only.
+    """`crr doctor`'s line on the opt-in SessionEnd hook (#170)."""
+    return _hook_line(claude_hooks.SESSION_END)
+
+
+def _notification_hook_line() -> tuple[str, bool | None, str]:
+    """`crr doctor`'s line on the opt-in Notification hook ("needs you")."""
+    return _hook_line(claude_hooks.NOTIFICATION)
+
+
+def _attention_hook_installed() -> bool | None:
+    """Is crr's Notification hook in the user's Claude Code settings, so
+    that a session CAN report it is waiting? Tri-state, for the sessions
+    payload's ``attention_hook_installed``: False is a confident "no" (no
+    entry of crr's, or that file sets ``disableAllHooks``), None is a
+    settings file crr could not read well enough to say. Read-only, never
+    raises. It does not prove the hook fires: a ``disableAllHooks`` in
+    another settings file, or a folder whose trust dialog is still open,
+    stops it and is not seen here.
+    """
+    try:
+        found = claude_settings.read(_claude_settings_path())
+        if found.state in (claude_settings.NO_DIR, claude_settings.MISSING):
+            return False
+        if found.state == claude_settings.UNUSABLE:
+            return None
+        if not claude_hooks.owned_commands(found.data, claude_hooks.NOTIFICATION):
+            return False
+        return found.data.get("disableAllHooks") is not True
+    except Exception:
+        return None
+
+
+def _attention_inputs(sd: Path, config: cfg.Config, *,
+                      hook_installed: bool | None) -> dict[str, Any]:
+    """The keyword arguments ``status.assemble_sessions`` takes for "needs
+    you": the records the hook wrote, each one's transcript time (None:
+    could not be read), this host's clock, and the two priors.
+
+    Read fresh on every build: a wait is a live property. Only sessions
+    with a record cost a transcript lookup.
+    """
+    records = attention.AttentionStore(sd).read_all()
+    mtimes: dict[str, float | None] = {}
+    if records:
+        source = transcript_source.RealTranscriptSource()
+        for sid in records:
+            try:
+                mtimes[sid] = source.probe(sid).mtime
+            except Exception:
+                mtimes[sid] = None
+    return {
+        "attention_records": records,
+        "attention_transcript_mtimes": mtimes,
+        "attention_now": time.time(),
+        "attention_clear_margin_seconds": config.get("attention_clear_margin_seconds"),
+        "attention_max_age_hours": config.get("attention_max_age_hours"),
+        "attention_hook_installed": hook_installed,
+    }
+
+
+def _sweep_attention(sd: Path, config: cfg.Config, entries: Sequence[Mapping[str, Any]],
+                     boot: ports.BootIdentity | None, probe: ports.ProcessProbe | None,
+                     live_tmux: set[str] | None) -> int:
+    """Delete the "needs you" records that have stopped counting, and the
+    throttle files that can no longer hold a notification back. Returns how
+    many records went.
+
+    The rule is ``attention.verdict``, the one the cards use, and only a
+    certain verdict deletes (``attention.stale``): answered, too old, or a
+    session crr knows is not running. ``boot``/``probe`` None means the
+    caller did not ask which sessions run, so that is unknown for all of
+    them; a conversation crr does not track is unknown too.
+    """
+    now = time.time()
+    liveness = ({} if boot is None or probe is None
+                else status.attention_liveness(entries, boot, probe, live_tmux))
+    restarts = status.attention_restarts(entries)
+    source = transcript_source.RealTranscriptSource()
+
+    def stopped_counting(record: attention.Record) -> bool:
+        return attention.stale(attention.verdict(
+            record, now=now, live=liveness.get(record.session_id),
+            transcript_mtime=source.probe(record.session_id).mtime,
+            clear_margin_seconds=config.get("attention_clear_margin_seconds"),
+            max_age_hours=config.get("attention_max_age_hours"),
+            restarted_at=restarts.get(record.session_id)))
+
+    removed = attention.AttentionStore(sd).sweep(
+        stopped_counting, now=now,
+        junk_age_seconds=config.get("attention_max_age_hours") * 3600)
+    notify.SentStore(sd).prune(
+        now, older_than_seconds=config.get("notify_min_interval_seconds"))
+    return removed
+
+
+def _notify_line() -> tuple[str, bool | None, str]:
+    """`crr doctor`'s line on phone notifications: the ``(label, ok,
+    detail)`` ``_check`` takes. Read-only. Names the host and nothing else
+    of the address; never the token.
+
+    Off is ``ok``: notifications are optional. ``False`` is "on, and nothing
+    would be sent" (the hook that sends them is not installed).
+    """
+    label = "phone notifications"
+    target, degraded = notify.NotifyStore(state_dir.state_dir()).read()
+    if target is None:
+        if degraded:
+            return label, None, (f"unknown — {notify.FILENAME} cannot be read, so nothing "
+                                 "is sent; run crr notify set URL again")
+        return label, True, "off (optional: crr notify set URL)"
+    what = (f"on, posts to {notify.host_of(target.url)} "
+            f"({'with a' if target.token else 'no'} token; "
+            f"{'folder name and message included' if target.include_details else 'a fixed line only'})")
+    hook = _attention_hook_installed()
+    if hook is False:
+        return label, False, (f"{what}, but the Notification hook is not installed (or "
+                              "hooks are disabled), so nothing will be sent; run crr hooks --install")
+    if hook is None:
+        return label, None, f"{what}; could not tell whether the Notification hook is installed"
+    return label, True, what
+
+
+_NOTIFY_FAILURES = {
+    "refused": "crr does not post to that address; set it again with crr notify set URL",
+    "timeout": "the server did not answer in time (notify_timeout_seconds)",
+    "unreachable": "no connection to the server",
+    "tls": "the server's certificate was not accepted",
+    "redirect": "the server answered with a redirect, which crr does not follow; "
+                "set the address it redirects to",
+    "http-401": "the server wants a token, or did not accept this one",
+    "http-403": "the server refused this token for that topic",
+    "http-404": "the server has nothing at that address",
+    "http-429": "the server is rate-limiting",
+}
+
+
+def _read_token() -> str:
+    """The token for ``crr notify set --token-stdin``: one line from stdin,
+    or a prompt that does not echo when stdin is a terminal."""
+    stdin = sys.stdin
+    if stdin is None:
+        raise notify.NotifyError("there is no stdin to read the token from")
+    if stdin.isatty():
+        import getpass
+        return getpass.getpass("token (not shown): ")
+    text = stdin.read(notify.TOKEN_MAX_CHARS * 4 + 2)
+    for ending in ("\r\n", "\n"):
+        if text.endswith(ending):
+            return text[:-len(ending)]
+    return text
+
+
+def _cmd_notify(args: argparse.Namespace) -> int:
+    """`crr notify`: where a "needs you" phone notification goes.
+
+    ``set URL`` turns notifications on: one HTTP POST per wait to that
+    ntfy-compatible topic URL, sent by the Notification hook (``crr hooks
+    --install``). ``status`` says on or off and names the host; ``test``
+    sends one now; ``off`` forgets the address and the token.
+
+    This command is the only way to set the address. It is stored in
+    ``notify.json`` in crr's state dir (mode 0600), not in config.toml, and
+    no dashboard endpoint can read or change it: a web route that sets an
+    outbound URL would let anyone who reaches the dashboard point this host
+    at an address of their choosing. The topic and the token are secrets
+    and are never printed.
+    """
+    action = getattr(args, "notify_action", None)
+    sd = state_dir.state_dir()
+    store = notify.NotifyStore(sd)
+
+    if action == "set":
+        try:
+            notify.check_url(args.url)
+            if args.click_url is not None:
+                notify.check_click_url(args.click_url)
+            token = notify.check_token(_read_token()) if args.token_stdin else None
+            target = notify.Settings(args.url, token, bool(args.include_details),
+                                     args.click_url)
+            store.write(target)
+        except notify.NotifyError as exc:
+            print(f"crr notify: {exc}; nothing was changed", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"crr notify: could not store the setting ({type(exc).__name__}); "
+                  "nothing was changed", file=sys.stderr)
+            return 1
+        host = notify.host_of(target.url)
+        print(f"notifications on: posting to {host} "
+              f"(token: {'set' if token else 'none'}; "
+              f"click URL: {'set' if target.click_url else 'none'})")
+        if target.include_details:
+            print("each one also carries the session's folder name and Claude Code's "
+                  f"message, and {host} will see them")
+        else:
+            print("each one is a fixed line that says a session is waiting, and nothing "
+                  "about the project (--include-details adds the folder name and the message)")
+        print(f"stored in {sd / notify.FILENAME}, readable only by you; crr does not "
+              "show the topic or the token again")
+        if _attention_hook_installed() is True:
+            print("try it: crr notify test")
+        else:
+            print("the Notification hook is what sends them, and it is not installed "
+                  "(or could not be checked): run crr hooks --install")
+        return 0
+
+    if action == "status":
+        target, degraded = store.read()
+        if target is None:
+            print(f"phone notifications: {notify.FILENAME} cannot be read, so nothing is "
+                  "sent; run crr notify set URL again" if degraded else
+                  "phone notifications: off (turn on with: crr notify set URL)")
+        else:
+            config = _load_config()
+            on = [kind for kind in attention.KINDS if config.get(f"notify_{kind}")]
+            off = [f"notify_{kind}" for kind in attention.KINDS if kind not in on]
+            print("phone notifications: on")
+            print(f"  posts to: {notify.host_of(target.url)}")
+            print(f"  token: {'set' if target.token else 'none'}")
+            print("  details: " + ("folder name and Claude Code's message included"
+                                   if target.include_details else "a fixed line only"))
+            print("  click URL: " + (notify.host_of(target.click_url) or "set"
+                                     if target.click_url else "none"))
+            print(f"  kinds: {', '.join(on) if on else 'none'}"
+                  + (f" (switched off in config: {', '.join(off)})" if off else ""))
+            print(f"  at most one per session and kind every "
+                  f"{config.get('notify_min_interval_seconds')}s (notify_min_interval_seconds)")
+        _check(*_notification_hook_line())
+        return 0
+
+    if action == "test":
+        target, degraded = store.read()
+        if target is None:
+            print(f"crr notify: {notify.FILENAME} cannot be read; run crr notify set URL again"
+                  if degraded else
+                  "crr notify: notifications are off; turn them on with: crr notify set URL",
+                  file=sys.stderr)
+            return 1
+        message = notify.test_message(target)
+        result = notify_http.UrllibNotifier().post(
+            target.url, message.body, message.headers,
+            timeout=_load_config().get("notify_timeout_seconds"))
+        host = notify.host_of(target.url)
+        if result.ok:
+            print(f"sent a test notification to {host}")
+            return 0
+        hint = _NOTIFY_FAILURES.get(result.kind, "")
+        print(f"crr notify: the test notification to {host} was not delivered "
+              f"({result.kind}{': ' + hint if hint else ''})", file=sys.stderr)
+        return 1
+
+    if action == "off":
+        try:
+            was_on = store.clear()
+        except OSError as exc:
+            print(f"crr notify: could not remove {sd / notify.FILENAME} "
+                  f"({type(exc).__name__})", file=sys.stderr)
+            return 1
+        print("notifications off; the address and the token were removed" if was_on
+              else "notifications were already off")
+        return 0
+
+    print("usage: crr notify {set URL [--token-stdin] [--include-details] "
+          "[--click-url URL] | status | test | off}", file=sys.stderr)
+    return 2
+
+
+def _hook_line(event: str) -> tuple[str, bool | None, str]:
+    """`crr doctor`'s line on one of crr's opt-in hooks: the ``(label, ok,
+    detail)`` ``_check`` takes. Read-only.
 
     Tri-state. Not installed is ``ok``: the hook is optional. ``False`` is an
     entry that is there but will not do its job as written. ``None`` is a
     settings file crr could not read well enough to say.
     """
-    label = "SessionEnd hook"
+    label = _HOOK_LABELS[event]
     found = claude_settings.read(_claude_settings_path())
     optional = "not installed (optional: crr hooks --install)"
     if found.state == claude_settings.NO_DIR:
@@ -5466,8 +5895,8 @@ def _session_end_hook_line() -> tuple[str, bool | None, str]:
         return label, None, f"unknown — {found.path}: {found.detail}"
     try:
         own = _resolve_service_bin(None)
-        wanted = claude_hooks.hook_command(own)
-        state = claude_hooks.status(found.data, own)
+        wanted = claude_hooks.hook_command(own, event)
+        state = claude_hooks.status(found.data, own, event)
     except ValueError as exc:            # ShapeError, or no absolute crr path
         return label, None, f"unknown — {found.path}: {exc}"
     if not state.installed:
@@ -5477,7 +5906,7 @@ def _session_end_hook_line() -> tuple[str, bool | None, str]:
         # Installed with --crr-bin, or before a deploy moved the default: a
         # well-formed entry that names another crr is still a working one.
         other = claude_hooks.command_bin(state.commands[0])
-        if other is not None and claude_hooks.status(found.data, other).current:
+        if other is not None and claude_hooks.status(found.data, other, event).current:
             runs = other
     if runs is None:
         return label, False, (
@@ -5496,19 +5925,24 @@ def _session_end_hook_line() -> tuple[str, bool | None, str]:
 
 
 def _cmd_hooks(args: argparse.Namespace) -> int:
-    """`crr hooks`: crr's one entry in the USER's Claude Code settings (#170).
+    """`crr hooks`: crr's entries in the USER's Claude Code settings (#170).
 
-    Bare, it reports whether the SessionEnd hook is installed and prints the
-    entry ``--install`` would add; it changes nothing. ``--install`` and
-    ``--uninstall`` are the only two places crr writes
-    ``~/.claude/settings.json``, and nothing else in crr installs the hook.
+    There are two, one per event in ``claude_hooks.EVENTS``: SessionEnd (a
+    deliberate end is not revived) and Notification (a session that is
+    waiting on you says so). Bare, it reports on each and prints the entries
+    ``--install`` would add; it changes nothing. ``--install`` adds whichever
+    is missing or out of date, ``--uninstall`` removes both; those are the
+    only two places crr writes ``~/.claude/settings.json``, and nothing else
+    in crr installs a hook. crr never installs a PermissionRequest hook.
 
     The file is the user's. It is rewritten only when it is strict JSON
     holding one object with ``hooks`` laid out as Claude Code documents;
     every other key and every other hook is carried over; a backup of the
-    file as it was is kept beside it the first time; and the entry is
+    file as it was is kept beside it the first time; and the entries are
     printed before anything is written (``crr.core.claude_hooks`` decides
-    the change, ``crr.adapters.claude_settings`` does the I/O).
+    the change, ``crr.adapters.claude_settings`` does the I/O). Both events
+    are decided first and written once: a file crr cannot follow at either
+    place is refused whole.
     """
     if args.install and args.uninstall:
         print("crr hooks: --install and --uninstall are mutually exclusive", file=sys.stderr)
@@ -5526,17 +5960,23 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
             return 0
         if found.state == claude_settings.UNUSABLE:
             return refuse(found.detail)
+        new, removed, going = found.data, 0, []
         try:
-            theirs = claude_hooks.owned_commands(found.data)
-            new, removed = claude_hooks.uninstall(found.data)
+            for event in claude_hooks.EVENTS:
+                theirs = claude_hooks.owned_commands(new, event)
+                new, count = claude_hooks.uninstall(new, event)
+                removed += count
+                if count:
+                    going.append((event, theirs))
         except claude_hooks.ShapeError as exc:
             return refuse(str(exc))
         if not removed:
             print(f"crr hooks: no crr hook in {path}; nothing to remove, nothing changed")
             return 0
-        print(f"crr hooks: removing from {path}, under \"hooks\" -> \"{claude_hooks.EVENT}\":")
-        for command in theirs:
-            print(f"  {command}")
+        for event, theirs in going:
+            print(f"crr hooks: removing from {path}, under \"hooks\" -> \"{event}\":")
+            for command in theirs:
+                print(f"  {command}")
         try:
             backup = claude_settings.write(found, new)
         except claude_settings.SettingsError as exc:
@@ -5549,28 +5989,28 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
 
     try:
         crr_bin = _resolve_service_bin(args.crr_bin)
-        group = claude_hooks.hook_group(crr_bin)
+        entries = {event: json.dumps(claude_hooks.hook_group(crr_bin, event), indent=2)
+                   for event in claude_hooks.EVENTS}
     except ValueError:
-        crr_bin, group = None, None
-    entry = json.dumps(group, indent=2) if group is not None else ""
+        crr_bin, entries = None, None
 
     if not args.install:
-        _check(*_session_end_hook_line())
+        for event in claude_hooks.EVENTS:
+            _check(*_hook_line(event))
         print(f"  settings file: {path}")
-        if group is None:
+        if entries is None:
             print("  crr could not work out its own absolute path; "
                   "pass --crr-bin /absolute/path/to/crr to --install")
             return 0
-        print(f"`crr hooks --install` adds this under \"hooks\" -> \"{claude_hooks.EVENT}\" "
-              "(or replaces crr's own entry with it), and changes nothing else:")
-        print(entry)
-        print("It runs when a Claude Code session ends. crr then records an end that "
-              "Claude Code reports as prompt_input_exit (\"User exited while prompt "
-              "input was visible\") so the watchdog does not revive it; every other "
-              "end still revives.")
+        print("`crr hooks --install` adds these (or replaces crr's own entries with "
+              "them), and changes nothing else:")
+        for event in claude_hooks.EVENTS:
+            print(f"under \"hooks\" -> \"{event}\":")
+            print(entries[event])
+            print(_HOOK_DOES[event])
         return 0
 
-    if group is None:
+    if entries is None:
         print("crr hooks: could not work out crr's own absolute path; "
               "pass --crr-bin /absolute/path/to/crr", file=sys.stderr)
         return 2
@@ -5581,22 +6021,28 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
         return 1
     if found.state == claude_settings.UNUSABLE:
         return refuse(found.detail)
+    new, adding, disabled = found.data, [], False
     try:
-        before = claude_hooks.status(found.data, crr_bin)
-        new, changed = claude_hooks.install(found.data, crr_bin)
+        for event in claude_hooks.EVENTS:
+            before = claude_hooks.status(new, crr_bin, event)
+            disabled = disabled or before.disabled
+            new, changed = claude_hooks.install(new, crr_bin, event)
+            if changed:
+                adding.append((event, before))
     except claude_hooks.ShapeError as exc:
         return refuse(str(exc))
-    if not changed:
+    if not adding:
         print(f"crr hooks: already installed in {path}; nothing changed")
-        if before.disabled:
-            print("  note: that file sets disableAllHooks, so Claude Code will not run it")
+        if disabled:
+            print("  note: that file sets disableAllHooks, so Claude Code will not run them")
         return 0
     creating = found.state == claude_settings.MISSING
-    print(f"crr hooks: {'creating' if creating else 'adding to'} {path}, "
-          f"under \"hooks\" -> \"{claude_hooks.EVENT}\":")
-    print(entry)
-    for command in before.commands:
-        print(f"replacing crr's own earlier entry: {command}")
+    for event, before in adding:
+        print(f"crr hooks: {'creating' if creating else 'adding to'} {path}, "
+              f"under \"hooks\" -> \"{event}\":")
+        print(entries[event])
+        for command in before.commands:
+            print(f"replacing crr's own earlier entry: {command}")
     try:
         backup = claude_settings.write(found, new)
     except claude_settings.SettingsError as exc:
@@ -5605,8 +6051,8 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
     print(f"created {path}" if creating else
           "installed; everything else in the file is as it was")
     _say_backup(path, backup)
-    if before.disabled:
-        print("note: that file sets disableAllHooks, so Claude Code will not run it")
+    if disabled:
+        print("note: that file sets disableAllHooks, so Claude Code will not run them")
     print("Claude Code normally picks the change up in sessions that are already "
           f"running. To take it out again, {_HOOKS_REMOVE}")
     return 0
@@ -6285,6 +6731,9 @@ def make_web_handler(
     pane_input_provider: (
         Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
     ) = None,
+    pane_choice_provider: (
+        Callable[[int, str, str, str | None], tuple[bool, str]] | None
+    ) = None,
     chat_provider: Callable[[int, str | None, str | None], dict] | None = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
@@ -6367,6 +6816,7 @@ def make_web_handler(
                 new_session_provider=new_session_provider,
                 pane_provider=pane_provider,
                 pane_input_provider=pane_input_provider,
+                pane_choice_provider=pane_choice_provider,
                 chat_provider=chat_provider,
                 mkdir_provider=mkdir_provider,
                 pins_provider=pins_provider,
@@ -6549,10 +6999,21 @@ def _cmd_gc(_args: argparse.Namespace) -> int:
     # been uninstalled.
     keep_days = config.get("session_end_keep_days")
     ends_removed = session_end.SessionEndStore(sd).prune(time.time(), keep_days)
+    # "Needs you" records. The watchdog sweeps these every pass; this is for
+    # a host where it is not running. Whether a session runs is not asked
+    # here (None: unknown), so only an answered or too-old record goes.
+    try:
+        waits_removed = _sweep_attention(sd, config, [], None, None, None)
+    except Exception as exc:
+        waits_removed = 0
+        print(f"crr gc: the needs-you sweep failed ({type(exc).__name__}: {exc})",
+              file=sys.stderr)
     for name, reason in scan.problems:
         print(f"crr gc: skipped unreadable archive file {name}: {reason}", file=sys.stderr)
     if ends_removed:
         print(f"gc: removed {ends_removed} recorded session end(s) older than {keep_days} days")
+    if waits_removed:
+        print(f"gc: removed {waits_removed} \"needs you\" record(s) that no longer count")
     print(f"gc: removed {len(stale_pids)} stale shell entr{'y' if len(stale_pids) == 1 else 'ies'} "
           "(no conversation, from an earlier boot)")
     print(f"gc: removed {len(removed_sid8s)} archive record(s) older than {retention} days, "
@@ -7089,6 +7550,23 @@ def _cmd_web(args: argparse.Namespace) -> int:
         _reauth_url = None
         _reauth_last_activity = None
 
+    # Whether the Notification hook is installed: one small read of the
+    # user's Claude Code settings, kept for `attention_hook_check_seconds`
+    # so the page's poll does not re-read and re-parse that file every
+    # couple of seconds. The waits themselves are read fresh on every poll.
+    _hook_fact: list = [None, None]          # [monotonic time read, value]
+    _hook_fact_lock = threading.Lock()
+
+    def _hook_installed_cached() -> bool | None:
+        ttl = config.get("attention_hook_check_seconds")
+        with _hook_fact_lock:
+            read_at, value = _hook_fact
+            now_m = time.monotonic()
+            if read_at is None or now_m - read_at >= ttl:
+                value = _attention_hook_installed()
+                _hook_fact[:] = [now_m, value]
+            return value
+
     def provider() -> dict:
         nonlocal _prev_auth_state, _reauth_url, _reauth_timed_out
         now = _now()
@@ -7182,6 +7660,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
             auth_source=auth_source_value,
             auth_reauth_state=reauth_state_value,
             keep_awake=_keep_awake_view(sd, config, entries, _owners),
+            **_attention_inputs(sd, config, hook_installed=_hook_installed_cached()),
         )
         contracts.validate_sessions_payload(payload)
         return payload
@@ -7558,6 +8037,24 @@ def _cmd_web(args: argparse.Namespace) -> int:
             )
         return res.ok, res.message
 
+    def pane_choice_provider(pid: int, send: str, digest: str,
+                             sid: str | None) -> tuple[bool, str]:
+        # A prompt's numbered option, answered by its digit. Same gates as
+        # pane_input_provider and the same lock (one input at a time).
+        # pane.send_choice captures the pane again with the settings
+        # pane_provider reads it with, and types only if the prompt on
+        # screen is still the one the page showed.
+        with _pane_input_lock:
+            flags = _session_input_flags()
+            res = pane.send_choice(
+                store, tmux_spawner, pid, send=send, digest=digest, expect_sid=sid,
+                input_enabled=flags["input_enabled"], login_enabled=flags["login_enabled"],
+                scrollback_lines=config.get("session_pane_scrollback_lines"),
+                max_chars=config.get("session_pane_max_chars"),
+                log=_session_input_log, now=_now(),
+            )
+        return res.ok, res.message
+
     # `session_view = false` removes the whole surface: with no provider the
     # reads are a 404 and the input a 503. Typing is not offered into a
     # session the dashboard may not show.
@@ -7621,6 +8118,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         new_session_provider=new_session_provider if new_session_on else None,
         pane_provider=pane_provider if session_view_on else None,
         pane_input_provider=pane_input_provider if session_view_on else None,
+        pane_choice_provider=pane_choice_provider if session_view_on else None,
         chat_provider=chat_provider if session_view_on else None,
         mkdir_provider=mkdir_provider if new_session_on else None,
         pins_provider=pins_provider if new_session_on else None,

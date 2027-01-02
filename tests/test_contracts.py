@@ -75,6 +75,7 @@ def _session_card():
         "skip_permissions": False,
         "revive_strikes": 0,
         "claude_version": None,
+        "attention": None,
     }
 
 
@@ -97,6 +98,7 @@ def _sessions_payload():
         "auth_source": "none",
         "auth_reauth_state": "none",
         "keep_awake": _keep_awake(),
+        "attention_hook_installed": None,
     }
 
 
@@ -493,7 +495,7 @@ def test_valid_sessions_payload_passes():
     contracts.validate_sessions_payload(_sessions_payload())
 
 
-def test_sessions_contract_version_is_22():
+def test_sessions_contract_version_is_24():
     # v4 adds last_active (T-A) + context_pressure (F2) to the session card.
     # v7 adds remote_control (spec 2026-08-07 — dropped-Remote-Control watchdog).
     # v8 adds autokick (same spec, Slice 3).
@@ -531,7 +533,10 @@ def test_sessions_contract_version_is_22():
     # awake and why (or why not), for the dashboard's header badge.
     # v22 adds `claude_version` to the CARD: the Claude Code version the
     # session's running process reports, or null.
-    assert contracts.SESSIONS_CONTRACT_VERSION == 22
+    # v23: reserved (held by parallel work).
+    # v24 adds `attention` to the CARD (waiting on the person, from the
+    # opt-in Notification hook) and `attention_hook_installed` to the PAYLOAD.
+    assert contracts.SESSIONS_CONTRACT_VERSION == 24
 
 
 def test_states_enum_includes_parked():
@@ -744,6 +749,7 @@ def test_sessions_payload_validates_auth_state_enum():
         "auth_source": "none",
         "auth_reauth_state": "none",
         "keep_awake": _keep_awake(),
+        "attention_hook_installed": None,
     }
     with pytest.raises(contracts.ContractError, match="auth_state"):
         contracts.validate_sessions_payload(payload)
@@ -760,6 +766,7 @@ def test_sessions_payload_accepts_valid_auth_fields():
             "auth_source": "none",
             "auth_reauth_state": "none",
             "keep_awake": _keep_awake(),
+            "attention_hook_installed": None,
         }
         contracts.validate_sessions_payload(payload)  # should not raise
 
@@ -774,6 +781,7 @@ def test_sessions_payload_rejects_non_int_auth_expires_in_seconds():
         "auth_source": "none",
         "auth_reauth_state": "none",
         "keep_awake": _keep_awake(),
+        "attention_hook_installed": None,
     }
     with pytest.raises(contracts.ContractError, match="auth_expires_in_seconds"):
         contracts.validate_sessions_payload(payload)
@@ -789,6 +797,7 @@ def test_sessions_payload_rejects_non_str_auth_reauth_url():
         "auth_source": "none",
         "auth_reauth_state": "none",
         "keep_awake": _keep_awake(),
+        "attention_hook_installed": None,
     }
     with pytest.raises(contracts.ContractError, match="auth_reauth_url"):
         contracts.validate_sessions_payload(payload)
@@ -1144,6 +1153,7 @@ def test_sessions_payload_validates_auth_source_enum():
         "auth_source": "guesswork",
         "auth_reauth_state": "none",
         "keep_awake": _keep_awake(),
+        "attention_hook_installed": None,
     }
     with pytest.raises(contracts.ContractError, match="auth_source"):
         contracts.validate_sessions_payload(payload)
@@ -1160,6 +1170,7 @@ def test_sessions_payload_accepts_every_auth_source():
             "auth_source": source,
             "auth_reauth_state": "none",
             "keep_awake": _keep_awake(),
+            "attention_hook_installed": None,
         }
         contracts.validate_sessions_payload(payload)  # should not raise
 
@@ -1178,6 +1189,7 @@ def test_sessions_payload_requires_auth_source():
         "auth_reauth_url": None,
         "auth_reauth_state": "none",
         "keep_awake": _keep_awake(),
+        "attention_hook_installed": None,
     }
     with pytest.raises(contracts.ContractError, match="missing key"):
         contracts.validate_sessions_payload(payload)
@@ -1450,6 +1462,7 @@ def _reauth_payload(**over):
         "auth_source": "none",
         "auth_reauth_state": "none",
         "keep_awake": _keep_awake(),
+        "attention_hook_installed": None,
     }
     payload.update(over)
     return payload

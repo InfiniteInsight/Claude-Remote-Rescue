@@ -42,6 +42,10 @@ SID = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 BIN = "/opt/crr/bin/crr"
 COMMAND = f"{BIN} hook session-end --installed-by=crr-hooks/1"
 OURS = {"hooks": [{"type": "command", "command": COMMAND}]}
+# `--install` adds a second entry, on Notification ("needs you"); what it
+# does is tested in tests/test_cli_attention.py.
+NOTE = {"hooks": [{"type": "command", "async": True, "timeout": 30,
+                   "command": f"{BIN} hook notification --installed-by=crr-hooks/1"}]}
 THEIRS = {"matcher": "clear", "hooks": [{"type": "command", "command": "rm -f /tmp/scratch"}]}
 
 _POSIX = pytest.mark.skipif(platform.system() not in ("Linux", "Darwin"),
@@ -94,7 +98,8 @@ def test_install_adds_the_entry_and_says_what_before_writing(env, capsys, monkey
 
     monkeypatch.setattr(cli.claude_settings, "write", spy)
     assert cli.main(["hooks", "--install"]) == 0
-    assert _read(env) == {"model": "opus", "hooks": {"SessionEnd": [THEIRS, OURS]}}
+    assert _read(env) == {"model": "opus",
+                          "hooks": {"SessionEnd": [THEIRS, OURS], "Notification": [NOTE]}}
     (before,) = printed_before_the_write
     assert str(_settings(env)) in before
     assert COMMAND in before                       # the exact text, before anything changed
@@ -124,7 +129,7 @@ def test_install_twice_writes_once(env, capsys):
 
 def test_install_creates_the_file_when_claude_code_has_none(env, capsys):
     assert cli.main(["hooks", "--install"]) == 0
-    assert _read(env) == {"hooks": {"SessionEnd": [OURS]}}
+    assert _read(env) == {"hooks": {"SessionEnd": [OURS], "Notification": [NOTE]}}
     assert not (env / ".claude" / "settings.json.crr-backup").exists()
     assert "created" in capsys.readouterr().out
 
@@ -134,7 +139,7 @@ def test_install_replaces_an_older_entry_and_says_so(env, capsys):
         "type": "command", "command": "/old/crr hook session-end --installed-by=crr-hooks/0"}]}
     _write(env, {"hooks": {"SessionEnd": [old, THEIRS]}})
     assert cli.main(["hooks", "--install"]) == 0
-    assert _read(env) == {"hooks": {"SessionEnd": [THEIRS, OURS]}}
+    assert _read(env) == {"hooks": {"SessionEnd": [THEIRS, OURS], "Notification": [NOTE]}}
     out = capsys.readouterr().out
     assert "/old/crr hook session-end" in out and "replac" in out
 
@@ -201,7 +206,8 @@ def test_install_through_a_link_keeps_the_link(env):
     _settings(env).symlink_to(real)
     assert cli.main(["hooks", "--install"]) == 0
     assert _settings(env).is_symlink()
-    assert json.loads(real.read_text()) == {"model": "opus", "hooks": {"SessionEnd": [OURS]}}
+    assert json.loads(real.read_text()) == {
+        "model": "opus", "hooks": {"SessionEnd": [OURS], "Notification": [NOTE]}}
 
 
 def test_claude_config_dir_is_where_the_file_is_looked_for(env, tmp_path, monkeypatch):
@@ -209,7 +215,8 @@ def test_claude_config_dir_is_where_the_file_is_looked_for(env, tmp_path, monkey
     other.mkdir()
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(other))
     assert cli.main(["hooks", "--install"]) == 0
-    assert json.loads((other / "settings.json").read_text()) == {"hooks": {"SessionEnd": [OURS]}}
+    assert json.loads((other / "settings.json").read_text()) == {
+        "hooks": {"SessionEnd": [OURS], "Notification": [NOTE]}}
     assert not _settings(env).exists()
 
 
@@ -280,7 +287,7 @@ def test_status_changes_nothing_and_shows_what_install_would_add(env, capsys):
 
 
 def test_status_when_installed(env, capsys):
-    _write(env, {"hooks": {"SessionEnd": [OURS]}})
+    _write(env, {"hooks": {"SessionEnd": [OURS], "Notification": [NOTE]}})
     assert cli.main(["hooks"]) == 0
     out = capsys.readouterr().out
     assert "installed" in out and "not installed" not in out

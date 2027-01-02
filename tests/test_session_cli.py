@@ -157,6 +157,7 @@ class Web:
             sessions_provider=c["provider"],
             pane_provider=c.get("pane_provider"),
             pane_input_provider=c.get("pane_input_provider"),
+            pane_choice_provider=c.get("pane_choice_provider"),
             chat_provider=c.get("chat_provider"),
             dashboard_auth_provider=c.get("dashboard_auth_provider"),
             login_provider=c.get("login_provider"),

@@ -3,14 +3,14 @@
   "now": 1800000000,
   "current_boot": "fixture-boot-b@2000",
   "what_each_entry_is_for": {
-    "1101": "live in a tab. Transcript one token UNDER the 'tight' threshold: context_pressure ok. Remote Control reachable. Has a Claude Code version.",
-    "1201": "live in a tab, sid guessed, skip_permissions on. Transcript exactly AT the 'tight' threshold: tight. Remote Control unreachable (bridge id null). Autokick turned off for this session.",
-    "1301": "live over ssh, sid verified. A 200k-window model exactly AT the compaction threshold: will-compact. Reachable and waiting on a permission prompt.",
-    "1401": "ghost (alive, no controlling terminal). A v2 entry on disk. No model in the transcript: context_pressure unknown. No state file: Remote Control unknown.",
-    "1501": "crashed (pid dead, this boot), 2 revive strikes. A v1 entry on disk. A model this build has no window for: unknown. Its state file names a pid that is not its claude: unknown, and that file's waiting_for is not carried.",
+    "1101": "live in a tab. Transcript one token UNDER the 'tight' threshold: context_pressure ok. Remote Control reachable. Has a Claude Code version. Needs you (permission): its transcript was written exactly AT the clear margin after the record, so it still waits.",
+    "1201": "live in a tab, sid guessed, skip_permissions on. Transcript exactly AT the 'tight' threshold: tight. Remote Control unreachable (bridge id null). Autokick turned off for this session. A question record, but its transcript was written one second PAST the clear margin: answered, attention null.",
+    "1301": "live over ssh, sid verified. A 200k-window model exactly AT the compaction threshold: will-compact. Reachable and waiting on a permission prompt. Needs you (idle): the record is exactly AT the maximum age, so it still counts.",
+    "1401": "ghost (alive, no controlling terminal). A v2 entry on disk. No model in the transcript: context_pressure unknown. No state file: Remote Control unknown. Has a fresh 'needs you' record, but a ghost is not live or parked: attention null.",
+    "1501": "crashed (pid dead, this boot), 2 revive strikes. A v1 entry on disk. A model this build has no window for: unknown. Its state file names a pid that is not its claude: unknown, and that file's waiting_for is not carried. Has a fresh 'needs you' record, but it is crashed: attention null.",
     "1601": "crashed (earlier boot; the fake process table says its pid is alive with a terminal, which the boot check must not consult). A v4 entry on disk. Running outside crr and named on a command line: running_elsewhere, can_take_over. Transcript one token UNDER the compaction threshold: tight.",
     "1701": "crashed (earlier boot). Running outside crr but known only from a state file (not named): running_elsewhere, cannot be taken over. Transcript exactly AT the compaction threshold.",
-    "1801": "parked: crashed entry whose tmux session is live, nobody attached. A v3 entry on disk, 1 revive strike. Transcript exactly AT the 'tight' threshold.",
+    "1801": "parked: crashed entry whose tmux session is live, nobody attached. A v3 entry on disk, 1 revive strike. Transcript exactly AT the 'tight' threshold. Needs you (question, no message): its transcript time could not be read, which is not an answer.",
     "1901": "parked and attached: re-keyed onto the live pane (host tmux), a client attached. A 200k-window model one token UNDER 'tight'.",
     "2001": "live, host tmux, but its tmux session is not among the live ones: stays live. State file has no bridgeSessionId field: unknown. A 200k-window model exactly AT 'tight'.",
     "2101": "benign duplicate: the shell that launched sid ...08 lingers, crashed, beside 2201. Its conversation runs, but in crr's own tmux session: not running_elsewhere.",
@@ -22,7 +22,7 @@
     "2701": "crashed, running elsewhere, but a live sibling (2801) holds the same sid: cannot be taken over.",
     "2801": "live sibling of 2701.",
     "3001": "live in a tab whose entry names a tmux session that happens to be live: stays live (only a host-tmux entry is promoted to parked).",
-    "2901": "live; state file carries an empty-string bridge id: unknown, never 'unreachable'. Transcript exactly AT the 'tight' threshold."
+    "2901": "live; state file carries an empty-string bridge id: unknown, never 'unreachable'. Transcript exactly AT the 'tight' threshold. An idle record one second PAST the maximum age: expired, attention null."
   },
   "journal": [
     {
@@ -798,6 +798,55 @@
       },
       "writer_alive": true,
       "on_ac": true
+    },
+    "attention": {
+      "what": "The 'needs you' records crr's Notification hook wrote (at = epoch seconds), each session's transcript modification time (absent = could not be read), and whether the hook is installed. Card 1101 sits exactly AT attention_clear_margin_seconds and 1201 one second past it; 1301 exactly AT attention_max_age_hours and 2901 one second past it.",
+      "hook_installed": true,
+      "records": {
+        "f1c7ed00-0000-4000-8000-000000000001": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "at": 1799999700
+        },
+        "f1c7ed00-0000-4000-8000-000000000002": {
+          "kind": "question",
+          "message": "fixture: Claude is asking a question",
+          "at": 1799999800
+        },
+        "f1c7ed00-0000-4000-8000-000000000003": {
+          "kind": "idle",
+          "message": "fixture: Claude is waiting for your input",
+          "at": 1799913600
+        },
+        "f1c7ed00-0000-4000-8000-000000000012": {
+          "kind": "idle",
+          "message": "fixture: Claude is waiting for your input",
+          "at": 1799913599
+        },
+        "f1c7ed00-0000-4000-8000-000000000108": {
+          "kind": "question",
+          "message": "",
+          "at": 1799999940
+        },
+        "f1c7ed00-0000-4000-8000-000000000004": {
+          "kind": "permission",
+          "message": "fixture: a ghost's record",
+          "at": 1799999940
+        },
+        "f1c7ed00-0000-4000-8000-000000000005": {
+          "kind": "permission",
+          "message": "fixture: a crashed session's record",
+          "at": 1799999940
+        }
+      },
+      "transcript_mtimes": {
+        "f1c7ed00-0000-4000-8000-000000000001": 1799999702,
+        "f1c7ed00-0000-4000-8000-000000000002": 1799999803,
+        "f1c7ed00-0000-4000-8000-000000000003": 1799910000,
+        "f1c7ed00-0000-4000-8000-000000000012": 1799910000,
+        "f1c7ed00-0000-4000-8000-000000000004": 1799996400,
+        "f1c7ed00-0000-4000-8000-000000000005": 1799996400
+      }
     }
   },
   "scenarios": {
@@ -966,6 +1015,42 @@
       "probes": {
         "tmux_live": null,
         "tmux_attached": null
+      }
+    },
+    "attention-hook-not-installed": {
+      "what": "The Notification hook is confidently not installed and there are no records: no card waits, and the page can offer to install it.",
+      "only_pids": [
+        1101,
+        1201
+      ],
+      "probes": {
+        "attention": {
+          "hook_installed": false,
+          "records": {},
+          "transcript_mtimes": {}
+        }
+      }
+    },
+    "attention-hook-unknown": {
+      "what": "The Claude Code settings could not be read, so whether the hook is installed is unknown (null, not false). A record that is on disk still shows.",
+      "only_pids": [
+        1101,
+        1201
+      ],
+      "probes": {
+        "attention": {
+          "hook_installed": null,
+          "records": {
+            "f1c7ed00-0000-4000-8000-000000000001": {
+              "kind": "permission",
+              "message": "fixture: Claude needs your permission to use Bash",
+              "at": 1799999970
+            }
+          },
+          "transcript_mtimes": {
+            "f1c7ed00-0000-4000-8000-000000000001": 1799996400
+          }
+        }
       }
     }
   }

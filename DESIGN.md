@@ -272,6 +272,41 @@ logged (`session_end_hook.log`), which is how the owner can find out what
 their Claude Code reports for a closed window; and no `timeout`, because a
 per-hook timeout raises the 1.5 second budget Claude Code waits at exit.
 
+**[lesson: "needs you" is observed, never decided]** The same installer adds
+a second entry, on Claude Code's `Notification` hook
+(`claude_hooks.EVENTS`; both are decided, then written once). It runs
+`crr hook notification`, which maps the notification type to a kind of wait
+(`crr.core.attention`: permission, question, idle; a closed table, every
+other type is ignored) and writes `<state_dir>/attention/<sid>.json`, one
+small file per conversation, atomically and without a lock, because several
+sessions' hooks run at once. crr installs no `PermissionRequest` hook: that
+event can answer a permission, and what Claude may do is not crr's to
+decide. The Notification hook can only be told.
+
+No event says a prompt was answered, so whether a record still counts is a
+pure rule, `attention.verdict`, used by the cards and by the sweep alike:
+it stops counting when it is older than `attention_max_age_hours`, when the
+transcript was written more than `attention_clear_margin_seconds` after it,
+when the session is not live or parked, or when crr revived the session
+after it. Unknowns stay apart: a transcript time that cannot be read is not
+an answer (the record still shows), and a session crr cannot place is
+neither shown nor deleted. The hook only writes; the watchdog pass deletes
+what a certain verdict says is stale (`crr gc` does the same without asking
+which sessions run). The card carries `attention` (`kind`, `message`,
+`since`) and the payload `attention_hook_installed`, tri-state, read from
+the settings file at most every `attention_hook_check_seconds`.
+
+The phone notification is the only request crr sends off the machine on its
+own. `crr.core.notify` decides what and whether (a fixed line per kind, so
+nothing about the project leaves unless the owner passed
+`--include-details`; one attempt per session and kind per
+`notify_min_interval_seconds`, recorded before it is made); the `Notifier`
+port (`crr.adapters.notify_http`, urllib) makes it: https or loopback only,
+no redirects, one bounded attempt. Where it goes lives in `notify.json`,
+written only by `crr notify` on the host. It is deliberately not a config
+key and has no dashboard endpoint: a route that sets an outbound URL is a
+request-forgery hole.
+
 ### Session operations (all classifier-gated, pid-keyed)
 
 `kick` (restart claude in place, same conversation), `close` (remote
@@ -423,6 +458,17 @@ journal entry's pid:
 - **Input** (`pane.send`). `POST /api/pane-input` types text and/or presses
   one allowlisted key. The Chat composer is this same call (text, then
   Enter); the reply arrives through the transcript.
+- **Choices** (`pane.find_choices`, `pane.send_choice`). When the bottom of
+  the pane is a numbered prompt (2 to 9 consecutive options, exactly one
+  marked by the cursor, at most a few lines below), `/api/pane` lists the
+  options and a digest of the prompt: the options plus the lines above
+  them, so the same options under another command are another prompt.
+  `POST /api/pane-input` with a `choice` re-captures the pane, recomputes
+  both, and types the one digit (no Enter) only if the digest still matches
+  and the digit is an option now on screen; otherwise nothing is typed and
+  the page is told to look again. Same gates as any input. That a digit
+  alone selects an option is how Claude Code's prompts are documented to
+  behave and was verified against a stand-in, not a running Claude Code.
 
 Rules this part holds to:
 

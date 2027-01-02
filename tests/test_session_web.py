@@ -44,7 +44,8 @@ def _pane_payload(pid=4242):
     return {"contract": contracts.PANE_CONTRACT_VERSION, "pid": pid, "session_id": _SID,
             "tmux_session": f"crr-{_SID}", "state": "ok", "detail": "", "text": "> hi",
             "truncated": False, "cols": 80, "rows": 24, "input": "login-required",
-            "input_detail": "needs the login", "input_max_chars": 10000, "keys": ["Enter"]}
+            "input_detail": "needs the login", "input_max_chars": 10000, "keys": ["Enter"],
+            "choices": [], "choices_digest": ""}
 
 
 def test_pane_get_passes_the_pid_to_the_provider_and_returns_its_payload():

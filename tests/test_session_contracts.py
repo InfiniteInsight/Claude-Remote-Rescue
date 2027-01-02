@@ -15,7 +15,8 @@ def _pane(**over):
     base = {"contract": contracts.PANE_CONTRACT_VERSION, "pid": 4242, "session_id": _SID,
             "tmux_session": f"crr-{_SID}", "state": "ok", "detail": "", "text": "> hi",
             "truncated": False, "cols": 80, "rows": 24, "input": "allowed",
-            "input_detail": "", "input_max_chars": 10000, "keys": ["Enter", "Ctrl-C"]}
+            "input_detail": "", "input_max_chars": 10000, "keys": ["Enter", "Ctrl-C"],
+            "choices": [], "choices_digest": ""}
     base.update(over)
     return base
 
@@ -25,7 +26,8 @@ def _not_ok(state, **over):
 
 
 def test_pane_payload_roundtrips():
-    assert contracts.PANE_CONTRACT_VERSION == 1
+    # v2 adds `choices` and `choices_digest` (tests/test_pane_choices.py).
+    assert contracts.PANE_CONTRACT_VERSION == 2
     contracts.validate_pane_payload(_pane())
     contracts.validate_pane_payload(_pane(cols=None, rows=None, truncated=True))
     contracts.validate_pane_payload(_pane(session_id=None))
@@ -167,3 +169,66 @@ def test_chat_payload_rejects_extra_keys_and_non_mappings():
     for bad in (None, [], "x", 5):
         with pytest.raises(contracts.ContractError):
             contracts.validate_chat_payload(bad)
+
+
+# --------------------------------------------------------------------------
+# /api/pane `choices` (v2)
+# --------------------------------------------------------------------------
+
+_DIGEST = "0123456789abcdef"
+
+
+def _choices(n=2):
+    return [{"send": str(i), "label": f"made-up option {i}"} for i in range(1, n + 1)]
+
+
+def test_pane_payload_with_choices_validates():
+    for n in range(2, 10):
+        contracts.validate_pane_payload(_pane(choices=_choices(n), choices_digest=_DIGEST))
+    # Offered whatever the typing policy says: the page decides on buttons.
+    contracts.validate_pane_payload(_pane(choices=_choices(), choices_digest=_DIGEST,
+                                          input="disabled", input_detail="off"))
+
+
+@pytest.mark.parametrize("over", [
+    {"choices": None}, {"choices": "1"}, {"choices": {}},
+    {"choices": _choices(1), "choices_digest": _DIGEST},           # one option is no menu
+    {"choices": _choices(9) + [{"send": "10", "label": "ten"}], "choices_digest": _DIGEST},
+    {"choices": [{"send": "1", "label": "a"}, {"send": "3", "label": "c"}],
+     "choices_digest": _DIGEST},                                    # not its own number
+    {"choices": [{"send": "2", "label": "b"}, {"send": "1", "label": "a"}],
+     "choices_digest": _DIGEST},
+    {"choices": [{"send": 1, "label": "a"}, {"send": 2, "label": "b"}],
+     "choices_digest": _DIGEST},
+    {"choices": [{"send": "1", "label": ""}, {"send": "2", "label": "b"}],
+     "choices_digest": _DIGEST},
+    {"choices": [{"send": "1", "label": "x" * 121}, {"send": "2", "label": "b"}],
+     "choices_digest": _DIGEST},
+    {"choices": [{"send": "1", "label": "a", "key": "Enter"}, {"send": "2", "label": "b"}],
+     "choices_digest": _DIGEST},
+    {"choices": [{"send": "1"}, {"send": "2", "label": "b"}], "choices_digest": _DIGEST},
+    {"choices": _choices(), "choices_digest": ""},                  # choices need a digest
+    {"choices": _choices(), "choices_digest": "XYZ"},
+    {"choices": _choices(), "choices_digest": None},
+    {"choices": [], "choices_digest": _DIGEST},                     # and a digest needs choices
+    {"choices_digest": None},
+])
+def test_pane_payload_rejects_malformed_choices(over):
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_pane_payload(_pane(**over))
+
+
+@pytest.mark.parametrize("state", ["not-in-tmux", "gone", "unknown"])
+def test_pane_payload_offers_choices_only_for_a_confirmed_live_pane(state):
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_pane_payload(
+            _not_ok(state, choices=_choices(), choices_digest=_DIGEST))
+
+
+@pytest.mark.parametrize("value, ok", [
+    (_DIGEST, True), ("0" * 16, True),
+    ("0" * 15, False), ("0" * 17, False), ("ABCDEF0123456789", False), ("", False),
+    (None, False), (0, False), (_DIGEST + "\n", False),
+])
+def test_valid_choices_digest(value, ok):
+    assert contracts.valid_choices_digest(value) is ok

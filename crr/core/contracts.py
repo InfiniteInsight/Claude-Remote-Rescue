@@ -109,7 +109,22 @@ JOURNAL_SCHEMA_VERSION = 5
 # null when there is no matched running process or no readable version
 # (tray design 2026-11-05, "Dashboard additions"). See
 # readable_claude_version.
-SESSIONS_CONTRACT_VERSION = 22
+# v23: reserved (held by parallel work; its ledger line replaces this one at merge)
+# v24 adds `attention` to the CARD and `attention_hook_installed` to the
+# PAYLOAD ("needs you"). `attention` is null, or `{"kind", "message",
+# "since"}`: the session is waiting on the person, as Claude Code's
+# Notification hook last reported it to `crr hook notification` and as far as
+# crr can tell still is (crr.core.attention.verdict). `kind` is one of
+# ATTENTION_KINDS, `message` the hook's own text cleaned to one bounded line
+# (may be ""), `since` the ISO time of the report. It is null on every card
+# where the hook is not installed, so the payload says which:
+# `attention_hook_installed` is true, false, or null when Claude Code's
+# settings could not be read. A v22 consumer reading null as "nothing is
+# waiting" would be wrong on a machine without the hook, which is why this
+# is a bump and not an optional key. `waiting_for` is untouched: it is
+# Claude Code's undocumented state file, read only for sessions with a
+# matched process.
+SESSIONS_CONTRACT_VERSION = 24
 # v2 adds the plain-English `summary` list (restored 2026-08-08, #38 — this
 #    entry was deleted rather than superseded when v3 landed)
 # v3 adds `params` — the generating caps/lookback/timeout
@@ -193,7 +208,14 @@ DIRS_CONTRACT_VERSION = 3
 # (`unknown`) apart from "confirmed ended" (`gone`), `truncated` says the
 # text was capped, and `input` says whether this dashboard may type at all,
 # so a page can explain a refusal before the user meets it.
-PANE_CONTRACT_VERSION = 1
+# v2 adds `choices` and `choices_digest`: the numbered options of a prompt
+# showing at the bottom of the pane (crr.core.pane.find_choices), each
+# `{"send": "<digit>", "label": "<the option's own text>"}`, and a digest of
+# the prompt they belong to. `POST /api/pane-input` takes a `choice` that
+# names one and repeats the digest, and types the digit only if the pane
+# still shows that same prompt. `choices` is [] and the digest "" when no
+# such block is on screen, when one is ambiguous, and in every state but ok.
+PANE_CONTRACT_VERSION = 2
 # The Chat view's conversation page (`GET /api/chat`).
 # v1: brand new, no prior shape. `state` keeps "no transcript" (confirmed)
 # apart from "could not read it" (`unknown`); `reset` says the cursor the
@@ -368,6 +390,28 @@ TRAY_HEARTBEAT_STORE_VERSION = 1
 # file this build does not understand is no claim of an end, and the
 # conversation revives. Brand new: no prior shape.
 SESSION_END_STORE_VERSION = 1
+# v1: attention/<session id>.json ("needs you") — a session waiting on the
+# person, as Claude Code's Notification hook reported it to `crr hook
+# notification`: `{"v", "session_id", "kind", "message", "at"}` (`kind` one
+# of ATTENTION_KINDS, `message` one cleaned line of at most
+# ATTENTION_MESSAGE_MAX characters, `at` epoch seconds on this host's
+# clock). One file per conversation, newest report wins, mode 0600 (the
+# message can quote a command). Read back by the dashboard and the watchdog
+# of whichever crr is installed then (crr.core.attention), so a file this
+# build does not understand claims no wait. Brand new: no prior shape.
+ATTENTION_STORE_VERSION = 1
+# v1: notify.json — where `crr notify set` said phone notifications go:
+# `{"v", "url", "token", "include_details", "click_url"}` (`token` and
+# `click_url` null when not given). Mode 0600: the topic in the URL and the
+# token are both secrets. Written by `crr notify` and by nothing else, never
+# served and never logged (crr.core.notify). A file this build does not
+# understand means no notification is sent, and says so. Brand new.
+NOTIFY_STORE_VERSION = 1
+# v1: notify_sent/<session id>.json — when a notification was last
+# attempted for a session, by kind: `{"v", "sent": {"<kind>": epoch
+# seconds}}`. Only what `notify_min_interval_seconds` needs; a file this
+# build does not understand holds nothing back. Brand new.
+NOTIFY_SENT_STORE_VERSION = 1
 
 
 def store_version_ok(raw: Any, current: int) -> bool:
@@ -535,6 +579,16 @@ def readable_claude_version(value: Any) -> str | None:
     return None
 
 
+# Why a session is waiting on the person (v24 `attention.kind`; the store's
+# `kind`). `permission`: a permission prompt is up. `question`: Claude Code
+# is asking something else (an elicitation, an agent that needs input).
+# `idle`: Claude finished and is waiting for the next prompt.
+ATTENTION_KINDS = ("permission", "idle", "question")
+ATTENTION_VIEW_KEYS = ("kind", "message", "since")
+ATTENTION_RECORD_KEYS = ("v", "session_id", "kind", "message", "at")
+# The longest `message` a record or a card carries, in characters.
+ATTENTION_MESSAGE_MAX = 300
+
 KEEP_AWAKE_STATES = ("holding", "not_holding", "unknown")
 KEEP_AWAKE_KEYS = ("state", "held", "missing", "reason")
 
@@ -612,12 +666,22 @@ SESSION_CARD_KEYS = (
     # reports, or None: nothing matched is running, or the file carried no
     # version crr can read. Never "" and never a guess.
     "claude_version",
+    # (v24) Waiting on the person: None, or {"kind", "message", "since"}
+    # (ATTENTION_VIEW_KEYS). Only ever set on a live or parked card. None
+    # means "nothing is waiting" only where the payload's
+    # `attention_hook_installed` is true.
+    "attention",
 )
 SESSIONS_PAYLOAD_KEYS = (
     "contract", "sessions",
     "auth_state", "auth_expires_in_seconds", "auth_reauth_url",
     "auth_source", "auth_reauth_state",
     "keep_awake",
+    # (v24) Is crr's Notification hook in Claude Code's settings (and hooks
+    # not switched off there)? True, False, or None when the settings could
+    # not be read. Tri-state on purpose: without the hook every card's
+    # `attention` is None, and that must not read as "nothing is waiting".
+    "attention_hook_installed",
 )
 
 DIAGNOSTICS_PAYLOAD_KEYS = (
@@ -872,6 +936,33 @@ def validate_session_card(card: Any) -> None:
         raise ContractError(
             f"session 'claude_version' must be a version string or null, got {version!r}"
         )
+    if card["attention"] is not None:
+        validate_attention_view(card["attention"])
+        if card["state"] not in ("live", "parked"):
+            raise ContractError(
+                f"session 'attention' on a {card['state']!r} card: only a running "
+                "session can be waiting on anyone"
+            )
+
+
+def _require_attention_message(value: Any, what: str) -> None:
+    _require_type(value, str, what)
+    if len(value) > ATTENTION_MESSAGE_MAX:
+        raise ContractError(f"{what} is longer than {ATTENTION_MESSAGE_MAX} characters")
+    if not value.isprintable():       # "" is printable; a newline or ESC is not
+        raise ContractError(f"{what} must be one line with no control characters")
+
+
+def validate_attention_view(view: Any) -> None:
+    """Raise ContractError unless ``view`` is a card's ``attention`` (v24)."""
+    what = "session 'attention'"
+    view = _require_mapping(view, what)
+    _require_exact_keys(view, ATTENTION_VIEW_KEYS, what)
+    _require_enum(view["kind"], ATTENTION_KINDS, f"{what} 'kind'")
+    _require_attention_message(view["message"], f"{what} 'message'")
+    _require_type(view["since"], str, f"{what} 'since'")
+    if not view["since"]:
+        raise ContractError(f"{what} 'since' is empty")
 
 
 def validate_sessions_payload(payload: Any) -> None:
@@ -913,6 +1004,9 @@ def validate_sessions_payload(payload: Any) -> None:
                 "the link's sign-in is not running"
             )
     validate_keep_awake(payload["keep_awake"])
+    installed = payload["attention_hook_installed"]
+    if installed is not None:
+        _require_type(installed, bool, "/api/sessions 'attention_hook_installed'")
 
 
 def validate_keep_awake(view: Any) -> None:
@@ -1054,7 +1148,20 @@ PANE_PAYLOAD_KEYS = (
     "contract", "pid", "session_id", "tmux_session", "state", "detail",
     "text", "truncated", "cols", "rows",
     "input", "input_detail", "input_max_chars", "keys",
+    "choices", "choices_digest",
 )
+PANE_CHOICE_KEYS = ("send", "label")
+# What a choice sends: its own number, one digit.
+PANE_CHOICE_SENDS = tuple("123456789")
+PANE_CHOICE_LABEL_MAX = 120
+_PANE_CHOICES_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def valid_choices_digest(value: Any) -> bool:
+    """True iff ``value`` is a digest ``crr.core.pane.find_choices`` makes."""
+    return isinstance(value, str) and bool(_PANE_CHOICES_DIGEST_RE.fullmatch(value))
+
+
 CHAT_PAYLOAD_KEYS = (
     "contract", "pid", "session_id", "state", "detail", "messages",
     "cursor", "earlier", "more", "reset",
@@ -1522,6 +1629,30 @@ def validate_pane_payload(payload: Any) -> None:
     _require_type(payload["keys"], list, f"{what} 'keys'")
     for key in payload["keys"]:
         _require_type(key, str, f"{what} 'keys' item")
+    # (v2) A prompt's own numbered options.
+    choices = payload["choices"]
+    _require_type(choices, list, f"{what} 'choices'")
+    for n, choice in enumerate(choices, start=1):
+        choice = _require_mapping(choice, f"{what} 'choices' item")
+        _require_exact_keys(choice, PANE_CHOICE_KEYS, f"{what} 'choices' item")
+        # Numbered 1..N in order: the digit sent is the number shown.
+        if choice["send"] != str(n):
+            raise ContractError(
+                f"{what} 'choices' item {n} sends {choice['send']!r}, not its own number")
+        _require_type(choice["label"], str, f"{what} 'choices' item 'label'")
+        if not choice["label"] or len(choice["label"]) > PANE_CHOICE_LABEL_MAX:
+            raise ContractError(
+                f"{what} 'choices' item 'label' must be 1..{PANE_CHOICE_LABEL_MAX} characters")
+    if choices:
+        if payload["state"] != "ok":
+            raise ContractError(f"{what} offers choices in state {payload['state']!r}")
+        if not 2 <= len(choices) <= len(PANE_CHOICE_SENDS):
+            raise ContractError(
+                f"{what} 'choices' must be empty or 2..{len(PANE_CHOICE_SENDS)} options")
+        if not valid_choices_digest(payload["choices_digest"]):
+            raise ContractError(f"{what} 'choices_digest' must name the prompt the choices are from")
+    elif payload["choices_digest"] != "":
+        raise ContractError(f"{what} 'choices_digest' without choices")
 
 
 _CHAT_CURSOR_RE = re.compile(r"[0-9]{1,15}\.[0-9a-f]{16}")
@@ -1721,6 +1852,24 @@ def validate_session_end_record(record: Any) -> None:
     if isinstance(at, bool) or not isinstance(at, (int, float)) \
             or not math.isfinite(at) or at <= 0:
         raise ContractError("session end 'ended_at' must be a positive, finite number")
+
+
+def validate_attention_record(record: Any) -> None:
+    """Raise ContractError unless ``record`` is an attention record this
+    build can read (see ATTENTION_STORE_VERSION)."""
+    what = "attention record"
+    record = _require_mapping(record, what)
+    _require_exact_keys(record, ATTENTION_RECORD_KEYS, what)
+    if not exact_version(record["v"], ATTENTION_STORE_VERSION):
+        raise ContractError(
+            f"{what} 'v' must be {ATTENTION_STORE_VERSION}, got {record['v']!r}")
+    if not valid_session_id(record["session_id"]):
+        raise ContractError(f"{what} 'session_id' is not a session id")
+    _require_enum(record["kind"], ATTENTION_KINDS, f"{what} 'kind'")
+    _require_attention_message(record["message"], f"{what} 'message'")
+    _require_epoch(record["at"], f"{what} 'at'")
+    if record["at"] <= 0:
+        raise ContractError(f"{what} 'at' must be a positive time")
 
 
 # --------------------------------------------------------------------------

@@ -1,11 +1,12 @@
 {
-  "autokick-global-off": {
+  "attention-hook-not-installed": {
+    "attention_hook_installed": false,
     "auth_expires_in_seconds": 259201,
     "auth_reauth_state": "none",
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [
         "sleep"
@@ -18,6 +19,181 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
+        "autokick": "on",
+        "can_take_over": false,
+        "claude_version": "2.1.100",
+        "conflict": false,
+        "context_pressure": "ok",
+        "cwd": "/fixture/project-01",
+        "duplicate_group": null,
+        "host": "tab",
+        "last_active": "2027-01-14T10:00:00+00:00",
+        "last_prompt": "fixture prompt 1",
+        "last_reply": "fixture reply 1",
+        "model": "claude-opus-4-8",
+        "pid": 1101,
+        "remote_control": "reachable",
+        "revive_strikes": 0,
+        "running_elsewhere": false,
+        "session_id": "f1c7ed00-0000-4000-8000-000000000001",
+        "shell": "zsh",
+        "sid8": "f1c7ed00",
+        "sid_source": "injected",
+        "skip_permissions": false,
+        "slug": "fixture-conversation-1",
+        "state": "live",
+        "title": "Fixture conversation 1",
+        "tmux_session": null,
+        "updated": "2027-01-14T09:00:00+00:00",
+        "waiting_for": ""
+      },
+      {
+        "adopted": false,
+        "attached": false,
+        "attention": null,
+        "autokick": "off",
+        "can_take_over": false,
+        "claude_version": "2.1.100",
+        "conflict": false,
+        "context_pressure": "tight",
+        "cwd": "/fixture/project-02",
+        "duplicate_group": null,
+        "host": "tab",
+        "last_active": "2027-01-14T10:00:00+00:00",
+        "last_prompt": "fixture prompt 2",
+        "last_reply": "fixture reply 2",
+        "model": "claude-sonnet-4-6",
+        "pid": 1201,
+        "remote_control": "unreachable",
+        "revive_strikes": 0,
+        "running_elsewhere": false,
+        "session_id": "f1c7ed00-0000-4000-8000-000000000002",
+        "shell": "bash",
+        "sid8": "f1c7ed00",
+        "sid_source": "guessed",
+        "skip_permissions": true,
+        "slug": "fixture-conversation-2",
+        "state": "live",
+        "title": "Fixture conversation 2",
+        "tmux_session": null,
+        "updated": "2027-01-14T09:00:00+00:00",
+        "waiting_for": ""
+      }
+    ]
+  },
+  "attention-hook-unknown": {
+    "attention_hook_installed": null,
+    "auth_expires_in_seconds": 259201,
+    "auth_reauth_state": "none",
+    "auth_reauth_url": null,
+    "auth_source": "credentials_file",
+    "auth_state": "valid",
+    "contract": 24,
+    "keep_awake": {
+      "held": [
+        "sleep"
+      ],
+      "missing": [],
+      "reason": "crr: 10 Claude sessions live",
+      "state": "holding"
+    },
+    "sessions": [
+      {
+        "adopted": false,
+        "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:59:30+00:00"
+        },
+        "autokick": "on",
+        "can_take_over": false,
+        "claude_version": "2.1.100",
+        "conflict": false,
+        "context_pressure": "ok",
+        "cwd": "/fixture/project-01",
+        "duplicate_group": null,
+        "host": "tab",
+        "last_active": "2027-01-14T10:00:00+00:00",
+        "last_prompt": "fixture prompt 1",
+        "last_reply": "fixture reply 1",
+        "model": "claude-opus-4-8",
+        "pid": 1101,
+        "remote_control": "reachable",
+        "revive_strikes": 0,
+        "running_elsewhere": false,
+        "session_id": "f1c7ed00-0000-4000-8000-000000000001",
+        "shell": "zsh",
+        "sid8": "f1c7ed00",
+        "sid_source": "injected",
+        "skip_permissions": false,
+        "slug": "fixture-conversation-1",
+        "state": "live",
+        "title": "Fixture conversation 1",
+        "tmux_session": null,
+        "updated": "2027-01-14T09:00:00+00:00",
+        "waiting_for": ""
+      },
+      {
+        "adopted": false,
+        "attached": false,
+        "attention": null,
+        "autokick": "off",
+        "can_take_over": false,
+        "claude_version": "2.1.100",
+        "conflict": false,
+        "context_pressure": "tight",
+        "cwd": "/fixture/project-02",
+        "duplicate_group": null,
+        "host": "tab",
+        "last_active": "2027-01-14T10:00:00+00:00",
+        "last_prompt": "fixture prompt 2",
+        "last_reply": "fixture reply 2",
+        "model": "claude-sonnet-4-6",
+        "pid": 1201,
+        "remote_control": "unreachable",
+        "revive_strikes": 0,
+        "running_elsewhere": false,
+        "session_id": "f1c7ed00-0000-4000-8000-000000000002",
+        "shell": "bash",
+        "sid8": "f1c7ed00",
+        "sid_source": "guessed",
+        "skip_permissions": true,
+        "slug": "fixture-conversation-2",
+        "state": "live",
+        "title": "Fixture conversation 2",
+        "tmux_session": null,
+        "updated": "2027-01-14T09:00:00+00:00",
+        "waiting_for": ""
+      }
+    ]
+  },
+  "autokick-global-off": {
+    "attention_hook_installed": true,
+    "auth_expires_in_seconds": 259201,
+    "auth_reauth_state": "none",
+    "auth_reauth_url": null,
+    "auth_source": "credentials_file",
+    "auth_state": "valid",
+    "contract": 24,
+    "keep_awake": {
+      "held": [
+        "sleep"
+      ],
+      "missing": [],
+      "reason": "crr: 10 Claude sessions live",
+      "state": "holding"
+    },
+    "sessions": [
+      {
+        "adopted": false,
+        "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:55:00+00:00"
+        },
         "autokick": "global-off",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -49,6 +225,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "global-off",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -80,12 +257,13 @@
     ]
   },
   "autokick-settings-degraded": {
+    "attention_hook_installed": true,
     "auth_expires_in_seconds": 259201,
     "auth_reauth_state": "none",
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [
         "sleep"
@@ -98,6 +276,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:55:00+00:00"
+        },
         "autokick": "degraded",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -129,6 +312,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "degraded",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -160,12 +344,13 @@
     ]
   },
   "keep-awake-half-held": {
+    "attention_hook_installed": true,
     "auth_expires_in_seconds": 259201,
     "auth_reauth_state": "none",
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [
         "sleep"
@@ -180,6 +365,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:55:00+00:00"
+        },
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -211,6 +401,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "off",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -242,12 +433,13 @@
     ]
   },
   "keep-awake-never-reported": {
+    "attention_hook_installed": true,
     "auth_expires_in_seconds": 259201,
     "auth_reauth_state": "none",
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [],
       "missing": [],
@@ -258,6 +450,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:55:00+00:00"
+        },
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -289,6 +486,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "off",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -320,12 +518,13 @@
     ]
   },
   "keep-awake-report-stale": {
+    "attention_hook_installed": true,
     "auth_expires_in_seconds": 259201,
     "auth_reauth_state": "none",
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [],
       "missing": [],
@@ -336,6 +535,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:55:00+00:00"
+        },
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -367,6 +571,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "off",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -398,12 +603,13 @@
     ]
   },
   "login-expired-reauth-running": {
+    "attention_hook_installed": true,
     "auth_expires_in_seconds": -7200,
     "auth_reauth_state": "active",
     "auth_reauth_url": "https://fixture.invalid/oauth/authorize?code=true",
     "auth_source": "credentials_file",
     "auth_state": "expired",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [
         "sleep"
@@ -416,6 +622,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:55:00+00:00"
+        },
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -447,6 +658,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "off",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -478,12 +690,13 @@
     ]
   },
   "login-expiring": {
+    "attention_hook_installed": true,
     "auth_expires_in_seconds": 259200,
     "auth_reauth_state": "none",
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "expiring",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [
         "sleep"
@@ -496,6 +709,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:55:00+00:00"
+        },
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -527,6 +745,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "off",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -558,12 +777,13 @@
     ]
   },
   "login-from-the-cli-probe": {
+    "attention_hook_installed": true,
     "auth_expires_in_seconds": null,
     "auth_reauth_state": "none",
     "auth_reauth_url": null,
     "auth_source": "cli_probe",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [
         "sleep"
@@ -576,6 +796,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:55:00+00:00"
+        },
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -607,6 +832,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "off",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -638,12 +864,13 @@
     ]
   },
   "login-unknown": {
+    "attention_hook_installed": true,
     "auth_expires_in_seconds": null,
     "auth_reauth_state": "timed_out",
     "auth_reauth_url": null,
     "auth_source": "none",
     "auth_state": "unknown",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [
         "sleep"
@@ -656,6 +883,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:55:00+00:00"
+        },
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -687,6 +919,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "off",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -718,12 +951,13 @@
     ]
   },
   "main": {
+    "attention_hook_installed": true,
     "auth_expires_in_seconds": 259201,
     "auth_reauth_state": "none",
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [
         "sleep"
@@ -736,6 +970,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "permission",
+          "message": "fixture: Claude needs your permission to use Bash",
+          "since": "2027-01-15T07:55:00+00:00"
+        },
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -767,6 +1006,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "off",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -798,6 +1038,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "idle",
+          "message": "fixture: Claude is waiting for your input",
+          "since": "2027-01-14T08:00:00+00:00"
+        },
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.101",
@@ -829,6 +1074,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -860,6 +1106,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -891,6 +1138,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": true,
         "claude_version": null,
@@ -922,6 +1170,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -953,6 +1202,11 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": {
+          "kind": "question",
+          "message": "",
+          "since": "2027-01-15T07:59:00+00:00"
+        },
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -984,6 +1238,7 @@
       {
         "adopted": false,
         "attached": true,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -1015,6 +1270,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -1046,6 +1302,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -1077,6 +1334,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -1108,6 +1366,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.0.77",
@@ -1139,6 +1398,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -1170,6 +1430,7 @@
       {
         "adopted": true,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -1201,6 +1462,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -1232,6 +1494,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -1263,6 +1526,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",
@@ -1294,6 +1558,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -1325,12 +1590,13 @@
     ]
   },
   "tmux-state-unknown": {
+    "attention_hook_installed": true,
     "auth_expires_in_seconds": 259201,
     "auth_reauth_state": "none",
     "auth_reauth_url": null,
     "auth_source": "credentials_file",
     "auth_state": "valid",
-    "contract": 22,
+    "contract": 24,
     "keep_awake": {
       "held": [
         "sleep"
@@ -1343,6 +1609,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -1374,6 +1641,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": null,
@@ -1405,6 +1673,7 @@
       {
         "adopted": false,
         "attached": false,
+        "attention": null,
         "autokick": "on",
         "can_take_over": false,
         "claude_version": "2.1.100",

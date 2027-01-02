@@ -177,7 +177,17 @@ from crr.core import contracts
 # and how large `crr hook session-end`'s own log may grow; see
 # crr.core.session_end)
 # v42: reserved (held by parallel work; its ledger line replaces this one at merge)
-# v43: reserved (held by parallel work; its ledger line replaces this one at merge)
+# v43: added attention_clear_margin_seconds / attention_max_age_hours /
+# attention_hook_check_seconds / attention_log_max_bytes ("needs you": when a
+# record written by the opt-in Notification hook stops counting, how long the
+# dashboard trusts one read of Claude Code's settings for "is the hook
+# installed", and the hook's log cap; see crr.core.attention) and
+# notify_timeout_seconds / notify_min_interval_seconds / notify_permission /
+# notify_question / notify_idle (the phone notification `crr notify set`
+# turns on: the request's time limit, the least time between two for one
+# session and kind, and which kinds send one; see crr.core.notify). Where
+# notifications go is NOT a setting: it is a private store only `crr notify`
+# writes.
 # v44: reserved (held by parallel work; its ledger line replaces this one at merge)
 # v45: added saved_starts_max / saved_start_name_max_chars /
 # saved_start_late_grace_minutes (saved starts: a folder and an optional first
@@ -255,6 +265,44 @@ DEFAULTS: dict[str, Any] = {
     # Claude Code gave, and what crr did with it) to session_end_hook.log in
     # the state dir, cut back to its newest half past this size. 0 = no log.
     "session_end_log_max_bytes": 65536,
+    # "Needs you" (crr.core.attention): the opt-in Notification hook records
+    # that a session is waiting on the person. A record stops counting once
+    # the session's transcript is written to later than the record plus this
+    # margin: the answer produced a new line. The margin absorbs a transcript
+    # write that lands in the same moment as the hook call (the two clocks
+    # are the same host's, so there is no skew to cover). 0 = any later
+    # write clears it.
+    "attention_clear_margin_seconds": 2,
+    # ...and once it is this old whatever the transcript says, so a record
+    # whose session crr lost track of cannot say "waiting" for ever. A day
+    # covers a prompt left overnight.
+    "attention_max_age_hours": 24,
+    # How long `crr web` trusts one read of Claude Code's settings file for
+    # "is the Notification hook installed" before reading it again. The
+    # answer changes only when someone runs `crr hooks`, and the sessions
+    # poll runs every few seconds. 0 = read it on every poll.
+    "attention_hook_check_seconds": 30,
+    # `crr hook notification` logs one line per call (the notification type,
+    # what crr did with it, whether a notification was sent) to
+    # notification_hook.log in the state dir, cut back to its newest half
+    # past this size. 0 = no log.
+    "attention_log_max_bytes": 65536,
+    # Phone notifications (crr.core.notify; off until `crr notify set`).
+    # The longest the one HTTP request may take before it is given up. The
+    # hook that makes it is stopped by Claude Code after
+    # claude_hooks.NOTIFICATION_TIMEOUT_SECONDS, so this must end sooner.
+    "notify_timeout_seconds": 5,
+    # The least time between two notifications for the SAME session and the
+    # SAME kind, counted from the last attempt whether or not it got through
+    # (a server that is down is not retried in a loop). Claude Code may
+    # report one wait more than once. 0 = never hold one back.
+    "notify_min_interval_seconds": 60,
+    # Which kinds of waiting send a notification. The card on the dashboard
+    # shows all three regardless. `idle` is "Claude finished and nothing was
+    # typed for about a minute", the most frequent of the three.
+    "notify_permission": True,
+    "notify_question": True,
+    "notify_idle": True,
     # tab spawn (macOS/desktop): which terminal a visible reopen uses.
     # "auto" = $TERM_PROGRAM then a sensible default; or force one — macOS:
     # "terminal"/"iterm"; Linux: "gnome-terminal"/"konsole"/"kitty"/"wezterm"
@@ -734,6 +782,11 @@ APPLY_RULES: dict[str, str] = {
     "reauth_timeout_seconds": "restart-web",
     "claude_auth_probe_timeout_seconds": "restart-web",
     "dashboard_session_hours": "restart-web",
+    # "Needs you": the sessions poll applies the clearing rule and reads the
+    # hook's status. (`crr status` and the watchdog read them afresh.)
+    "attention_clear_margin_seconds": "restart-web",
+    "attention_max_age_hours": "restart-web",
+    "attention_hook_check_seconds": "restart-web",
     # --- live: every reader loads config afresh ------------------------------
     # The five dashboard-owned keys. These rules describe a change made through
     # `crr config set`, which routes them to the dashboard's own stores
@@ -752,6 +805,13 @@ APPLY_RULES: dict[str, str] = {
     "archive_retention_days": "live",
     "session_end_keep_days": "live",
     "session_end_log_max_bytes": "live",
+    # Read by `crr hook notification`, a new process for every call.
+    "attention_log_max_bytes": "live",
+    "notify_timeout_seconds": "live",
+    "notify_min_interval_seconds": "live",
+    "notify_permission": "live",
+    "notify_question": "live",
+    "notify_idle": "live",
     "rescue_prompt_timeout_seconds": "live",
     "logs_default_lines": "live",
     "rescue_auto_open": "live",
@@ -973,6 +1033,17 @@ BOUNDS: dict[str, Bounds] = {
     "session_end_keep_days": Bounds(1, _MAX_DAYS, False),
     # Under 1 KiB the newest half holds only a handful of lines. 0 = no log.
     "session_end_log_max_bytes": Bounds(1024, _MAX_BYTES, True),
+    # --- "needs you" and notifications ------------------------------------------
+    "attention_clear_margin_seconds": _seconds(zero_ok=True),   # 0 = any later write clears
+    # 0 hours expires each record as it is written. A century of hours.
+    "attention_max_age_hours": Bounds(1, _MAX_DAYS * 24, False),
+    "attention_hook_check_seconds": _seconds(zero_ok=True),     # 0 = read on every poll
+    "attention_log_max_bytes": Bounds(1024, _MAX_BYTES, True),  # 0 = no log
+    # Claude Code stops the hook after 30 s
+    # (claude_hooks.NOTIFICATION_TIMEOUT_SECONDS; a test ties the two), and
+    # the request has to end, and be logged, before that.
+    "notify_timeout_seconds": Bounds(1, 20, False),
+    "notify_min_interval_seconds": _seconds(zero_ok=True),      # 0 = never hold one back
     # --- power ----------------------------------------------------------------
     # power_block "off" is the off switch; 0 hours releases the hold as it is
     # taken. 596 hours is the longest wait the Windows holder's Int32
