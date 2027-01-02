@@ -664,6 +664,50 @@ quoting them. Picked: name the contracts and point at the constants,
 because quoted numbers go stale on the next bump. No rule changed. This
 is the project's agent-rules file, so please check that edit yourself.
 
+## D28. The "needs you" wave: scope, and the choices made before building
+
+You said "Yes to all but the logs, defer that" to my list of six
+features and two finishing items. I took that as: build everything on the
+list except the log of dashboard actions (deferred, not built).
+
+- **Where it lives:** branch `claude/crr-needs-you`, a third draft pull
+  request stacked on #209. Not added to #209, which is already large and
+  green. Version numbers step around the ones #211 (qwen) holds, so the
+  two can merge in either order.
+- **How crr learns a session is waiting:** Claude Code's `Notification`
+  hook, installed by the existing opt-in `crr hooks --install`.
+  - Options: (a) the `Notification` hook; (b) the `PermissionRequest`
+    hook, which fires at once but can also allow or deny a tool on your
+    behalf; (c) reading the terminal screen for prompt-shaped text.
+  - Picked (a). A permission prompt is reported after about six seconds
+    without typing, an idle wait after about a minute. crr never installs
+    (b): crr must not be able to decide a permission.
+  - Known limit: hooks do not run while Claude Code shows its "trust this
+    folder" dialog, so that wait cannot be detected this way.
+- **What a phone notification says:** by default a fixed line written by
+  crr ("A Claude session is waiting for a permission answer") and nothing
+  that names the project. The folder name and Claude's own message are
+  added only with `crr notify set ... --include-details`. Your ntfy topic
+  is a third party's server, so the default tells it nothing.
+- **Where the notification address is set:** on the command line only
+  (`crr notify set`), stored in a private file, never in `config.toml`
+  and never from the dashboard. A dashboard control that sets an outbound
+  address would let a logged-in browser point the host at any server.
+- **One-tap answers:** the buttons are the prompt's own numbered options,
+  read from the terminal screen. A tap is refused if the screen changed
+  since you saw it, so a tap can never land on a different question.
+  Whether a number key selects an option in Claude Code is an
+  assumption; its documentation does not say.
+- **Reading a pane, chat or diff now needs the login** (this reverses the
+  default in D18, as you approved). `session_view_requires_login = false`
+  restores the old behaviour.
+- **Uploaded files** go to `.crr-uploads/` inside the session's folder,
+  which ignores itself in git. Inside the folder because Claude Code can
+  read there without asking.
+- **Scheduled start:** one time only. Repeating schedules are not built.
+- **Qwen card label:** the page shows a card's agent when the payload
+  carries one, so it works whether or not #211 merges.
+
 ---
 
 ## Issues that look done (for the owner to close)
