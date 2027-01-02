@@ -807,8 +807,24 @@ def test_a_sweep_that_fails_does_not_fail_the_watchdog(env, tmp_path, monkeypatc
         raise RuntimeError("a made-up sweep bug")
 
     monkeypatch.setattr(cli.attention.AttentionStore, "sweep", boom)
+    _stored(tmp_path, SID, time.time() - 30)      # a record, so the sweep runs
     assert cli.main(["revive"]) == 0
     assert "a made-up sweep bug" in capsys.readouterr().err
+
+
+@_POSIX
+def test_a_watchdog_pass_with_no_records_does_not_sweep(env, tmp_path, monkeypatch):
+    # The sweep asks tmux and scans the journal; with nothing to judge it is
+    # skipped. (tests/test_saved_starts_cli.py pins that such a pass asks
+    # tmux nothing at all.)
+    _sweep(tmp_path, monkeypatch)
+    swept = []
+    monkeypatch.setattr(cli, "_sweep_attention", lambda *a, **k: swept.append(1) or 0)
+    assert cli.main(["revive"]) == 0
+    assert swept == []
+    _stored(tmp_path, SID, time.time() - 30)
+    assert cli.main(["revive"]) == 0
+    assert swept == [1]
 
 
 def test_gc_sweeps_too(env, tmp_path, capsys):

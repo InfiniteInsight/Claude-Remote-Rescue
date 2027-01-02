@@ -273,6 +273,12 @@ class AttentionStore:
             return []
         return found
 
+    def has_files(self) -> bool:
+        """Whether there is anything here a sweep could act on. One directory
+        read, so the watchdog can skip its sweep, and the tmux and journal
+        questions the sweep asks, on the common pass where nothing waits."""
+        return bool(self._files())
+
     def read_all(self) -> dict[str, Record]:
         """Session id -> its record. A missing store, or a file this build
         cannot read, claims nothing."""

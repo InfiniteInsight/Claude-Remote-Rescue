@@ -3816,9 +3816,15 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
     # not running). The hook only ever writes one; this pass, every
     # `watchdog` interval, is what takes them away again. After the lock:
     # it touches no journal file, and it must not hold up a revival.
+    # Only when there is a record to judge: the common pass, where nothing
+    # waits, reads one directory and asks tmux and the journal nothing.
     try:
-        _sweep_attention(sd, config, JournalStore(sd).scan().entries, boot, probe,
-                         tmux_spawner.list_sessions())
+        if attention.AttentionStore(sd).has_files():
+            _sweep_attention(sd, config, JournalStore(sd).scan().entries, boot, probe,
+                             tmux_spawner.list_sessions())
+        else:
+            notify.SentStore(sd).prune(
+                time.time(), older_than_seconds=config.get("notify_min_interval_seconds"))
     except Exception as exc:
         print(f"crr revive: the needs-you sweep failed ({type(exc).__name__}: {exc}); "
               "revival is not affected", file=sys.stderr)
