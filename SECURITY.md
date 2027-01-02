@@ -100,7 +100,12 @@ allowlist above is what keeps strangers off it in the first place.
 - **JSON content-type required on POST** (`application/json`): this forces a
   CORS preflight for cross-origin callers, which neutralizes
   simple-request CSRF. There is **zero CORS** — no `Access-Control-*`
-  response headers are ever emitted.
+  response headers are ever emitted. The one route that takes a file
+  instead (`POST /api/upload`) requires `application/octet-stream`, which
+  forces the same preflight.
+- **Request bodies are bounded before they are read**: a body whose
+  `Content-Length` is over `request_body_max_bytes` (an upload: over
+  `upload_max_bytes`), or is not a number, is refused without reading it.
 - **Strict input validation**: pids and session ids are validated against
   regexes before use. Actions are dispatched by an allowlist of operation
   names, never by reflecting client input into a command.
@@ -401,21 +406,32 @@ enough.
   and/or presses one key from a fixed list (Enter, Escape, Tab, Shift-Tab,
   the four arrows, Backspace, Ctrl-C).
 
-The two reads go through the Host allowlist and the dashboard login like
-every other route. That means on a dashboard you opened **without** a
-login, anyone who can reach it can read your sessions' terminals and
-conversations, which is more than the last-prompt line the cards already
-show. Set `session_view = false` if that is not what you want.
+**Reading requires the dashboard login (by default).** The two reads, and
+`GET /api/changes` below, go through the Host allowlist and the dashboard
+login like every other route, and then through one more check: unless
+`session_view_requires_login = false`, the request must have passed the
+cookie check of an **enabled** login. On a dashboard you opened with
+"Continue without login", or whose login you disabled again, they answer
+`403` with the reason and read nothing; the session list and the cards
+still show. The check is re-read on every request, so disabling the login
+closes the reads at once.
+
+With `session_view_requires_login = false` a dashboard without a login can
+read again: anyone who can reach it can then read your sessions'
+terminals, conversations and uncommitted changes, which is more than the
+last-prompt line the cards already show. That switch never opens typing or
+file upload. Set `session_view = false` to remove the surface altogether.
 
 **Typing requires the dashboard login.** `POST /api/pane-input` is refused
 unless a passphrase is set and the request carries that login's session
 cookie. "Continue without login" does not count, and neither does a
-dashboard whose setup choice has not been made: an open dashboard can
-look, and cannot type. The check is made twice, in the request handler
-(the request must have passed the cookie check) and again against the
-login store just before typing, and it is re-read on every request, so
-disabling the login turns typing off immediately. The passphrase, not the
-tailnet, is what stands between a device on your tailnet and a shell.
+dashboard whose setup choice has not been made: an open dashboard cannot
+type, whatever it is allowed to read. The check is made twice, in the
+request handler (the request must have passed the cookie check) and again
+against the login store just before typing, and it is re-read on every
+request, so disabling the login turns typing off immediately. The
+passphrase, not the tailnet, is what stands between a device on your
+tailnet and a shell.
 
 What else limits the typing endpoint:
 
@@ -481,7 +497,133 @@ buttons, and the terminal view still works.
 
 To turn it off: `session_input = false` removes typing and keeps the two
 reads; `session_view = false` removes all three endpoints (the reads then
-answer `404` and the input `503`). Both apply on a dashboard restart.
+answer `404` and the input `503`), and with them the what-changed view and
+file upload below. Both apply on a dashboard restart.
+
+## What changed: running git in a folder you did not write
+
+`GET /api/changes?pid=N` and `crr changes N` run `git` in the folder a
+session works in and return the branch, the list of changed files and the
+diff of tracked files. It is a read, gated like the two reads above (the
+dashboard login, unless `session_view_requires_login = false`), and it
+returns file content: whatever is in an uncommitted change is in the
+answer. Untracked files are listed by name only and binary files are named,
+not shown. The answer is cut at `session_changes_max_files` and
+`session_changes_max_diff_bytes`, and says when it was.
+
+**The request cannot choose the folder.** It carries a pid and nothing
+else. The folder is the one crr's journal records for that pid; no
+parameter names a path, a revision or a git option.
+
+**The folder is not trusted.** A session's folder is often a repository
+someone else wrote, or one Claude has been editing, and git can be
+configured, per repository, to run programs. Opening this view must not
+run them. Every git command is an argv list (never a shell), with a
+scrubbed environment, a time limit (`session_changes_timeout_seconds`)
+after which its whole process group is killed, and these measures, each of
+which has a test that plants a command in a made-up repository, checks
+that plain git runs it, and checks that crr's git does not:
+
+| What a repository can set | What stops it |
+| --- | --- |
+| `core.fsmonitor` (a program run on every status) | `-c core.fsmonitor=false` |
+| `diff.external`, a diff driver's `command` | `diff --no-ext-diff` |
+| a diff driver's `textconv` | `diff --no-textconv` |
+| `filter.<name>.clean` / `smudge` / `process` with a `.gitattributes` line | every filter named in any configuration git reads is overridden to nothing for the command (`-c filter.<name>.clean=` and so on, `required=false`) |
+| `core.pager` | `--no-pager`, `core.pager=cat`, `GIT_PAGER=cat`, and no terminal |
+| hooks (`post-index-change` runs on a plain `git status`), `core.hooksPath` | `--no-optional-locks` so the index is never rewritten, and `core.hooksPath=/dev/null` |
+| a submodule's own configuration | `--ignore-submodules=all`; git never enters a submodule |
+| a partial clone's remote (`ext::` transport, `uploadpack`) fetched on demand by `git diff` | `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=` (none), `protocol.allow=never`; git never contacts a remote |
+| `core.worktree` pointing outside the folder | refused: the top level git names must own the same `.git` the folder resolves to |
+| `GIT_*` variables in the dashboard's environment | dropped; only the three that choose the global and system config files are kept |
+| credential and passphrase prompts | `GIT_TERMINAL_PROMPT=0`, no askpass, standard input closed |
+
+A filter name that cannot be overridden on the command line (one
+containing `=`) makes the view answer `unknown` rather than run git
+without the override. Anything git refuses (a repository owned by another
+user, a damaged index, a timeout) is the state `unknown` with git's own
+first error line, never a guess.
+
+What this costs: with every filter off, a file that a filter normally
+rewrites (Git LFS, line-ending or keyword filters) can be listed as
+modified when `git status` in a terminal says it is clean; changes inside
+submodules are not listed; and a file that `.gitattributes` forces to be
+text is shown as text. The table is what was measured on git 2.43 on
+Linux. A future git setting that runs a program in `status` or `diff`
+would need its own line; the tests' control half (plain git must run the
+plant) is there to show when git's behaviour moves.
+
+The repository's own git configuration is still **read** (git has to, to
+find the repository), so a setting that only changes what the diff looks
+like is honoured.
+
+To turn it off: `session_changes = false` (the endpoint answers `404`;
+`crr changes` still works in a terminal, where you are already the user).
+
+## Sending a file to a session: a write outside crr's own directory
+
+`POST /api/upload?pid=N&name=<name>` writes the request body to a file
+under `.crr-uploads/` in the session's folder. It is the second place
+(after typing) where reaching the dashboard is not enough, and the only
+place the dashboard writes a file of your choosing outside crr's state
+directory.
+
+- **It requires the dashboard login**, exactly as typing does: a
+  passphrase is set, and the request carries that login's cookie.
+  "Continue without login" is refused (`403`). The check is made in the
+  request handler and again against the login store just before writing.
+  `session_view_requires_login = false` does not change this.
+- **The request cannot choose the folder.** The folder is the one crr's
+  journal records for the pid. The file always goes into the directory
+  named `.crr-uploads` directly inside it.
+- **The name cannot leave that directory.** Only the last component of the
+  name is used (both `/` and `\` separate), after Unicode compatibility
+  normalisation, so look-alike dots and slashes are treated as what they
+  would become; every character outside `A-Z a-z 0-9 . _ -` becomes `_`;
+  leading dots are removed (no hidden files, no `.gitignore`); Windows
+  device names are prefixed; the name is capped at 100 characters and is
+  never empty. Independently of that, the file is created relative to an
+  open handle on `.crr-uploads` with a name that must be a single plain
+  component, so a mistake in the cleaning could not become a path.
+- **Nothing is followed and nothing is overwritten.** `.crr-uploads` is
+  opened without following a symlink and must be a real directory; if it
+  is a link or a file, the upload is refused. The file is created
+  exclusively with mode `0600` (a name that exists, even as a dangling
+  symlink, is not written through); on a clash the name gets a number
+  (`photo-1.jpg`). A file that cannot be written completely is removed.
+- **crr creates `.crr-uploads` as `0700`** with a `.gitignore` containing
+  `*`, so uploads do not show up in `git status` or get committed by
+  accident. A `.crr-uploads` that already exists is used as it is: crr
+  does not change its mode or add the `.gitignore`.
+- **Size.** An upload over `upload_max_bytes` (10 MiB by default) is
+  refused from its `Content-Length`, before any of the body is read; a
+  missing or malformed length is refused; a body that ends early or stalls
+  for `upload_idle_timeout_seconds` is dropped and nothing is written. The
+  file is held in memory while it arrives, which is why the limit has an
+  upper bound of 100 MiB.
+- **CSRF.** The body must be `application/octet-stream`. Like
+  `application/json` on the other POST routes, a page on another site
+  cannot send that content type without a preflight request, and crr
+  never answers one. Form and `text/plain` posts are refused (`415`).
+- **A log line per upload** in the dashboard's log: the time, the pid, the
+  first eight characters of the session id, the final file name and the
+  size. Never the content.
+- **Nothing is typed into the session.** The answer carries the path; you
+  decide whether and how to tell Claude about the file.
+
+What this does not protect against: someone who is signed in can put any
+bytes, under a name of the allowed shape, into `.crr-uploads` of any
+session's folder, up to the size limit per request. crr does not inspect
+the content, does not limit how many files accumulate there, and does not
+delete them. A file there does nothing until something opens it; whether
+Claude reads it is up to what the session is told.
+
+To turn it off: `session_upload = false` (the endpoint answers `404`).
+
+**Every other request body** is now refused unread when its
+`Content-Length` is over `request_body_max_bytes` (1 MiB; the dashboard's
+own requests are a few kilobytes) or is not a number. Before this the
+server read whatever length a request declared.
 
 ## The SessionEnd hook: one entry in a file that is yours (opt-in)
 
@@ -627,8 +769,9 @@ To turn it off: `crr notify off` (removes the address and the token), and
 ## What crr does *not* do
 
 - It does not write any file outside its own state directory and the
-  service definitions you install, with one exception you have to ask for:
-  the two hook entries above.
+  service definitions you install, with two exceptions you have to ask
+  for: the two hook entries above, and a file you upload to a session,
+  which goes into `.crr-uploads/` in that session's folder.
 - It does not install a `PermissionRequest` hook, and does not allow, deny
   or answer a Claude Code prompt on its own. A prompt is answered only by a
   key someone typed, at the terminal or through the logged-in dashboard.
@@ -643,9 +786,10 @@ To turn it off: `crr notify off` (removes the address and the token), and
   exception you have to ask for: `crr notify set --include-details` adds
   the folder name and Claude Code's one-line notification message to each
   notification. It does serve conversation content to whoever can use your
-  own dashboard: the last-prompt line on each card, the "needs you" message,
-  and (unless `session_view = false`) a session's conversation and terminal
-  text, as described above.
+  own dashboard: the last-prompt line on each card and the "needs you"
+  message, and (unless `session_view = false`) a session's conversation,
+  terminal text and uncommitted changes to whoever is signed in to it, as
+  described above.
 
 ## Reporting a vulnerability
 

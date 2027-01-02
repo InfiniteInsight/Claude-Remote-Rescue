@@ -62,6 +62,15 @@ INPUT_ALLOWED = "allowed"
 INPUT_LOGIN_REQUIRED = "login-required"
 INPUT_DISABLED = "disabled"
 
+# Why a read of a session (its pane, its conversation, what changed in its
+# folder) was refused while `session_view_requires_login` is on and the
+# request did not come through the dashboard login.
+VIEW_LOGIN_REQUIRED = (
+    "Reading a session needs the dashboard login. Open Settings, set a passphrase "
+    "under Dashboard Login, and sign in. (To allow reading without a login, set "
+    "session_view_requires_login = false in crr's config.)"
+)
+
 # The names crr gives a conversation's tmux session: `crr-` plus the whole
 # session id (reviver.session_name), or the legacy first eight characters.
 _OWN_NAME_RE = re.compile(

@@ -12,7 +12,7 @@ way: adapters import core to implement these, never the reverse.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, NamedTuple, Protocol, Sequence, runtime_checkable
+from typing import Any, Iterable, Mapping, NamedTuple, Protocol, Sequence, runtime_checkable
 
 
 class ResumeProcess(NamedTuple):
@@ -698,6 +698,63 @@ class Notifier(Protocol):
 
     def post(self, url: str, body: bytes, headers: Mapping[str, str], *,
              timeout: float) -> NotifyResult:
+        ...
+
+
+class GitRun(NamedTuple):
+    """How one read-only ``git`` command ended.
+
+    ``status`` is ``"ok"`` (git exited 0, or was stopped because it had
+    written more than the caller asked to keep: see ``truncated``),
+    ``"failed"`` (git exited with an error), ``"timeout"`` (stopped after
+    the time allowed) or ``"no-git"``. ``stdout`` is at most the bytes the
+    caller asked for; ``truncated`` says git had more. ``stderr_tail`` is the
+    raw end of what git wrote, for the core to clean and bound.
+    """
+
+    status: str
+    stdout: bytes = b""
+    stderr_tail: bytes = b""
+    truncated: bool = False
+
+
+class GitReader(Protocol):
+    """Runs one read-only ``git`` command for the "what changed" view
+    (``crr.core.changes``, which builds every argv and the environment).
+    Implementations never raise, never prompt, give git no input and no
+    terminal, and stop it and everything it started at the time limit or
+    once it has written ``max_bytes``."""
+
+    def run(self, argv: Sequence[str], *, timeout: float, max_bytes: int) -> GitRun:
+        ...
+
+
+class UploadRun(NamedTuple):
+    """How saving one uploaded file ended.
+
+    ``status`` is ``"saved"`` (``name`` is the file that was created, one of
+    the names offered), ``"no-folder"`` (the session's folder is not
+    there), ``"not-a-folder"`` (it is not a directory), ``"blocked"`` (the
+    uploads directory exists as a symlink or as something that is not a
+    directory), ``"denied"``, ``"full"`` (no space left), ``"taken"`` (every
+    name offered already exists), ``"unsupported"`` (this platform cannot
+    open a file relative to a directory handle) or ``"failed"``.
+    """
+
+    status: str
+    name: str | None = None
+
+
+class UploadSaver(Protocol):
+    """Writes one uploaded file into a session folder's uploads directory
+    (``crr.core.upload``, which chooses the folder and cleans the names).
+    Implementations never raise, never overwrite, never follow a symlink
+    at the uploads directory or at the file, and leave no partial file."""
+
+    def save(self, folder: str, uploads_dir: str, names: Iterable[str],
+             data: bytes) -> UploadRun:
+        """Create ``uploads_dir`` inside ``folder`` if it is absent and
+        write ``data`` to the first of ``names`` that does not exist."""
         ...
 
 

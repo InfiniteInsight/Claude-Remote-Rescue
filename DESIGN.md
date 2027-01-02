@@ -536,6 +536,57 @@ user has put in tmux copy mode on the host takes keys itself. The pause
 between a message and its Enter (`session_input_key_delay_seconds`) is a
 prior, not a measurement against Claude Code.
 
+### What changed and file upload
+
+Two more calls keyed by the journal entry's pid, both lazy, neither on the
+sessions poll, and neither able to name a folder: the folder is the `cwd`
+the journal records.
+
+- **Reading a session needs the login** (`session_view_requires_login`,
+  default true). `handle_request` computes one fact after the cookie check,
+  "this request may read a session" (`authenticated`, or the key is off),
+  and `/api/pane`, `/api/chat` and `/api/changes` answer 403 with
+  `{"error": "login-required", "message": ...}` without it. An omitted
+  argument means the configured default, so a caller that forgets it gets
+  the gate. The page is told through a render parameter, as for
+  `session_view`.
+- **Changes** (`crr/core/changes.py`, `GitReader` port,
+  `adapters/git_changes.py`). `GET /api/changes?pid=N` and `crr changes N`
+  are one function (`changes.read`). The core owns every word of the git
+  command lines and the environment; the adapter only runs an argv with a
+  deadline and an output cap and kills the process group on either. The
+  sequence is: is it a work tree, where is its top level, do the top level
+  and the folder share one `.git` (a `core.worktree` pointing elsewhere is
+  refused), which filters does the configuration name, then `status
+  --porcelain=v2 -z` and two `diff`s, all under one shared deadline. The
+  states are `ok`, `not-a-repo`, `no-git`, `gone`, `unknown`; anything git
+  refused or crr could not parse is `unknown` with git's first error line,
+  and only `ok` carries files or a diff. The diff budget
+  (`session_changes_max_diff_bytes`) is shared between unstaged and staged
+  so a small one is never starved by a large one. SECURITY.md lists what
+  each fixed option is there to stop; `tests/test_changes_git.py` holds a
+  plant and a control for each.
+- **Upload** (`crr/core/upload.py`, `UploadSaver` port,
+  `adapters/upload_saver.py`). `POST /api/upload?pid=N&name=...` with the
+  raw file as the body. The core decides the name (`clean_name`, then
+  numbered candidates) and the refusal; the adapter creates the file
+  exclusively relative to a directory handle on `.crr-uploads`, opened
+  without following a link, and accepts only a single plain component, so
+  the two layers each hold the "stays inside" rule on their own. Login is
+  checked twice, as for typing. The answer is the upload-result contract
+  (`ok`, `message`, `path`, `name`, `bytes`).
+- **Bodies are bounded before they are read.** The socket layer asks
+  `web.body_refusal` before reading any body (`request_body_max_bytes`),
+  and does not read an upload's body at all: `handle_request` calls
+  `body_reader(length)` only after the host, login, content type, pid,
+  name and `upload_max_bytes` checks have passed. An upload is held in
+  memory while it arrives and is written in one piece.
+
+Deliberately absent: staging, committing, discarding or any other write to
+the repository; the content of untracked files; a diff against anything
+but the index and `HEAD`; deleting or listing uploads; typing the uploaded
+path into the session.
+
 ### Restore-prompt UX (Phase 3)
 
 `crr.core.rescue` names the prompt's candidate set precisely: prior-boot

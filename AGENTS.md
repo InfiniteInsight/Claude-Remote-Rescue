@@ -91,7 +91,8 @@ the declaration codifies what the code already does.
 - **Priors (P5):** `crr/core/config.py` DEFAULTS (versioned;
   `crr config --effective` reports origins).
 - **Contracts (P7):** journal · sessions · diagnostics · archive · dirs ·
-  pane · chat · config · service · qr · tray poll, and the stores read back
+  pane · chat · changes · upload result · config · service · qr · tray poll,
+  and the stores read back
   by later builds (config_overrides, tray queue, tray heartbeat, tab health,
   pins, session ends, dashboard login) · `PAGE_VERSION` ·
   `CONFIG_DEFAULTS_VERSION`. The current number of each is its constant in

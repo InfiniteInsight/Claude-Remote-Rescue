@@ -192,15 +192,18 @@ is showing, and types through `POST /api/pane-input`. When typing is not
 possible the box and the keys are replaced by the reason. Two things to
 know:
 
-- **Typing needs the dashboard login.** A dashboard you opened with
-  "Continue without login" can read a session and cannot type into one.
-  Set a passphrase in Settings and sign in first. Typing into a session is
-  the same as sitting at its terminal, so this is the one feature where
-  being on your tailnet is not enough.
-- **What it exposes, and the switches.** Anyone who can use the dashboard
+- **Reading and typing need the dashboard login.** A dashboard you opened
+  with "Continue without login" shows the session list and cannot open a
+  session: `GET /api/pane`, `GET /api/chat` and `GET /api/changes` answer
+  `403` with the reason, and typing is refused. Set a passphrase in
+  Settings and sign in first. To let a dashboard without a login read
+  sessions again (it still cannot type or send files), set
+  `session_view_requires_login = false`.
+- **What it exposes, and the switches.** Anyone signed in to the dashboard
   can read the terminal text and the conversation of your tmux-held
   sessions. `session_input = false` turns typing off; `session_view =
-  false` turns all three endpoints off and removes the Chat button. A
+  false` turns the whole surface off (these endpoints, the what-changed
+  view and file upload below) and removes the Chat button. A
   session that is not held in tmux (one running in a terminal tab) has a
   conversation to read and no pane to show or type into. See
   [SECURITY.md](SECURITY.md).
@@ -209,6 +212,36 @@ The terminal is plain text, not a terminal emulator: no colors, and a
 full-screen program is shown as the characters on its screen. The view has
 been driven in a browser against tmux with a stand-in program in place of
 `claude`; it has not been tried against a real Claude Code session yet.
+
+**What changed.** `GET /api/changes?pid=N` (and `crr changes N` in a
+terminal) reports what git says about the folder a session runs in: the
+branch, the changed files with their staged and unstaged status, and the
+diff of tracked files, staged and unstaged apart. It is read-only. Untracked
+files are listed by name only, a binary file is named and not shown, and a
+long answer is cut and says so (`session_changes_max_files`, 200;
+`session_changes_max_diff_bytes`, 256 KiB; `session_changes_timeout_seconds`,
+10). The folder is the one crr recorded for the session; the request
+cannot name another. git is run so that nothing the repository's own
+configuration names can execute (see [SECURITY.md](SECURITY.md)); one
+effect is that files handled by a filter such as Git LFS can read as
+modified, and changes inside submodules are not listed. A folder that is
+not a repository, a host without git, and anything git refused each read
+as their own state with the reason. `session_changes = false` turns it
+off.
+
+**Send a file to a session.** `POST /api/upload?pid=N&name=photo.jpg`
+with the file as the request body (`Content-Type:
+application/octet-stream`) writes it to `.crr-uploads/` inside the
+session's folder and answers with the full path, so you can tell Claude
+where it is. Nothing is typed into the session. It needs the dashboard
+login, like typing. The name is reduced to a plain file name (letters,
+digits, `.`, `_`, `-`), an existing file is never overwritten (`photo.jpg`
+becomes `photo-1.jpg`), and a file over `upload_max_bytes` (10 MiB) is
+refused without being read. crr creates `.crr-uploads/` with a `.gitignore`
+that ignores everything in it. `session_upload = false` turns it off.
+
+These two are endpoints and a command so far; the dashboard page does not
+have buttons for them yet.
 
 ![Discoverable sessions, each with Adopt and Take over](docs/screenshots/discovery.png)
 
@@ -531,6 +564,7 @@ line per choice.
 | `crr remove --pid N` | Delist a session, touch nothing else |
 | `crr starts [list \| save NAME [DIR] [--prompt TEXT] \| delete START \| run START \| schedule START --at WHEN \| unschedule START]` | Saved starts: a folder and an optional first prompt under a name. `run` starts one now, exactly as `crr new` would. `schedule --at "2027-01-03 05:30"` (host local time) has the watchdog start it **once**, unattended, at that time; more than `saved_start_late_grace_minutes` (60) late and it is marked missed instead of run. There is no repeating schedule. `START` is a name, an id, or the start of an id; `list --json` prints the `/api/saved-starts` payload |
 | `crr new [DIR] [--prompt TEXT]` | Start a **new** Claude session in `DIR` (default: the current directory) in detached tmux with Remote Control on, and journal it so the dashboard and watchdog treat it like any other session. The command-line form of the dashboard's **+ New session**. Refuses a folder that is not an enterable directory; says so when Claude Code has no trust record for the folder, because the session then waits at its folder-trust prompt (`tmux attach` to answer it). `--prompt TEXT` gives claude its first message as one argument: at most `new_session_prompt_max_bytes` (8000) bytes, and not starting with `-`, which claude would read as an option (write `--prompt="..."` for text your shell would split) |
+| `crr changes PID [--json]` | Show what git says changed in the folder of session `PID`: branch, changed files (staged / unstaged), and the diff of tracked files. Read-only, and the same answer as the dashboard's `GET /api/changes` (`--json` prints that payload). Exit 0 when git answered, 2 with the reason when the pid is not tracked, the folder is not a repository, git is not installed, or git refused |
 | `crr kick <pid>` | Restart claude in place on the same conversation |
 | `crr close <pid>` | End a live session (remote exit); no revival |
 | `crr untrack <pid>` (alias `crr detmux <pid>`) | Stop tracking a session — re-home a revived tmux session into a visible tab, archive it, and delist it (dashboard button: `Untrack` — the tab still runs tmux underneath) |

@@ -55,6 +55,7 @@ from crr.adapters import interactive_path
 from crr.adapters import tray_queue
 from crr.adapters import claude_trust, dir_browser, dir_maker, git_clone
 from crr.adapters import notify_http
+from crr.adapters import git_changes, upload_saver
 from crr.adapters import (power_hold_linux, power_hold_macos,
                           power_hold_windows, power_source, power_state)
 from crr.adapters import harden_windows
@@ -71,8 +72,10 @@ from crr.core import tray_handoff
 from crr.core import attention, claude_hooks, notify, session_end
 from crr.core import clone as clone_mod
 from crr.core import new_session, pins, saved_starts
+from crr.core import changes as changes_mod
 from crr.core import chat
 from crr.core import pane
+from crr.core import upload as upload_mod
 from crr.core import service as service_core
 from crr.core.service import UnitState
 from crr.core import diagnostics as diag_core
@@ -771,6 +774,15 @@ def _build_parser() -> argparse.ArgumentParser:
     for p_ in (s_delete, s_run, s_schedule, s_unschedule):
         p_.add_argument("start", metavar="START",
                         help="its name, its id, or the start of its id")
+    chg = sub.add_parser(
+        "changes",
+        help="show what git says changed in a session's folder (read-only; "
+             "the dashboard's what-changed view)",
+    )
+    chg.add_argument("pid", type=int, help="the session's pid, as `crr status` lists it")
+    chg.add_argument("--json", action="store_true",
+                     help="print the same payload GET /api/changes returns")
+    chg.set_defaults(func=_cmd_changes)
 
     kick = sub.add_parser("kick", help="restart claude in place on the same conversation")
     kick.add_argument("pid", type=int)
@@ -6702,6 +6714,36 @@ def _cmd_new(args: argparse.Namespace) -> int:
     return 0 if res.ok else 2
 
 
+def _session_changes(config: cfg.Config, store: JournalStore, pid: int) -> dict:
+    """What git says changed in journal entry ``pid``'s folder: the one
+    implementation behind ``GET /api/changes`` and ``crr changes``."""
+    return changes_mod.read(
+        store, dir_browser.OsDirectoryBrowser(), git_changes.SubprocessGitReader(), pid,
+        timeout_seconds=config.get("session_changes_timeout_seconds"),
+        max_files=config.get("session_changes_max_files"),
+        max_diff_bytes=config.get("session_changes_max_diff_bytes"),
+        clock=time.monotonic,
+    )
+
+
+def _cmd_changes(args: argparse.Namespace) -> int:
+    """``crr changes PID``: the CLI twin of the dashboard's what-changed
+    view. Read-only. Exit 0 when git answered (changes or none), 2 when
+    there was nothing to read or crr could not tell, with the reason."""
+    if args.pid <= 0:
+        print("crr changes: pid must be a positive integer", file=sys.stderr)
+        return 2
+    payload = _session_changes(_load_config(), JournalStore(state_dir.state_dir()), args.pid)
+    ok = payload["state"] == changes_mod.OK
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif ok:
+        print(changes_mod.render_text(payload))
+    else:
+        print(f"crr changes: {changes_mod.render_text(payload)}", file=sys.stderr)
+    return 0 if ok else 2
+
+
 def make_web_handler(
     sessions_provider: Callable[[], dict],
     allowed_hosts: set[str] | Callable[[], set[str]],
@@ -6741,6 +6783,10 @@ def make_web_handler(
         Callable[[int, str, str, str | None], tuple[bool, str]] | None
     ) = None,
     chat_provider: Callable[[int, str | None, str | None], dict] | None = None,
+    changes_provider: Callable[[int], dict] | None = None,
+    upload_provider: (
+        Callable[[int, str, bytes], tuple[bool, str, str | None, str | None, int | None]] | None
+    ) = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode_fn: Callable[[], bool] | None = None,
@@ -6763,6 +6809,12 @@ def make_web_handler(
     git_short: str = "",
     session_view_poll_seconds: int | None = None,
     session_view: bool | None = None,
+    session_view_requires_login: bool | None = None,
+    session_changes: bool | None = None,
+    session_upload: bool | None = None,
+    upload_max_bytes: int | None = None,
+    upload_idle_timeout_seconds: float | None = None,
+    request_body_max_bytes: int | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Build an http.server handler bound to the given dependencies.
 
@@ -6787,13 +6839,58 @@ def make_web_handler(
     way: ``_cmd_web``'s callable closes over one ``Config`` loaded at
     startup, so an edit there still needs a restart to take effect — only
     the disk-backed tunnel override is re-read every call.
+
+    Request bodies. Nothing is read from the socket on a Content-Length's
+    say-so alone. For every route but the upload, a body longer than
+    ``request_body_max_bytes`` (or a Content-Length that is not a number)
+    is refused unread (``web.body_refusal``). The upload's body is not read
+    here at all: ``web.handle_request`` asks for it through ``body_reader``
+    once the host, the login, the content type, the pid, the name and the
+    size have all passed, so a request that is going to be refused never
+    gets to send it.
     """
+    body_max = (cfg.DEFAULTS["request_body_max_bytes"] if request_body_max_bytes is None
+                else request_body_max_bytes)
+    upload_idle = (cfg.DEFAULTS["upload_idle_timeout_seconds"]
+                   if upload_idle_timeout_seconds is None else upload_idle_timeout_seconds)
 
     class _Handler(BaseHTTPRequestHandler):
+        def _send(self, resp: web.Response) -> None:
+            self.send_response(resp.status)
+            for key, value in resp.headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(resp.body)))
+            self.end_headers()
+            self.wfile.write(resp.body)
+
+        def _read_upload(self, length: int) -> bytes | None:
+            """The upload's body: ``length`` bytes, fewer if the connection
+            ended first, None if it stalled or broke. The time limit is an
+            IDLE limit (it applies to each wait for more bytes), so a slow
+            phone link is fine and a dead one does not hold a thread and a
+            buffer for good. After this the connection is not reused."""
+            self.close_connection = True
+            try:
+                self.connection.settimeout(upload_idle)
+                return self.rfile.read(length)
+            except (OSError, ValueError):     # socket.timeout is an OSError
+                return None
+
         def _dispatch(self, method: str) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
             path, _, query = self.path.partition("?")
+            body, body_reader = b"", None
+            if web.reads_own_body(method, path):
+                body_reader = self._read_upload
+            else:
+                refusal = web.body_refusal(self.headers, body_max)
+                if refusal is not None:
+                    # The body was not read, so this connection cannot carry
+                    # another request.
+                    self.close_connection = True
+                    self._send(refusal)
+                    return
+                length = web.content_length(self.headers) or 0
+                body = self.rfile.read(length) if length else b""
             auth_enabled = bool(auth_enabled_fn()) if auth_enabled_fn else False
             setup_mode = bool(setup_mode_fn()) if setup_mode_fn else False
             hosts = allowed_hosts() if callable(allowed_hosts) else allowed_hosts
@@ -6824,6 +6921,9 @@ def make_web_handler(
                 pane_input_provider=pane_input_provider,
                 pane_choice_provider=pane_choice_provider,
                 chat_provider=chat_provider,
+                changes_provider=changes_provider,
+                upload_provider=upload_provider,
+                body_reader=body_reader,
                 mkdir_provider=mkdir_provider,
                 pins_provider=pins_provider,
                 clone_provider=clone_provider,
@@ -6857,13 +6957,16 @@ def make_web_handler(
                 git_short=git_short,
                 session_view_poll_seconds=session_view_poll_seconds,
                 session_view=session_view,
+                session_view_requires_login=session_view_requires_login,
+                session_changes=session_changes,
+                session_upload=session_upload,
+                upload_max_bytes=upload_max_bytes,
             )
-            self.send_response(resp.status)
-            for key, value in resp.headers.items():
-                self.send_header(key, value)
-            self.send_header("Content-Length", str(len(resp.body)))
-            self.end_headers()
-            self.wfile.write(resp.body)
+            if body_reader is not None:
+                # Whether or not the upload's body was read: never reuse
+                # a connection that may still have it in flight.
+                self.close_connection = True
+            self._send(resp)
 
         def do_GET(self) -> None:
             self._dispatch("GET")
@@ -8061,10 +8164,43 @@ def _cmd_web(args: argparse.Namespace) -> int:
             )
         return res.ok, res.message
 
+    def changes_provider(pid: int) -> dict:
+        # Read-only: a handful of `git` commands in the folder the journal
+        # records for `pid` (crr.core.changes owns every word of them). No
+        # lock: nothing crr stores is read-modified-written, and git is told
+        # not to take the repository's own index lock.
+        return _session_changes(config, store, pid)
+
+    def _session_upload_log(line: str) -> None:
+        # The service log, like session input: time, pid, sid8, the final
+        # file name and the size. Never the content.
+        print(f"crr web: {line}", file=sys.stderr, flush=True)
+
+    def upload_provider(pid: int, name: str, data: bytes):
+        # web.handle_request has already required an authenticated request
+        # on a dashboard whose login is enabled, the octet-stream content
+        # type and a body of the declared size within upload_max_bytes.
+        # upload.save checks the login store again (re-read now), the switch
+        # and the size, then takes the folder from the journal and cleans
+        # the name. No lock: the file is created exclusively, so two uploads
+        # of one name get two names.
+        res = upload_mod.save(
+            store, upload_saver.OsUploadSaver(), pid, name=name, data=data,
+            max_bytes=config.get("upload_max_bytes"),
+            upload_enabled=config.get("session_upload"),
+            login_enabled=_login_enabled_with_passphrase(auth_store),
+            log=_session_upload_log, now=_now(),
+        )
+        return res.ok, res.message, res.path, res.name, res.bytes
+
     # `session_view = false` removes the whole surface: with no provider the
     # reads are a 404 and the input a 503. Typing is not offered into a
-    # session the dashboard may not show.
+    # session the dashboard may not show, and neither is its folder: the
+    # what-changed view and uploads go with it. `session_changes = false`
+    # and `session_upload = false` remove those two alone (404).
     session_view_on = config.get("session_view")
+    session_changes_on = session_view_on and config.get("session_changes")
+    session_upload_on = session_view_on and config.get("session_upload")
 
     def recall_provider(query: str, sid: str | None) -> dict:
         # Lazy GET (never the poll path): print-only transcript search, the
@@ -8126,6 +8262,8 @@ def _cmd_web(args: argparse.Namespace) -> int:
         pane_input_provider=pane_input_provider if session_view_on else None,
         pane_choice_provider=pane_choice_provider if session_view_on else None,
         chat_provider=chat_provider if session_view_on else None,
+        changes_provider=changes_provider if session_changes_on else None,
+        upload_provider=upload_provider if session_upload_on else None,
         mkdir_provider=mkdir_provider if new_session_on else None,
         pins_provider=pins_provider if new_session_on else None,
         clone_provider=(clone_provider
@@ -8168,6 +8306,14 @@ def _cmd_web(args: argparse.Namespace) -> int:
         git_short=_git_short(),
         session_view_poll_seconds=config.get("session_view_poll_seconds"),
         session_view=session_view_on,
+        session_view_requires_login=config.get("session_view_requires_login"),
+        # What the page is told is what is actually on offer: off when the
+        # whole surface is off.
+        session_changes=session_changes_on,
+        session_upload=session_upload_on,
+        upload_max_bytes=config.get("upload_max_bytes"),
+        upload_idle_timeout_seconds=config.get("upload_idle_timeout_seconds"),
+        request_body_max_bytes=config.get("request_body_max_bytes"),
     )
 
     # Snapshot the page template NOW ([lesson: template/code skew]) — a lazy

@@ -671,6 +671,33 @@ No tag or release has been cut yet. This section describes everything on
     digit alone selects an option are unconfirmed. Verified against real
     tmux with a stand-in program in place of `claude` and stand-in HTTP
     servers on 127.0.0.1; never sent to a real notification service.
+- **What changed in a session's folder: `GET /api/changes?pid=N` and
+  `crr changes PID [--json]`.** A read-only git view of the folder crr
+  recorded for the session: the branch and commit, each changed file with
+  its staged and unstaged status, and the unified diff of tracked files,
+  staged and unstaged apart. Untracked files are listed by name only,
+  binary files are named and not shown, and the list and the diffs are cut
+  at `session_changes_max_files` (200) and `session_changes_max_diff_bytes`
+  (256 KiB) with a flag that says so; the whole read is stopped after
+  `session_changes_timeout_seconds` (10). The only input is the pid. A
+  folder that is not a repository (`not-a-repo`), a host without git
+  (`no-git`), a pid crr does not track or a folder that is gone (`gone`)
+  and anything git refused (`unknown`, with git's reason) are separate
+  states. New changes contract v1. `session_changes = false` turns the
+  endpoint off. Backend and command only: the dashboard page has no button
+  for it yet. Driven against git 2.43 on Linux with made-up repositories.
+- **Send a file to a session: `POST /api/upload?pid=N&name=NAME`.** The
+  request body (`Content-Type: application/octet-stream`) is written to
+  `.crr-uploads/NAME` in the session's folder and the answer gives the
+  full path; nothing is typed into the session, and it works for a session
+  that is not in tmux. It needs the dashboard login, like typing. The name
+  is reduced to a plain file name, an existing file is never overwritten
+  (`photo.jpg`, then `photo-1.jpg`), the file is `0600`, and crr creates
+  `.crr-uploads` as `0700` with a `.gitignore` of `*`. A file over
+  `upload_max_bytes` (10 MiB) is refused from its `Content-Length` before
+  the body is read. New upload-result contract v1. `session_upload = false`
+  turns it off. Backend only: the dashboard page has no button for it yet.
+
 
 ### Changed
 
@@ -712,6 +739,21 @@ No tag or release has been cut yet. This section describes everything on
   you" above). If you installed the SessionEnd hook earlier, run
   `crr hooks --install` again to get the Notification entry; nothing adds it
   for you. `crr hooks --uninstall` removes both.
+- **Reading a session now needs the dashboard login.** `GET /api/pane` and
+  `GET /api/chat` (and the new `GET /api/changes`) answer `403` with a JSON
+  reason unless a passphrase is set and the request carries that login's
+  cookie. Before this, a dashboard opened with "Continue without login"
+  could read every session's terminal and conversation. **If you use the
+  dashboard without a login, the Chat button's views stop loading until
+  you set a passphrase in Settings**, or set the new
+  `session_view_requires_login = false` to get the old behaviour back. The
+  session list and the cards are unchanged.
+- The dashboard's server no longer reads a request body on the say-so of
+  its `Content-Length` alone: a body over `request_body_max_bytes` (1 MiB)
+  is refused with `413` without being read, and a `Content-Length` that is
+  not a number is a `400` (it used to end the request with an unhandled
+  error). The dashboard's own requests are a few kilobytes.
+
 
 ### Fixed
 
@@ -1351,3 +1393,23 @@ No tag or release has been cut yet. This section describes everything on
   and the dashboard reauth pane are all covered. Tests run a real tmux
   against hostile folder names and assert the session starts in that folder
   and nothing else happens.
+- **Opening the what-changed view cannot run a repository's configured
+  programs.** git lets a repository's own configuration name programs to
+  run during `status` and `diff`. crr runs git for this view with each of
+  those switched off, and a test per vector plants a command in a made-up
+  repository, requires plain git to run it, and requires crr's git not to:
+  `core.fsmonitor`, `diff.external`, a diff driver's `command` and
+  `textconv`, clean / smudge / process filters (including a `required`
+  one and one from an included config file), `core.pager`, the
+  `post-index-change` hook and `core.hooksPath`, a submodule's own
+  configuration, a partial clone's remote fetched on demand (`ext::`
+  transport and `uploadpack`), `core.worktree` pointing outside the folder,
+  and `GIT_*` variables inherited from the dashboard's environment. See
+  SECURITY.md for what stops each and what it costs (filters are off, so
+  Git LFS files can read as modified; submodule changes are not listed).
+- **An upload's name cannot leave `.crr-uploads`.** The name is cleaned to
+  one plain component (after Unicode normalisation, so look-alike dots and
+  slashes count), and the file is then created exclusively, relative to an
+  open handle on the directory, without following a symlink at the
+  directory or at the name. `.crr-uploads` being a symlink or a file
+  refuses the upload.

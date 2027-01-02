@@ -138,9 +138,13 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # `autokick coverage` line warns; was reachability.BLIND_WARN_FRACTION).
     # v41 (2027-01-01): session_end_keep_days / session_end_log_max_bytes
     # (#170 — the opt-in SessionEnd hook's record retention and log cap).
-    # v42, v44: reserved (held by parallel work).
+    # v42: reserved (held by parallel work).
     # v43 (2027-01-02): the "needs you" keys (attention_*) and the phone
     # notification's (notify_*); see tests/test_attention_config.py.
+    # v44 (2027-01-02): session_view_requires_login, the "what changed" view
+    # (session_changes and its timeout and two caps), sending a file into a
+    # session's folder (session_upload, upload_max_bytes,
+    # upload_idle_timeout_seconds) and request_body_max_bytes.
     # v45 (2027-01-02): saved_starts_max / saved_start_name_max_chars /
     # saved_start_late_grace_minutes (saved starts and the one-time scheduled
     # start; see tests/test_saved_starts.py).

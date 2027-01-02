@@ -244,6 +244,24 @@ CHAT_CONTRACT_VERSION = 1
 #    `now`: the host's clock, so a page on a phone with another clock or
 #    time zone compares `run_at` against the clock that will act on it.
 SAVED_STARTS_CONTRACT_VERSION = 1
+# The "what changed" view (`GET /api/changes`, `crr changes PID --json`).
+# v1: brand new, no prior shape. `state` keeps "git confirms this is not a
+# repository" (`not-a-repo`) and "the folder is gone" (`gone`) apart from
+# "could not tell" (`unknown`, which carries git's own reason in `detail`).
+# Each file says what the index holds against the last commit (`staged`) and
+# what the folder holds against the index (`unstaged`) as separate answers,
+# and the two diffs are separate strings for the same reason. Every cap has
+# its own flag (`files_truncated`, `unstaged_truncated`, `staged_truncated`):
+# a capped list is not the whole list.
+CHANGES_CONTRACT_VERSION = 1
+# What `POST /api/upload` returns.
+# v1: brand new, no prior shape: `{contract, ok, message, path, name,
+# bytes}`. `path` is the absolute path of the file this request created and
+# `name` its final name, which can differ from the name asked for (it is
+# cleaned, and numbered when that name was taken); both, and `bytes`, are
+# null exactly when `ok` is false, so a client can never hand a session the
+# path of a file that was not written.
+UPLOAD_RESULT_CONTRACT_VERSION = 1
 # The Settings modal's tunnel-provider row (spec 2026-09-08, tunnel slice 2).
 # Brand new: no prior unversioned shape to backfill.
 # v2 adds override_tunnel_name/override_hostname (UX rework 2026-09-09): the
@@ -1172,6 +1190,20 @@ CHAT_STATES = ("ok", "no-transcript", "gone", "unknown")
 CHAT_ROLES = ("user", "assistant", "tool")
 PANE_STATES = ("ok", "not-in-tmux", "gone", "unknown")
 PANE_INPUT_STATES = ("allowed", "login-required", "disabled")
+CHANGES_PAYLOAD_KEYS = (
+    "contract", "pid", "state", "detail", "folder", "root", "branch", "head",
+    "files", "files_truncated",
+    "unstaged_diff", "unstaged_truncated", "staged_diff", "staged_truncated",
+)
+CHANGES_FILE_KEYS = ("path", "orig_path", "staged", "unstaged")
+CHANGES_STATES = ("ok", "not-a-repo", "no-git", "gone", "unknown")
+# What happened to one file, on one side (index against the last commit, or
+# folder against the index). `untracked` only ever appears as `unstaged`.
+CHANGES_FILE_STATUSES = (
+    "modified", "added", "deleted", "renamed", "copied", "type-changed",
+    "conflicted", "untracked",
+)
+UPLOAD_RESULT_KEYS = ("contract", "ok", "message", "path", "name", "bytes")
 DIR_PIN_KEYS = ("path", "exists")
 DIRS_LIMIT_KEYS = ("prompt_max_bytes", "max_live", "live")
 # Whether `POST /api/new-session` would accept a first prompt right now.
@@ -1701,6 +1733,84 @@ def validate_chat_payload(payload: Any) -> None:
     if (payload["pane"] == "ok") != (payload["pane_detail"] == ""):
         raise ContractError(f"{what} 'pane_detail' must be empty exactly when pane is ok")
     _require_input_fields(payload, what)
+
+
+def validate_changes_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid /api/changes body."""
+    what = "/api/changes"
+    payload = _require_mapping(payload, f"{what} payload")
+    _require_exact_keys(payload, CHANGES_PAYLOAD_KEYS, f"{what} payload")
+    _require_contract(payload, CHANGES_CONTRACT_VERSION, what)
+    _require_pid(payload["pid"], f"{what} 'pid'")
+    _require_enum(payload["state"], CHANGES_STATES, f"{what} 'state'")
+    _require_type(payload["detail"], str, f"{what} 'detail'")
+    for key in ("folder", "root", "branch", "head"):
+        if payload[key] is not None:
+            _require_type(payload[key], str, f"{what} '{key}'")
+    _require_type(payload["files"], list, f"{what} 'files'")
+    for entry in payload["files"]:
+        entry = _require_mapping(entry, f"{what} file")
+        _require_exact_keys(entry, CHANGES_FILE_KEYS, f"{what} file")
+        _require_type(entry["path"], str, f"{what} file 'path'")
+        if not entry["path"]:
+            raise ContractError(f"{what} file 'path' must not be empty")
+        if entry["orig_path"] is not None:
+            _require_type(entry["orig_path"], str, f"{what} file 'orig_path'")
+        for side in ("staged", "unstaged"):
+            if entry[side] is not None:
+                _require_enum(entry[side], CHANGES_FILE_STATUSES, f"{what} file '{side}'")
+        if entry["staged"] is None and entry["unstaged"] is None:
+            raise ContractError(f"{what} file {entry['path']!r} names no change")
+        if entry["staged"] == "untracked":
+            raise ContractError(f"{what} file 'staged' cannot be 'untracked'")
+    for key in ("files_truncated", "unstaged_truncated", "staged_truncated"):
+        _require_type(payload[key], bool, f"{what} '{key}'")
+    for key in ("unstaged_diff", "staged_diff"):
+        _require_type(payload[key], str, f"{what} '{key}'")
+    if payload["state"] == "ok":
+        if payload["detail"]:
+            raise ContractError(f"{what} 'detail' must be empty when the state is ok")
+        for key in ("folder", "root"):
+            if payload[key] is None:
+                raise ContractError(f"{what} '{key}' must be set when the state is ok")
+    else:
+        # Only a repository git answered for has anything to show, and every
+        # other state says why.
+        if not payload["detail"]:
+            raise ContractError(f"{what} state {payload['state']!r} needs a 'detail'")
+        if payload["files"] or payload["unstaged_diff"] or payload["staged_diff"] \
+                or payload["files_truncated"] or payload["unstaged_truncated"] \
+                or payload["staged_truncated"]:
+            raise ContractError(f"{what} carries changes in state {payload['state']!r}")
+        for key in ("root", "branch", "head"):
+            if payload[key] is not None:
+                raise ContractError(f"{what} '{key}' must be null in state "
+                                    f"{payload['state']!r}")
+
+
+def validate_upload_result(payload: Any) -> None:
+    """The result of /api/upload. `ok` and the three facts about the file
+    cannot disagree: a success names the file it wrote, a refusal names
+    none."""
+    what = "upload result"
+    payload = _require_mapping(payload, what)
+    _require_exact_keys(payload, UPLOAD_RESULT_KEYS, what)
+    _require_contract(payload, UPLOAD_RESULT_CONTRACT_VERSION, what)
+    _require_type(payload["ok"], bool, f"{what} 'ok'")
+    _require_type(payload["message"], str, f"{what} 'message'")
+    if payload["ok"]:
+        _require_type(payload["path"], str, f"{what} 'path'")
+        _require_type(payload["name"], str, f"{what} 'name'")
+        if not payload["path"].startswith("/"):
+            raise ContractError(f"{what} 'path' must be an absolute path")
+        if not payload["name"] or "/" in payload["name"] \
+                or not payload["path"].endswith("/" + payload["name"]):
+            raise ContractError(f"{what} 'name' must be the last part of 'path'")
+        _require_pid(payload["bytes"], f"{what} 'bytes'")
+    else:
+        for key in ("path", "name", "bytes"):
+            if payload[key] is not None:
+                raise ContractError(f"{what} '{key}' must be null when 'ok' is false")
 
 
 # --------------------------------------------------------------------------

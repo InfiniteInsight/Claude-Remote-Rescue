@@ -188,7 +188,15 @@ from crr.core import contracts
 # session and kind, and which kinds send one; see crr.core.notify). Where
 # notifications go is NOT a setting: it is a private store only `crr notify`
 # writes.
-# v44: reserved (held by parallel work; its ledger line replaces this one at merge)
+# v44: added session_view_requires_login (reading a session's terminal,
+# conversation or changes needs the dashboard login; it was needed only for
+# typing before), the "what changed" view: session_changes (on/off),
+# session_changes_timeout_seconds, session_changes_max_files and
+# session_changes_max_diff_bytes (see crr.core.changes), sending a file into
+# a session's folder: session_upload (on/off), upload_max_bytes and
+# upload_idle_timeout_seconds (see crr.core.upload), and
+# request_body_max_bytes (the most the dashboard reads as the body of any
+# other request; it read whatever Content-Length said before)
 # v45: added saved_starts_max / saved_start_name_max_chars /
 # saved_start_late_grace_minutes (saved starts: a folder and an optional first
 # prompt kept under a name, started with one tap or once at a set time by the
@@ -491,6 +499,59 @@ DEFAULTS: dict[str, Any] = {
     # Chat: a tool call is shown as its name and one line of what it was
     # asked to do, never its full input or its result. This caps that line.
     "session_chat_tool_summary_chars": 160,
+    # Reading a session (its terminal, its conversation, what changed in its
+    # folder) needs the dashboard login: a passphrase set, and a request
+    # that carries that login's session. true is the default because a
+    # conversation and a diff are the contents of your work, not a status
+    # line; before this key, only typing needed the login. false goes back
+    # to that: on a dashboard opened without a login, anyone who can reach
+    # it can read. Typing, a first prompt, cloning and uploading need the
+    # login whatever this says.
+    "session_view_requires_login": True,
+    # The "what changed" view (`GET /api/changes`, `crr changes PID`; see
+    # SECURITY.md): git's own answer about the folder a session runs in,
+    # read-only. false removes the endpoint (404); `session_view = false`
+    # removes it too.
+    "session_changes": True,
+    # The longest ONE read of the view may take, all its git commands
+    # together, before git is stopped and the view says it could not tell.
+    # A status of a very large repository on a cold disk takes seconds; a
+    # request that holds a phone's spinner longer than this is not worth
+    # waiting for.
+    "session_changes_timeout_seconds": 10,
+    # The most changed files one read lists; the payload says
+    # `files_truncated` when there were more. 200 is already more than a
+    # phone shows without a long scroll.
+    "session_changes_max_files": 200,
+    # The most bytes of diff one read returns, staged and unstaged
+    # together; each says `truncated` when it was cut. 256 KiB is several
+    # thousand changed lines, and a response a phone on a slow link still
+    # loads in a few seconds.
+    "session_changes_max_diff_bytes": 262144,
+    # Sending a file from the dashboard into a session's folder (`POST
+    # /api/upload`; see SECURITY.md): the file is written to
+    # `.crr-uploads/` inside the folder the session runs in, and nothing is
+    # typed. It needs the dashboard login whatever this says. false removes
+    # the endpoint (404); `session_view = false` removes it too.
+    "session_upload": True,
+    # The largest file one upload may be. Refused from the request's
+    # Content-Length, before any of it is read. 10 MiB holds a phone
+    # screenshot or photo and most PDFs; the file is held in memory while
+    # it is written, which is why this cannot be set without limit.
+    "upload_max_bytes": 10 * 1024 * 1024,
+    # How long an upload may send nothing before crr gives up on it and
+    # writes no file. A phone that loses its signal mid-upload never closes
+    # the connection; without this the request would wait for good.
+    "upload_idle_timeout_seconds": 30,
+    # The most bytes the dashboard reads as the body of any request other
+    # than an upload; a longer one is refused (413) from its Content-Length
+    # without being read. Every other request is a small JSON object: the
+    # largest the page sends is a message typed into a session
+    # (`session_input_max_chars`, 10000 characters, at most 12 bytes each
+    # once JSON-escaped, so about 120 KiB). 1 MiB leaves that an eightfold
+    # margin; raise it together with `session_input_max_chars` if you raise
+    # that a long way.
+    "request_body_max_bytes": 1024 * 1024,
     # The most UTF-8 bytes a first prompt may be (`POST /api/new-session`'s
     # `prompt`, `crr new --prompt`). Bytes, not characters: the prompt is one
     # word of a tmux command, and tmux refuses a command over 16 KiB
@@ -765,6 +826,17 @@ APPLY_RULES: dict[str, str] = {
     "session_chat_page_messages": "restart-web",
     "session_chat_message_max_chars": "restart-web",
     "session_chat_tool_summary_chars": "restart-web",
+    "session_view_requires_login": "restart-web",
+    "session_changes": "restart-web",
+    # Also read afresh by `crr changes`; the dashboard is the reader that
+    # needs the restart.
+    "session_changes_timeout_seconds": "restart-web",
+    "session_changes_max_files": "restart-web",
+    "session_changes_max_diff_bytes": "restart-web",
+    "session_upload": "restart-web",
+    "upload_max_bytes": "restart-web",
+    "upload_idle_timeout_seconds": "restart-web",
+    "request_body_max_bytes": "restart-web",
     "new_session_prompt_max_bytes": "restart-web",
     "new_session_max_live": "restart-web",
     "new_session_pin_cap": "restart-web",
@@ -941,6 +1013,24 @@ BOUNDS: dict[str, Bounds] = {
     "session_chat_page_messages": _count(),
     "session_chat_message_max_chars": _count(),
     "session_chat_tool_summary_chars": _count(),
+    # The "what changed" view. Seven short git commands share the timeout:
+    # under a second nothing finishes on a cold disk, and past two minutes
+    # every proxy in front of the dashboard has given up on the response.
+    "session_changes_timeout_seconds": Bounds(1, 120, False),
+    # 0 files would list nothing and call every repository truncated.
+    "session_changes_max_files": Bounds(1, 5000, False),
+    # Under 1 KiB not even one file's header and hunk fit; 8 MiB of text is
+    # past what a phone's browser renders in one element.
+    "session_changes_max_diff_bytes": Bounds(1024, 8 * 1024 * 1024, False),
+    # An upload is held in memory while it is written, so the ceiling is a
+    # memory bound: 100 MiB. 0 would refuse every file; `session_upload`
+    # is the off switch.
+    "upload_max_bytes": Bounds(1, 100 * 1024 * 1024, False),
+    # 0 would give up on every upload before its first byte.
+    "upload_idle_timeout_seconds": Bounds(1, 3600, False),
+    # Below 64 KiB the page's own requests (a typed message, the settings)
+    # can be refused; 64 MiB is already far more than any of them.
+    "request_body_max_bytes": Bounds(64 * 1024, 64 * 1024 * 1024, False),
     # tmux refuses a command over 16 KiB. The longest folder path takes 4096
     # of that and the rest of the line (tmux's own words, the exit hook, the
     # session id, the Remote Control name) stays under 1024.
