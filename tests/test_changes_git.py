@@ -15,7 +15,6 @@ guard, and the test says which.
 """
 
 import os
-import pty
 import shlex
 import shutil
 import subprocess
@@ -100,6 +99,7 @@ def _assert_live(tmp_path, repo, marker, *commands, tty=False):
     shutil.copytree(repo, copy, symlinks=True)
     for command in commands or (("status",), ("diff",), ("diff", "--cached")):
         if tty:
+            import pty      # POSIX only: importing it at the top breaks collection on Windows
             master, slave = pty.openpty()
             try:
                 subprocess.run(["git", "-C", str(copy), *command], stdin=subprocess.DEVNULL,
