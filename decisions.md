@@ -708,6 +708,93 @@ list except the log of dashboard actions (deferred, not built).
 - **Qwen card label:** the page shows a card's agent when the payload
   carries one, so it works whether or not #211 merges.
 
+## D29. Needs you, the phone notification and one-tap answers: as built
+
+Host side is merged on `claude/crr-needs-you` (draft PR #215). What still
+needs your machine is listed in #213.
+
+- **`crr hooks --install` now writes two entries** (SessionEnd and
+  Notification). If you installed the hook earlier, run it again; nothing
+  adds the second entry for you. `--uninstall` removes both.
+- **Which notifications count as "needs you":** a permission prompt, an
+  idle wait, and a question (an MCP form or a background agent asking).
+  Everything else Claude Code reports (sign-in results, a background
+  session finishing, usage-limit notices) is ignored.
+- **When a badge goes away.** Nothing tells crr that you answered, so a
+  record stops counting when the session's transcript is written after
+  it, when the session is no longer running or was restarted, or after
+  24 hours. The first rule is an assumption about Claude Code's timing
+  that I could not test; `attention_clear_margin_seconds` is the knob.
+- **Sessions crr does not track** keep their record until answered or
+  24 hours, because crr cannot tell whether they still run.
+- **Which kinds notify:** three on/off settings (`notify_permission`,
+  `notify_question`, `notify_idle`), all on. At most one notification per
+  session and kind per minute; the attempt is recorded before it is made,
+  so a dead server is not retried in a loop.
+- **`crr notify set` replaces the whole setting.** Running it without
+  `--token-stdin` clears an earlier token.
+- **One-tap answers need a cursor mark.** The worker made the screen
+  reader stricter than I specified: a numbered list becomes buttons only
+  if exactly one of its lines carries the menu's cursor mark. Otherwise
+  any numbered list in Claude's prose would turn into buttons. I agree.
+- **What "the screen changed" compares:** the options plus the 30 lines
+  above them, so the same "Yes / No" under a different command is a
+  different prompt and a stale tap is refused.
+- **Not built:** a notification when the watchdog gives up on a session
+  or when the Claude login expires. It needs its own message path; say if
+  you want it.
+- **A fix I made at merge:** the watchdog asked tmux and scanned the
+  journal on every 30-second pass to clean up these records, even with
+  none present. It now looks first and skips the work.
+
+## D30. What changed, sending a file, and login-gated reading: as built
+
+- **Reading needs the login by default.** If you use the dashboard
+  without a login, Chat, Terminal and What changed stop loading until you
+  set a passphrase, or set `session_view_requires_login = false`. The
+  session list and cards are unchanged.
+- **How git is kept from running things.** Reading a folder's git state
+  can execute programs that folder's own configuration names. The worker
+  closed the five routes I listed and found four more by experiment (a
+  hook that fires on status, a submodule's configuration, a partial
+  clone fetching on demand, and a setting that points git outside the
+  folder). Each has a test that plants a command and shows it does not
+  run. Cost: a file managed by a filter such as Git LFS can read as
+  modified.
+- **Untracked files are listed by name only;** their contents are never
+  read. `crr changes PID` prints the same facts on the host.
+- **Uploaded file names are cleaned,** not refused: anything outside
+  letters, digits, dot, dash and underscore becomes `_`. An empty file is
+  refused. The default limit is 10 MiB (`upload_max_bytes`, at most
+  100 MiB); a file is held in memory while it is written.
+- **Every request body is now capped** at 1 MiB except uploads
+  (`request_body_max_bytes`). Before, the server read whatever length a
+  request claimed.
+- **`session_view = false` also turns off What changed and uploads.**
+- **One thing you should know about:** during its own testing the worker
+  disabled both name checks on purpose to prove the tests catch it, and
+  that run wrote a 13-byte file to `/etc/made-up-x` in this cloud
+  sandbox. It deleted the file and changed the tests so a hostile name
+  can only resolve inside a temporary folder. I confirmed the file is
+  gone. Nothing outside the sandbox was touched.
+
+## D31. Saved starts and the one-time scheduled start: as built
+
+- **No editing.** A saved start's folder and prompt never change; delete
+  and save again. A smaller surface for a prompt that can run unattended.
+- **A crash between "about to start" and "started"** is recorded as
+  outcome unknown, not as a failure, and is never retried. That is the
+  price of at-most-once.
+- **What holds a due start back** (it waits, up to the 60-minute grace):
+  tmux missing or unreadable, an expired Claude login, the session limit,
+  a folder that cannot be checked, and `new_session = false`. A folder
+  that is confirmed gone is a final refusal.
+- **The login is checked when a schedule is set, not when it runs.**
+  Otherwise turning the login off later would silently cancel it.
+  Unschedule and delete need no login.
+- **`crr starts run` on the host works with `new_session = false`,** as
+  `crr new` does; scheduling is refused and the watchdog holds.
+
 ---
 
 ## Issues that look done (for the owner to close)
