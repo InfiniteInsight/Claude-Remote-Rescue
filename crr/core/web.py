@@ -33,6 +33,8 @@ from crr.core import dashboard_auth
 from crr.core import new_session
 from crr.core import pane
 from crr.core import pwa
+from crr.core import saved_starts
+from crr.core import upload
 
 # Bump this whenever crr/core/page.html changes: the served page compares it
 # to /api/version every `version_check_seconds` and reloads itself when they
@@ -64,6 +66,14 @@ _GIT_SHORT_PLACEHOLDER = "@GIT_SHORT@"
 # leave the buttons out instead of offering a 404).
 _SESSION_VIEW_POLL_MS_PLACEHOLDER = "@SESSION_VIEW_POLL_MS@"
 _SESSION_VIEW_PLACEHOLDER = "@SESSION_VIEW@"
+# Whether reading a session needs the dashboard login, whether the "what
+# changed" view and file upload are on, and the largest upload (so the page
+# can say "too large" before sending it). page.html does not use these yet:
+# substituting a placeholder that is not there changes nothing.
+_SESSION_VIEW_REQUIRES_LOGIN_PLACEHOLDER = "@SESSION_VIEW_REQUIRES_LOGIN@"
+_SESSION_CHANGES_PLACEHOLDER = "@SESSION_CHANGES@"
+_SESSION_UPLOAD_PLACEHOLDER = "@SESSION_UPLOAD@"
+_UPLOAD_MAX_BYTES_PLACEHOLDER = "@UPLOAD_MAX_BYTES@"
 _SCRIPT_RE = re.compile(r"<script\b[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 
 
@@ -134,6 +144,10 @@ def render_page(
     git_short: str = "",
     session_view_poll_seconds: int | None = None,
     session_view: bool | None = None,
+    session_view_requires_login: bool | None = None,
+    session_changes: bool | None = None,
+    session_upload: bool | None = None,
+    upload_max_bytes: int | None = None,
 ) -> str:
     """Serve-time substitution of version + configured intervals into the page."""
     poll = cfg.DEFAULTS["dashboard_poll_seconds"] if poll_seconds is None else poll_seconds
@@ -172,6 +186,14 @@ def render_page(
         else session_view_poll_seconds
     )
     view_on = cfg.DEFAULTS["session_view"] if session_view is None else session_view
+    view_login = (
+        cfg.DEFAULTS["session_view_requires_login"]
+        if session_view_requires_login is None
+        else session_view_requires_login
+    )
+    changes_on = cfg.DEFAULTS["session_changes"] if session_changes is None else session_changes
+    upload_on = cfg.DEFAULTS["session_upload"] if session_upload is None else session_upload
+    upload_max = cfg.DEFAULTS["upload_max_bytes"] if upload_max_bytes is None else upload_max_bytes
     return (
         load_page()
         .replace(_VERSION_PLACEHOLDER, str(version))
@@ -190,6 +212,10 @@ def render_page(
         .replace(_GIT_SHORT_PLACEHOLDER, git_short)
         .replace(_SESSION_VIEW_POLL_MS_PLACEHOLDER, str(int(view_poll) * 1000))
         .replace(_SESSION_VIEW_PLACEHOLDER, "true" if view_on else "false")
+        .replace(_SESSION_VIEW_REQUIRES_LOGIN_PLACEHOLDER, "true" if view_login else "false")
+        .replace(_SESSION_CHANGES_PLACEHOLDER, "true" if changes_on else "false")
+        .replace(_SESSION_UPLOAD_PLACEHOLDER, "true" if upload_on else "false")
+        .replace(_UPLOAD_MAX_BYTES_PLACEHOLDER, str(int(upload_max)))
     )
 
 
@@ -265,6 +291,47 @@ SID_ACTIONS = ("retrack", "adopt", "takeover", "autokick-on", "autokick-off",
 # ACTIONS: the op is never reflected into a call.
 PIN_OPS = ("pin", "unpin")
 
+# What POST /api/saved-starts does (crr.core.saved_starts), and the exact
+# keys each op's body carries besides "op" (`prompt` is optional on save).
+# An allowlist, like ACTIONS. There is no "edit": an entry's folder and
+# prompt never change after it is saved.
+SAVED_START_OPS = ("save", "delete", "run", "schedule", "unschedule")
+_SAVED_START_EXPECTED = (
+    'expected {"op": "save", "name": "<name>", "cwd": "<absolute path>"} '
+    '(optionally with "prompt": "<text>"), {"op": "delete"|"run"|"unschedule", '
+    '"id": "<id>"}, or {"op": "schedule", "id": "<id>", "run_at": "<ISO-8601 '
+    'date and time with a UTC offset>"}')
+
+
+def _saved_start_fields(data: Any) -> dict[str, str] | None:
+    """The fields of a well-formed POST /api/saved-starts body (everything
+    but "op"), or None when the body is not exactly one op's shape. A save
+    always comes back with a "prompt": "" when the body had none or a blank
+    one."""
+    if not isinstance(data, dict):
+        return None
+    op = data.get("op")
+    if not isinstance(op, str) or op not in SAVED_START_OPS:
+        return None
+    keys = set(data) - {"op"}
+    if op == "save":
+        if not {"name", "cwd"} <= keys <= {"name", "cwd", "prompt"}:
+            return None
+        name, cwd, prompt = data["name"], data["cwd"], data.get("prompt", "")
+        if not isinstance(name, str) or not name or not isinstance(cwd, str) or not cwd \
+                or not isinstance(prompt, str):
+            return None
+        return {"name": name, "cwd": cwd, "prompt": prompt if prompt.strip() else ""}
+    if keys != ({"id", "run_at"} if op == "schedule" else {"id"}):
+        return None
+    if not contracts.valid_session_id(data["id"]):
+        return None
+    if op == "schedule":
+        if not isinstance(data["run_at"], str) or not data["run_at"]:
+            return None
+        return {"id": data["id"], "run_at": data["run_at"]}
+    return {"id": data["id"]}
+
 
 # Rows per page in the dashboard's discoverable modal (see crr.core.config's
 # `discoverable_page_size` — that DEFAULTS entry is the injectable prior;
@@ -305,6 +372,79 @@ def _plain(status: int, text: str) -> Response:
 
 def _json(status: int, obj: Any) -> Response:
     return _resp(status, "application/json", json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+
+def _upload_result(ok: bool, message: str, path: str | None = None,
+                   name: str | None = None, nbytes: int | None = None) -> dict:
+    """The stamped reply of /api/upload. A refusal never names a file,
+    whatever the provider handed back."""
+    return {
+        "contract": contracts.UPLOAD_RESULT_CONTRACT_VERSION,
+        "ok": bool(ok),
+        "message": str(message),
+        "path": path if ok else None,
+        "name": name if ok else None,
+        "bytes": nbytes if ok else None,
+    }
+
+
+def _view_login_required() -> Response:
+    """The answer to a read of a session (pane, chat, changes) from a
+    request the dashboard login did not accept, while
+    `session_view_requires_login` is on. 403, not 401: a 401 tells the page
+    "log in again" and it reloads; here there is no login to go to until
+    one is set up, and the message says so."""
+    return _json(403, {"error": "login-required", "message": pane.VIEW_LOGIN_REQUIRED})
+
+
+# --- request bodies ---------------------------------------------------------
+# The socket layer (crr.cli) reads a request's body; these three functions
+# are what it asks first, so the rules live here with the routes.
+
+_CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,40}")
+_UPLOAD_PATH = "/api/upload"
+
+
+def content_length(headers: Mapping[str, str]) -> int | None:
+    """The request's Content-Length: an int, None when the header is
+    absent, ValueError when it is there and is not a plain run of ASCII
+    digits (``int()`` alone would accept "+5", " 5" and other scripts'
+    digits)."""
+    found: int | None = None
+    for key, value in headers.items():
+        if key.lower() != "content-length":
+            continue
+        if not isinstance(value, str) or not _CONTENT_LENGTH_RE.fullmatch(value):
+            raise ValueError("invalid Content-Length")
+        if found is not None and int(value) != found:
+            # Two lengths that disagree: there is no right one to believe.
+            raise ValueError("conflicting Content-Length headers")
+        found = int(value)
+    return found
+
+
+def reads_own_body(method: str, path: str) -> bool:
+    """True for the one route whose body the socket layer must NOT read
+    before calling ``handle_request``: an upload is large, so its route
+    asks for it (``body_reader``) only after every other check has passed."""
+    return method == "POST" and path == _UPLOAD_PATH
+
+
+def body_refusal(headers: Mapping[str, str], max_bytes: int) -> Response | None:
+    """Why the body of any OTHER request must not be read, or None.
+
+    Every other body is a small JSON object. One that declares more than
+    ``max_bytes`` (`request_body_max_bytes`) is refused from its
+    Content-Length, unread; so is a Content-Length that is not a number.
+    """
+    try:
+        length = content_length(headers)
+    except ValueError:
+        return _plain(400, "invalid Content-Length")
+    if length is not None and length > max_bytes:
+        return _plain(413, f"request body is {length} bytes; the limit is {max_bytes} "
+                           "(request_body_max_bytes)")
+    return None
 
 
 def _folder_result(ok: bool, message: str, path: str | None) -> dict:
@@ -364,11 +504,23 @@ def handle_request(
     mkdir_provider: Callable[[str, str], tuple[bool, str, str | None]] | None = None,
     pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
     clone_provider: Callable[[str, str, str | None], tuple[bool, str, str | None]] | None = None,
+    saved_starts_provider: Callable[[bool], dict[str, Any]] | None = None,
+    saved_start_action_provider: (
+        Callable[[str, Mapping[str, str], bool], tuple[bool, str, bool, bool]] | None
+    ) = None,
     pane_provider: Callable[[int], dict[str, Any]] | None = None,
     pane_input_provider: (
         Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
     ) = None,
+    pane_choice_provider: (
+        Callable[[int, str, str, str | None], tuple[bool, str]] | None
+    ) = None,
     chat_provider: Callable[[int, str | None, str | None], dict[str, Any]] | None = None,
+    changes_provider: Callable[[int], dict[str, Any]] | None = None,
+    upload_provider: (
+        Callable[[int, str, bytes], tuple[bool, str, str | None, str | None, int | None]] | None
+    ) = None,
+    body_reader: Callable[[int], bytes | None] | None = None,
     auth_enabled: bool = False,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode: bool = False,
@@ -395,6 +547,10 @@ def handle_request(
     git_short: str = "",
     session_view_poll_seconds: int | None = None,
     session_view: bool | None = None,
+    session_view_requires_login: bool | None = None,
+    session_changes: bool | None = None,
+    session_upload: bool | None = None,
+    upload_max_bytes: int | None = None,
 ) -> Response:
     # Host allowlist first — before any routing or work (DNS-rebinding defense).
     if not host_allowed(_header(headers, "Host"), allowed_hosts, allowed_suffixes):
@@ -452,6 +608,21 @@ def handle_request(
                 return _resp(200, "text/html; charset=utf-8", page.encode("utf-8"))
             return _json(401, {"error": "unauthorized"})
 
+    # Reading a session (its pane, its conversation, what changed in its
+    # folder) needs more than reaching the dashboard: unless
+    # `session_view_requires_login` is switched off, THIS request must have
+    # passed the enabled login's cookie check. None means "not said", which
+    # is the configured default (true), so a caller that forgets to pass it
+    # gets the gate, not the hole. Past this point `may_read` False can
+    # only mean the login is off or was dismissed: a missing or bad cookie
+    # on an enabled login was already answered 401 above.
+    read_needs_login = (
+        cfg.DEFAULTS["session_view_requires_login"]
+        if session_view_requires_login is None
+        else session_view_requires_login
+    )
+    may_read = authenticated or not read_needs_login
+
     if method == "GET":
         if path == "/":
             page = render_page(
@@ -466,6 +637,10 @@ def handle_request(
                 git_short=git_short,
                 session_view_poll_seconds=session_view_poll_seconds,
                 session_view=session_view,
+                session_view_requires_login=session_view_requires_login,
+                session_changes=session_changes,
+                session_upload=session_upload,
+                upload_max_bytes=upload_max_bytes,
             )
             return _resp(200, "text/html; charset=utf-8", page.encode("utf-8"))
         if path == "/api/sessions":
@@ -603,6 +778,17 @@ def handle_request(
                 return _json(200, dirs_provider(raw_path, show_hidden))
             except new_session.PathError as exc:
                 return _plain(exc.status, str(exc))
+        if path == "/api/saved-starts":
+            # The saved starts list (crr.core.saved_starts). Lazy: fetched
+            # while its panel is open, never on the poll path. No provider
+            # means New session is off (`new_session = false`) and so is
+            # this: 404. The provider is told whether THIS request is
+            # logged in, because the prompt text of saved entries is for a
+            # logged-in request only; to any other it says just that a
+            # prompt exists.
+            if saved_starts_provider is None:
+                return _plain(404, "not found")
+            return _json(200, saved_starts_provider(authenticated))
         if path == "/api/pane":
             # The Terminal view's read (crr.core.pane): the text of the tmux
             # pane behind one journal entry. Lazy: a tmux round trip, fetched
@@ -614,6 +800,8 @@ def handle_request(
             # parameter can name one.
             if pane_provider is None:
                 return _plain(404, "not found")
+            if not may_read:
+                return _view_login_required()
             pid = _query_pid(parse_qs(query))
             if pid is None:
                 return _plain(400, "pane: pid must be a positive integer")
@@ -632,6 +820,8 @@ def handle_request(
             # so a page left open across a restart heals itself.
             if chat_provider is None:
                 return _plain(404, "not found")
+            if not may_read:
+                return _view_login_required()
             params = parse_qs(query)
             pid = _query_pid(params)
             if pid is None:
@@ -641,6 +831,23 @@ def handle_request(
             if after is not None and before is not None:
                 return _plain(400, "chat: give after or before, not both")
             return _json(200, chat_provider(pid, after, before))
+        if path == "/api/changes":
+            # The "what changed" view (crr.core.changes): git's answer about
+            # the folder one journaled session runs in. Read-only and lazy:
+            # several git commands, fetched only when the view is opened.
+            # No provider means the surface is off (`session_changes =
+            # false` or `session_view = false`): 404.
+            # The ONLY thing taken from the request is the pid, as an int.
+            # The folder is the one crr's journal records for it; no
+            # parameter can name a path, a revision or a git option.
+            if changes_provider is None:
+                return _plain(404, "not found")
+            if not may_read:
+                return _view_login_required()
+            pid = _query_pid(parse_qs(query))
+            if pid is None:
+                return _plain(400, "changes: pid must be a positive integer")
+            return _json(200, changes_provider(pid))
         if path == "/manifest.webmanifest":
             # Web app manifest: install prompt metadata (name, icons,
             # standalone display). Pure/static — no provider needed.
@@ -936,6 +1143,52 @@ def handle_request(
             ok, message, degraded = pins_provider(data["op"], data["path"])
             return _json(200 if ok else 409, _action_result(ok, message, degraded))
 
+        if path == "/api/saved-starts":
+            # Save, delete, run, schedule or unschedule a saved start
+            # (crr.core.saved_starts). Same CSRF posture as /api/new-session
+            # (host allowlist already ran; JSON content-type gate; no CORS
+            # headers are ever emitted), and off with it (no provider, 503).
+            # The body is EXACTLY one op's keys: a caller chooses a name, a
+            # folder, a prompt and a time, and `run` takes an id and nothing
+            # else, so it can only start what was saved, where it was saved.
+            #
+            # A prompt and a schedule are instructions to an agent that
+            # nobody will be watching, so they need what a first prompt
+            # needs, a LOGGED-IN request (`authenticated`, set by the auth
+            # gate above and nowhere else):
+            #   save with a prompt -> refused here;
+            #   schedule, always   -> refused here;
+            #   run                -> only the store knows whether the entry
+            #                         has a prompt, so the provider is told
+            #                         `authenticated` and refuses (its
+            #                         fourth answer, "needs login", is the
+            #                         403).
+            # The two checks made here cannot be skipped by wiring a
+            # different provider. Every other refusal is ok=False (409).
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _plain(415, "content-type must be application/json")
+            try:
+                data = json.loads(body or b"")
+            except (ValueError, TypeError):
+                return _plain(400, "invalid JSON")
+            fields = _saved_start_fields(data)
+            if fields is None:
+                return _plain(400, _SAVED_START_EXPECTED)
+            op = data["op"]
+            if saved_start_action_provider is None:
+                return _plain(503, "saved starts unavailable")
+            if not authenticated:
+                # Neither refusal repeats the prompt.
+                if op == "save" and fields["prompt"]:
+                    return _json(403, _action_result(False, saved_starts.LOGIN_SAVE, False))
+                if op == "schedule":
+                    return _json(403, _action_result(False, saved_starts.LOGIN_SCHEDULE, False))
+            ok, message, degraded, needs_login = saved_start_action_provider(
+                op, fields, authenticated)
+            status = 200 if ok else 403 if needs_login else 409
+            return _json(status, _action_result(ok, message, degraded))
+
         if path == "/api/pane-input":
             # Type into a tmux-held session's pane (crr.core.pane): the one
             # route that puts keystrokes into a running claude. Same CSRF
@@ -969,12 +1222,42 @@ def handle_request(
             # looked up in pane.KEYS (the provider sends the mapped tmux
             # key, never this string). "sid" is a check, never a target: the
             # conversation the page believes it is typing into.
-            if not isinstance(data, dict) or not set(data) <= {"pid", "text", "key", "sid"}:
+            #
+            # Or, INSTEAD of "text"/"key", a "choice": {"send": "<digit>",
+            # "digest": "<hex>"}: one of the numbered options /api/pane
+            # offered, with that payload's `choices_digest`. Never both: a
+            # choice is answered by its digit alone.
+            if not isinstance(data, dict) \
+                    or not set(data) <= {"pid", "text", "key", "sid", "choice"}:
                 return _plain(400, 'expected {"pid": N, "text": "..."} and/or "key", '
+                                   'or {"pid": N, "choice": {"send", "digest"}}, '
                                    'optionally "sid"')
             pid = data.get("pid")
             if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
                 return _plain(400, "pid must be a positive integer")
+            if "choice" in data:
+                if "text" in data or "key" in data:
+                    return _plain(400, '"choice" cannot be combined with "text" or "key"')
+                choice = data["choice"]
+                if not isinstance(choice, dict) or set(choice) != {"send", "digest"}:
+                    return _plain(400, 'expected "choice": {"send": "<digit>", '
+                                       '"digest": "<from /api/pane>"}')
+                send, digest = choice["send"], choice["digest"]
+                if not isinstance(send, str) or send not in contracts.PANE_CHOICE_SENDS:
+                    return _plain(400, "a choice sends one digit from 1 to 9")
+                if not contracts.valid_choices_digest(digest):
+                    return _plain(400, "invalid choice digest")
+                sid = data.get("sid")
+                if "sid" in data and not contracts.valid_session_id(sid):
+                    return _plain(400, "invalid sid")
+                if pane_choice_provider is None:
+                    return _plain(503, "session input unavailable")
+                # The provider captures the pane again NOW and types the
+                # digit only if it still shows the prompt this digest names
+                # (pane.send_choice): a tap must never land on a different
+                # question than the one the person read.
+                ok, message = pane_choice_provider(pid, send, digest, sid)
+                return _json(200 if ok else 409, _action_result(ok, message, False))
             if "text" not in data and "key" not in data:
                 return _plain(400, 'expected "text", "key", or both')
             text = key = sid = None
@@ -995,6 +1278,71 @@ def handle_request(
                     return _plain(400, "invalid sid")
             ok, message = pane_input_provider(pid, text, key, sid)
             return _json(200 if ok else 409, _action_result(ok, message, False))
+
+        if path == _UPLOAD_PATH:
+            # Send a file into a session's folder (crr.core.upload). The
+            # body is the raw file; `pid` and `name` are in the query string
+            # (`name` percent-encoded). Nothing is typed into the session.
+            # No provider means the surface is off (`session_upload = false`
+            # or `session_view = false`): 404.
+            #
+            # CSRF: the other POST routes require `application/json`, which
+            # a cross-site page cannot send without a preflight that crr
+            # never answers (no CORS headers are ever emitted). This route
+            # cannot take JSON, so it requires `application/octet-stream`,
+            # which has the same property: the only content types a
+            # cross-site form or a "simple" fetch can send are
+            # form-urlencoded, multipart/form-data and text/plain, and all
+            # three are refused here. Same posture, different media type.
+            #
+            # Like typing, it needs THE DASHBOARD LOGIN ENABLED and a
+            # request that passed its cookie check (`authenticated`); the
+            # provider checks the login store again.
+            #
+            # The order below matters: everything that can be decided from
+            # the request line and headers is decided BEFORE the body is
+            # asked for, so a request that is going to be refused does not
+            # get to send (up to) `upload_max_bytes` first.
+            if upload_provider is None:
+                return _plain(404, "not found")
+            ctype = _header(headers, "Content-Type").split(";", 1)[0].strip().lower()
+            if ctype != "application/octet-stream":
+                return _plain(415, "content-type must be application/octet-stream")
+            if not authenticated:
+                return _json(403, _upload_result(False, upload.LOGIN_REQUIRED))
+            params = parse_qs(query)
+            pid = _query_pid(params)
+            if pid is None:
+                return _plain(400, "upload: pid must be a positive integer")
+            # The name is passed on as it was sent. What the file is really
+            # called is upload.clean_name's decision, in the provider; no
+            # name is refused here, so no name is trusted here either.
+            name = params.get("name", [""])[0]
+            if not name:
+                return _plain(400, "upload: name is required")
+            try:
+                length = content_length(headers)
+            except ValueError:
+                return _plain(400, "invalid Content-Length")
+            if length is None:
+                return _plain(411, "upload: a Content-Length is required")
+            if length == 0:
+                return _plain(400, "upload: the file is empty")
+            limit = (cfg.DEFAULTS["upload_max_bytes"] if upload_max_bytes is None
+                     else upload_max_bytes)
+            if length > limit:
+                return _plain(413, f"upload: the file is {length} bytes; the limit is "
+                                   f"{limit} (upload_max_bytes)")
+            data = body_reader(length) if body_reader is not None else body
+            if not isinstance(data, (bytes, bytearray)) or len(data) != length:
+                # The connection ended, stalled or lied. A file crr cannot
+                # vouch for the whole of is not written.
+                return _plain(400, "upload: the file ended before its Content-Length; "
+                                   "nothing was saved")
+            ok, message, saved_path, saved_name, saved_bytes = upload_provider(
+                pid, name, bytes(data))
+            return _json(200 if ok else 409,
+                         _upload_result(ok, message, saved_path, saved_name, saved_bytes))
 
         if path == "/api/reauth":
             # Same CSRF posture as /api/action — host allowlist already ran;

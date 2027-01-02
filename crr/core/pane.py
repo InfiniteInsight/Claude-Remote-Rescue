@@ -23,6 +23,7 @@ Pure core: the journal, tmux, the clock and the log are passed in.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from types import MappingProxyType
@@ -60,6 +61,15 @@ UNKNOWN = "unknown"          # the journal or tmux could not say; never acted on
 INPUT_ALLOWED = "allowed"
 INPUT_LOGIN_REQUIRED = "login-required"
 INPUT_DISABLED = "disabled"
+
+# Why a read of a session (its pane, its conversation, what changed in its
+# folder) was refused while `session_view_requires_login` is on and the
+# request did not come through the dashboard login.
+VIEW_LOGIN_REQUIRED = (
+    "Reading a session needs the dashboard login. Open Settings, set a passphrase "
+    "under Dashboard Login, and sign in. (To allow reading without a login, set "
+    "session_view_requires_login = false in crr's config.)"
+)
 
 # The names crr gives a conversation's tmux session: `crr-` plus the whole
 # session id (reviver.session_name), or the legacy first eight characters.
@@ -173,6 +183,148 @@ def _clip(text: str, max_chars: int) -> tuple[str, bool]:
     return tail, True
 
 
+# --- a prompt's own numbered choices -----------------------------------------
+#
+# When Claude Code asks something it can show a short numbered menu, and a
+# phone is a poor place to press "2" on a terminal keyboard. ``find_choices``
+# reads such a menu out of the pane text so the dashboard can offer each
+# option as a button, and ``send_choice`` types the option's digit.
+#
+# Claude Code does not document how its prompts are drawn, so nothing here
+# knows its layout. The rule is about the TEXT: a block of lines numbered
+# 1..N (2 to 9 of them) at the bottom of the pane, exactly one of them
+# carrying a cursor mark. A numbered list in an answer has no cursor mark
+# and is not one, and anything that is not exactly such a block is no
+# choices at all: a button for the wrong thing is worse than no button.
+#
+# That a digit key picks the option with that number is an ASSUMPTION about
+# Claude Code's menus, not something its documentation says.
+
+# The longest label offered, in characters (the option's own text is cut).
+CHOICE_LABEL_MAX_CHARS = contracts.PANE_CHOICE_LABEL_MAX
+# A prompt's menu is the last thing on the screen bar a closing border and a
+# line or two of key hints. More non-blank lines than this under a numbered
+# block means the block is output that has scrolled up, not a prompt.
+CHOICE_MAX_LINES_BELOW = 3
+# How many lines above the menu the digest covers, with the menu and what is
+# under it. The options of two different questions can read the same ("Yes"
+# / "No"), so the digest has to take in the question: a stretch long enough
+# to hold the prompt's own text (the command it asks about), bounded so a
+# long scrollback does not make every digest depend on old output.
+CHOICE_CONTEXT_LINES = 30
+
+_CHOICE_CURSORS = "❯>›▶▸→"
+_CHOICE_BORDERS = "│┃║"
+_CHOICE_LINE = re.compile(
+    r"(?P<lead>\s*)(?:(?P<cursor>[" + _CHOICE_CURSORS + r"])\s+)?"
+    r"(?P<n>\d+)\.\s+(?P<label>\S.*)"
+)
+_WHITESPACE = re.compile(r"\s+")
+
+
+class Choices(NamedTuple):
+    """``options`` is ``[{"send": "1", "label": "..."}, ...]`` in menu order
+    (empty when no menu is on screen); ``digest`` names the prompt they
+    belong to ("" when there are none)."""
+
+    options: list[dict[str, str]]
+    digest: str
+
+
+_NO_CHOICES = Choices([], "")
+
+
+def _inside_borders(line: str) -> str:
+    """``line`` without a box's side borders, columns kept: the left border
+    becomes a space so indentation still lines up across the block."""
+    bare = line.lstrip()
+    if bare[:1] and bare[0] in _CHOICE_BORDERS:
+        line = line[: len(line) - len(bare)] + " " + bare[1:]
+    if line[-1:] and line[-1] in _CHOICE_BORDERS:
+        line = line[:-1].rstrip()
+    return line
+
+
+def find_choices(text: str) -> Choices:
+    """The numbered options of a prompt at the bottom of ``text``. Pure.
+
+    A menu is a run of lines ``1. ...``, ``2. ...`` up to at most ``9.``,
+    each optionally led by a cursor mark (``❯``, ``>``), where:
+
+    - the numbers are 1..N in order, with N from 2 to 9;
+    - EXACTLY ONE line carries the cursor mark (a menu has a selection; a
+      numbered list somebody wrote does not);
+    - the only other lines inside the run are an option's own wrapped text,
+      indented at least as far as its label;
+    - at most ``CHOICE_MAX_LINES_BELOW`` non-blank lines follow it.
+
+    Box borders (``│``) around the lines are ignored. Of two menus on
+    screen, only the bottom one is looked at. Anything else, and anything
+    ambiguous, is ``Choices([], "")``.
+
+    ``digest`` is over the menu, everything under it, and the
+    ``CHOICE_CONTEXT_LINES`` lines above it, so it changes when the question
+    changes even if the options read the same.
+    """
+    if not isinstance(text, str):
+        return _NO_CHOICES
+    raw = [line.rstrip() for line in text.split("\n")]
+    while raw and not raw[-1]:
+        raw.pop()
+    lines = [_inside_borders(line) for line in raw]
+    matches = [_CHOICE_LINE.fullmatch(line) for line in lines]
+
+    end = next((i for i in range(len(lines) - 1, -1, -1) if matches[i]), None)
+    if end is None:
+        return _NO_CHOICES
+    # The nearest `1.` at or above the last numbered line, with no blank
+    # line in between, is where this menu starts.
+    start = None
+    for i in range(end, -1, -1):
+        if not lines[i].strip():
+            break
+        if matches[i] and matches[i].group("n") == "1":
+            start = i
+            break
+    if start is None:
+        return _NO_CHOICES
+
+    labels: list[list[str]] = []
+    cursors = 0
+    label_column = 0
+    last = start
+    for i in range(start, len(lines)):
+        match = matches[i] if i <= end else None
+        if match is not None:
+            if match.group("n") != str(len(labels) + 1):
+                return _NO_CHOICES                       # a gap, a repeat, out of order
+            cursors += match.group("cursor") is not None
+            label_column = match.start("label")
+            labels.append([match.group("label")])
+        else:
+            line = lines[i]
+            indent = len(line) - len(line.lstrip())
+            wrapped = bool(line.strip()) and indent >= label_column
+            if i < end and not wrapped:
+                return _NO_CHOICES                       # something else inside the menu
+            if not wrapped:
+                break                                    # the menu's own text ends here
+            labels[-1].append(line.strip())
+        last = i
+    if not 2 <= len(labels) <= len(contracts.PANE_CHOICE_SENDS) or cursors != 1:
+        return _NO_CHOICES
+    if sum(1 for line in lines[last + 1:] if line.strip()) > CHOICE_MAX_LINES_BELOW:
+        return _NO_CHOICES
+
+    options = []
+    for n, parts in enumerate(labels, start=1):
+        label = _WHITESPACE.sub(" ", " ".join(parts)).strip()
+        options.append({"send": str(n), "label": label[:CHOICE_LABEL_MAX_CHARS].rstrip()})
+    covered = "\n".join(raw[max(0, start - CHOICE_CONTEXT_LINES):])
+    digest = hashlib.sha256(covered.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return Choices(options, digest)
+
+
 def read(
     store: JournalStore,
     tmux: PaneIO,
@@ -203,6 +355,9 @@ def read(
         else:
             text, truncated = _clip(snap.text, max_chars)
             cols, rows = snap.cols, snap.rows
+    # Of the text this payload shows, not of the whole capture: the digest
+    # has to name what the person can read.
+    choices = find_choices(text) if state == OK else _NO_CHOICES
     input_state, input_detail = input_policy(
         input_enabled=input_enabled, login_enabled=login_enabled)
     payload = {
@@ -220,6 +375,8 @@ def read(
         "input_detail": input_detail,
         "input_max_chars": input_max_chars,
         "keys": list(KEYS),
+        "choices": choices.options,
+        "choices_digest": choices.digest,
     }
     contracts.validate_pane_payload(payload)
     return payload
@@ -350,3 +507,79 @@ def send(
     if text is not None:
         return InputResult(True, f"typed {len(text)} characters")
     return InputResult(True, f"pressed {key}")
+
+
+_PROMPT_CHANGED = "not sent: the prompt changed; look again"
+
+
+def send_choice(
+    store: JournalStore,
+    tmux: PaneIO,
+    pid: int,
+    *,
+    send: Any,
+    digest: Any,
+    expect_sid: Any = None,
+    input_enabled: bool,
+    login_enabled: bool,
+    scrollback_lines: int,
+    max_chars: int,
+    log: Callable[[str], None],
+    now: str,
+) -> InputResult:
+    """Answer the prompt in journal entry ``pid``'s pane by typing one
+    option's digit, and only if the pane still shows the prompt the person
+    was shown.
+
+    ``send`` is the option's number as ``/api/pane`` offered it and
+    ``digest`` is that payload's ``choices_digest``. A tap must never land
+    on a different question than the one the person read: between the page
+    drawing its buttons and the tap arriving, the prompt can be answered
+    from a terminal and another one, with options that read the same, can
+    take its place. So the pane is captured AGAIN here, at the moment of the
+    tap, its choices and digest are recomputed from that capture exactly as
+    ``read`` computes them (same ``scrollback_lines`` and ``max_chars``),
+    and the digit is typed only when the digest is the same and ``send`` is
+    one of the options on screen now. Then the digit alone is typed: no
+    Enter, nothing else.
+
+    Every gate ``send`` has applies here too, in the same order, before the
+    capture: the typing policy, the request's own shape, the target
+    (journaled, crr's own tmux name, confirmed live) and ``expect_sid``. A
+    refusal types nothing and logs nothing.
+    """
+    state, why = input_policy(input_enabled=input_enabled, login_enabled=login_enabled)
+    if state != INPUT_ALLOWED:
+        return _refuse(why)
+    if not isinstance(send, str) or send not in contracts.PANE_CHOICE_SENDS:
+        return _refuse("not sent: a choice is one digit from 1 to 9")
+    if not contracts.valid_choices_digest(digest):
+        return _refuse("not sent: the choice does not say which prompt it answers")
+    if expect_sid is not None and not contracts.valid_session_id(expect_sid):
+        return _refuse("not sent: sid must be a session id")
+
+    target = resolve(store, tmux, pid)
+    if target.state != OK:
+        return _refuse(f"not sent: {target.detail}")
+    if expect_sid is not None and (target.session_id or "").lower() != expect_sid.lower():
+        return _refuse(
+            f"not sent: session {pid} now holds a different conversation than the one "
+            "this view was opened on; reload the dashboard"
+        )
+    name = target.tmux_session
+
+    snap = tmux.read_pane(name, scrollback_lines)
+    if snap is None:
+        return _refuse("not sent: the pane could not be read again to check the prompt "
+                       "— is tmux responding?")
+    current = find_choices(_clip(snap.text, max_chars)[0])
+    if current.digest != digest or send not in [o["send"] for o in current.options]:
+        return _refuse(_PROMPT_CHANGED)
+
+    sid8 = target.session_id[:8] if target.session_id else "-"
+    stamp = f"session-input {now} pid={pid} sid={sid8}"
+    log(f"{stamp} choice={send}")
+    if not tmux.type_text(name, send, bracketed=False):
+        log(f"{stamp} FAILED at choice")
+        return _refuse("tmux did not accept the choice; it may not have reached the session")
+    return InputResult(True, f"chose option {send}")

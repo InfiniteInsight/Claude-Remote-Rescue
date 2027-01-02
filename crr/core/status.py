@@ -1,4 +1,4 @@
-"""Status assembler — journal entries -> /api/sessions payload (contract v22).
+"""Status assembler — journal entries -> /api/sessions payload (contract v24).
 
 Pure core: takes already-scanned entries plus the BootIdentity and
 ProcessProbe ports, classifies each entry, and emits the versioned
@@ -23,8 +23,10 @@ computed here via ``crr.core.context_pressure.pressure``.
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime
 from typing import Any, Callable, Mapping, Sequence
 
+from crr.core import attention as _attention
 from crr.core import contracts
 from crr.core import power
 from crr.core import reachability as _reachability
@@ -132,6 +134,58 @@ def _display_state(entry, boot_identity, probe, live_tmux_sessions) -> str:
     return PARKED if name and name in live_tmux_sessions else state
 
 
+def _revived_epoch(entry: Mapping[str, Any]) -> float | None:
+    """When crr last started this entry's claude again (``revived_at``), in
+    epoch seconds; None if it never did or the stamp cannot be read."""
+    try:
+        return datetime.fromisoformat(entry.get("revived_at") or "").timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def attention_restarts(entries) -> dict[str, float]:
+    """Session id -> when crr last revived it (epoch seconds), for
+    ``attention.verdict``'s ``restarted_at``. Only sessions it has revived."""
+    out: dict[str, float] = {}
+    for entry in entries:
+        at = _revived_epoch(entry) if entry.get("claude") is not None else None
+        if at is not None:
+            sid = entry["claude"]["session_id"]
+            out[sid] = max(at, out.get(sid, at))
+    return out
+
+
+def attention_liveness(entries, boot_identity, process_probe,
+                       live_tmux_sessions) -> dict[str, bool | None]:
+    """Session id -> is it running, for ``attention.verdict``'s ``live``, as
+    the periodic sweep needs it (the cards decide it for themselves).
+
+    True when its card would read live or parked. False when it confidently
+    would not. None when tmux could not be asked (``live_tmux_sessions`` is
+    None) and the entry names a tmux session: it may be parked there, and an
+    unknown never deletes a record. Where two entries share a conversation,
+    a running one wins, then an unknown one.
+
+    A conversation crr does not track is not in the answer at all; the
+    caller reads that as unknown too.
+    """
+    sessions = [e for e in entries if e.get("claude") is not None]
+    probe = _MemoTtyProbe(
+        process_probe, process_probe.controlling_ttys([e["pid"] for e in sessions]))
+    out: dict[str, bool | None] = {}
+    for entry in sessions:
+        sid = entry["claude"]["session_id"]
+        if _display_state(entry, boot_identity, probe, live_tmux_sessions) in (LIVE, PARKED):
+            live: bool | None = True
+        elif live_tmux_sessions is None and entry.get("tmux_session"):
+            live = None
+        else:
+            live = False
+        known = out.get(sid, False)
+        out[sid] = True if (live or known) else (None if None in (live, known) else False)
+    return out
+
+
 def assemble_sessions(
     entries: Sequence[Mapping[str, Any]],
     boot_identity: BootIdentity,
@@ -184,6 +238,21 @@ def assemble_sessions(
     auth_reauth_state: str = "none",
     keep_awake: Mapping[str, Any] | None = None,
     claude_versions: Mapping[int, str] | None = None,
+    # (v24, "needs you") Session id -> the wait Claude Code's Notification
+    # hook last reported for it (`attention.AttentionStore.read_all`), and
+    # session id -> the transcript's modification time for those sessions
+    # (absent or None: could not be read). Whether a record still counts is
+    # decided here, per card, by `attention.verdict`, because it depends on
+    # the card's own state. `attention_now` is the caller's clock in epoch
+    # seconds; without it nothing can be judged and no card shows a wait.
+    attention_records: Mapping[str, "_attention.Record"] | None = None,
+    attention_transcript_mtimes: Mapping[str, float | None] | None = None,
+    attention_now: float | None = None,
+    attention_clear_margin_seconds: int = DEFAULTS["attention_clear_margin_seconds"],
+    attention_max_age_hours: int = DEFAULTS["attention_max_age_hours"],
+    # Is crr's Notification hook installed? None is "could not tell", and is
+    # the default: a caller that did not look must not say "not installed".
+    attention_hook_installed: bool | None = None,
 ) -> dict[str, Any]:
     """Build the /api/sessions payload for ``entries``.
 
@@ -256,6 +325,16 @@ def assemble_sessions(
     two entries can journal one id, and only the one running it has a
     version. No entry is "could not tell" and the card says null.
 
+    ``attention_records`` (v24) are the waits the opt-in Notification hook
+    recorded. A card shows one only while ``attention.verdict`` says it still
+    counts: the card is live or parked, the record is inside
+    ``attention_max_age_hours``, and the transcript has not been written to
+    since (past ``attention_clear_margin_seconds``), and crr has not revived
+    the session since the record (``revived_at``). A transcript time that
+    could not be read keeps the wait; it does not count as an answer.
+    ``attention_hook_installed`` goes out on the payload as given, so a page
+    can tell "nothing is waiting" from "crr cannot see waits here".
+
     ``keep_awake`` (v21) is whether crr holds the machine awake
     (``power.keep_awake_view``). Reading that takes the keep-awake loop's
     state file, so a caller that passes nothing gets the honest "unknown",
@@ -264,6 +343,8 @@ def assemble_sessions(
     autokick_session_overrides = autokick_session_overrides or {}
     reachability_by_sid = reachability_by_sid or {}
     claude_versions = claude_versions or {}
+    attention_records = attention_records or {}
+    attention_transcript_mtimes = attention_transcript_mtimes or {}
     sessions = [e for e in entries if e.get("claude") is not None]
     sid_counts = Counter(e["claude"]["session_id"] for e in sessions)
 
@@ -304,6 +385,16 @@ def assemble_sessions(
             and attached_tmux_sessions
             and tmux_name in attached_tmux_sessions
         )
+        waiting = None
+        record = attention_records.get(sid)
+        if record is not None and attention_now is not None:
+            if _attention.counts(_attention.verdict(
+                    record, now=attention_now, live=state in (LIVE, PARKED),
+                    transcript_mtime=attention_transcript_mtimes.get(sid),
+                    clear_margin_seconds=attention_clear_margin_seconds,
+                    max_age_hours=attention_max_age_hours,
+                    restarted_at=_revived_epoch(entry))):
+                waiting = _attention.card_view(record)
         cards.append(
             {
                 "pid": entry["pid"],
@@ -362,6 +453,7 @@ def assemble_sessions(
                 "skip_permissions": entry["claude"].get("skip_permissions", False),
                 "revive_strikes": entry["revive_strikes"],
                 "claude_version": claude_versions.get(entry["pid"]),
+                "attention": waiting,
             }
         )
 
@@ -385,4 +477,5 @@ def assemble_sessions(
         "auth_source": auth_source,
         "auth_reauth_state": auth_reauth_state,
         "keep_awake": dict(keep_awake) if keep_awake is not None else power.keep_awake_unchecked(),
+        "attention_hook_installed": attention_hook_installed,
     }

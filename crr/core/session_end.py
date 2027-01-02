@@ -313,7 +313,16 @@ def log(state_dir: Path, outcome: Outcome, now_iso: str, *, max_bytes: int) -> N
         line += f" sid={outcome.session_id}"
     if outcome.detail:
         line += f" ({_UNPRINTABLE.sub('?', outcome.detail)[:_LOG_DETAIL_MAX]})"
-    path = Path(state_dir) / LOG_FILENAME
+    append_capped(Path(state_dir) / LOG_FILENAME, line, max_bytes=max_bytes)
+
+
+def append_capped(path: Path, line: str, *, max_bytes: int) -> None:
+    """Append ``line`` to the log at ``path``, and once the file passes
+    ``max_bytes`` cut it back to its newest half. Never raises; ``max_bytes``
+    of 0 or less writes nothing. Shared by crr's hook commands, which must
+    not fail and have nowhere else to say what they did."""
+    if max_bytes <= 0:
+        return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:

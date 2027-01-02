@@ -217,6 +217,7 @@ def test_read_returns_the_pane_text_and_validates_against_the_contract(tmp_path)
         "text": "$ claude\n> hi", "truncated": False, "cols": 80, "rows": 24,
         "input": "allowed", "input_detail": "", "input_max_chars": 10000,
         "keys": list(pane.KEYS),
+        "choices": [], "choices_digest": "",      # (v2) no prompt on this screen
     }
     assert ("read_pane", _NAME, 200) in tmux.calls
 

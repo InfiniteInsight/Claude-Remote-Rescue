@@ -54,6 +54,8 @@ from crr.adapters import diagnostics_windows, host, scheduled_task, tab_spawn_li
 from crr.adapters import interactive_path
 from crr.adapters import tray_queue
 from crr.adapters import claude_trust, dir_browser, dir_maker, git_clone
+from crr.adapters import notify_http
+from crr.adapters import git_changes, upload_saver
 from crr.adapters import (power_hold_linux, power_hold_macos,
                           power_hold_windows, power_source, power_state)
 from crr.adapters import harden_windows
@@ -67,11 +69,13 @@ from crr.core import power
 from crr.core import auth, boot_survival, bridge_kicks, classifier, contracts, dashboard_auth, discovery, exclusions, holder_hold, ops, ports, qr, reachability, rescue, resume, reviver, settings, status, tab_health, takeover, tailnet, transcript, tunnel, web, whoami
 from crr.core import artifact_stamp, revive_path, terminal_reopen
 from crr.core import tray_handoff
-from crr.core import claude_hooks, session_end
+from crr.core import attention, claude_hooks, notify, session_end
 from crr.core import clone as clone_mod
-from crr.core import new_session, pins
+from crr.core import new_session, pins, saved_starts
+from crr.core import changes as changes_mod
 from crr.core import chat
 from crr.core import pane
+from crr.core import upload as upload_mod
 from crr.core import service as service_core
 from crr.core.service import UnitState
 from crr.core import diagnostics as diag_core
@@ -727,6 +731,59 @@ def _build_parser() -> argparse.ArgumentParser:
              "users on this host can see it in the process list")
     new.set_defaults(func=_cmd_new)
 
+    starts = sub.add_parser(
+        "starts",
+        help="saved starts: a folder and an optional first prompt under a name; "
+             "run one now, or once at a set time",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "A saved start is a folder and an optional first prompt, kept under a "
+            "name (the dashboard's saved starts). `run` starts it now, like "
+            "`crr new`. `schedule` gives it ONE time at which the watchdog starts "
+            "it unattended; there is no repeat.\n\n"
+            "START is a saved start's name, its id, or the first characters of "
+            "its id (as `crr starts list` shows)."),
+    )
+    starts.set_defaults(func=_cmd_starts, action="list")
+    starts_sub = starts.add_subparsers(dest="action", metavar="ACTION")
+    s_list = starts_sub.add_parser("list", help="show the saved starts (the default)")
+    s_list.add_argument("--json", action="store_true",
+                        help="emit the /api/saved-starts payload, prompts included")
+    s_save = starts_sub.add_parser("save", help="save a folder (and a prompt) under NAME")
+    s_save.add_argument("name", metavar="NAME")
+    s_save.add_argument("dir", nargs="?", default=None,
+                        help="folder to start in (default: the current directory)")
+    s_save.add_argument(
+        "--prompt", default=None, metavar="TEXT",
+        help="claude's first message, under the same rules as `crr new --prompt`. "
+             "It is stored in saved_starts.json in crr's state directory")
+    s_delete = starts_sub.add_parser("delete", help="delete a saved start")
+    s_run = starts_sub.add_parser("run", help="start a saved start now")
+    s_schedule = starts_sub.add_parser(
+        "schedule", help="start a saved start ONCE, unattended, at a set time",
+        description="Give a saved start the one time the watchdog starts it at. It "
+                    "is run once and the time is then cleared. Found more than "
+                    "saved_start_late_grace_minutes after that time, it is marked "
+                    "missed and not run.")
+    s_schedule.add_argument(
+        "--at", required=True, metavar="WHEN",
+        help='a date and a time in this host\'s local time, like "2027-01-03 05:30" '
+             "(stored in UTC; an explicit offset such as +00:00 is taken as given)")
+    s_unschedule = starts_sub.add_parser(
+        "unschedule", help="take the scheduled time off a saved start")
+    for p_ in (s_delete, s_run, s_schedule, s_unschedule):
+        p_.add_argument("start", metavar="START",
+                        help="its name, its id, or the start of its id")
+    chg = sub.add_parser(
+        "changes",
+        help="show what git says changed in a session's folder (read-only; "
+             "the dashboard's what-changed view)",
+    )
+    chg.add_argument("pid", type=int, help="the session's pid, as `crr status` lists it")
+    chg.add_argument("--json", action="store_true",
+                     help="print the same payload GET /api/changes returns")
+    chg.set_defaults(func=_cmd_changes)
+
     kick = sub.add_parser("kick", help="restart claude in place on the same conversation")
     kick.add_argument("pid", type=int)
     kick.set_defaults(func=_cmd_kick)
@@ -786,7 +843,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "hook",
         help="[hooks] emit crr context for a Claude Code hook event",
     )
-    hk.add_argument("event", choices=["session-start", "session-end"])
+    hk.add_argument("event", choices=["session-start", "session-end", "notification"])
     # Written into the settings entry by `crr hooks --install`, which is how
     # `crr hooks --uninstall` knows the entry is crr's. Read by nothing here.
     hk.add_argument("--installed-by", default=None, help=argparse.SUPPRESS)
@@ -795,16 +852,45 @@ def _build_parser() -> argparse.ArgumentParser:
     hks = sub.add_parser(
         "hooks",
         help="report on (or --install/--uninstall) crr's opt-in Claude Code "
-             "SessionEnd hook in the user's ~/.claude/settings.json",
+             "hooks (SessionEnd, Notification) in the user's ~/.claude/settings.json",
     )
     hks.add_argument("--install", action="store_true",
-                     help="add crr's one entry to ~/.claude/settings.json "
+                     help="add crr's two entries to ~/.claude/settings.json "
                           "(printed first; a backup is kept beside the file)")
     hks.add_argument("--uninstall", action="store_true",
-                     help="remove crr's entry and nothing else")
+                     help="remove crr's entries and nothing else")
     hks.add_argument("--crr-bin", default=None,
-                     help="absolute crr path to bake into the entry (default: this crr binary)")
+                     help="absolute crr path to bake into the entries (default: this crr binary)")
     hks.set_defaults(func=_cmd_hooks)
+
+    nt = sub.add_parser(
+        "notify",
+        help="phone notifications when a session needs you: one POST to an "
+             "ntfy-compatible URL you choose (off until `crr notify set`)",
+    )
+    nt_sub = nt.add_subparsers(dest="notify_action", metavar="{set,status,test,off}")
+    nt_set = nt_sub.add_parser(
+        "set", help="turn notifications on and say where they go (replaces any "
+                    "earlier setting; stored in a private file, never config.toml)")
+    nt_set.add_argument("url", metavar="URL",
+                        help="the full topic URL, e.g. https://ntfy.sh/<a-long-random-topic>; "
+                             "https only, except a server on this machine")
+    # There is deliberately no --token VALUE: a command line is visible to
+    # every process on the machine and kept in shell history.
+    nt_set.add_argument("--token-stdin", action="store_true",
+                        help="read an access token from stdin (sent as "
+                             "Authorization: Bearer)")
+    nt_set.add_argument("--include-details", action="store_true",
+                        help="also send the session's folder name and Claude Code's "
+                             "message (default: a fixed line that says nothing about "
+                             "the project)")
+    nt_set.add_argument("--click-url", default=None, metavar="URL",
+                        help="what tapping the notification opens, e.g. this dashboard")
+    nt_sub.add_parser("status", help="on or off, and the host it posts to (never the "
+                                     "topic or the token)")
+    nt_sub.add_parser("test", help="send one test notification now")
+    nt_sub.add_parser("off", help="turn notifications off and forget the URL and token")
+    nt.set_defaults(func=_cmd_notify)
 
     adp = sub.add_parser(
         "adopt",
@@ -2774,6 +2860,10 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     # The opt-in SessionEnd hook (#170): whether crr's entry is in the user's
     # Claude Code settings. Read-only, like everything doctor does.
     _check(*_session_end_hook_line())
+    # "Needs you": the opt-in Notification hook, and where (if anywhere) a
+    # phone notification goes. The host only; never the topic or the token.
+    _check(*_notification_hook_line())
+    _check(*_notify_line())
 
     # The Windows tray app (#161): whether crr would hand it a tab right now.
     # Needs `config`, so it sits here rather than beside the tab-spawn line.
@@ -3045,6 +3135,11 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
              "crr reachable-at-boot --install" if fb_state == "missing" else
              "state unreadable"),
         )
+    # Scheduled saved starts: one line, and only when one is pending, was
+    # missed, or was begun with no outcome on record.
+    starts_verdict = _saved_starts_doctor(config, state_dir.state_dir())
+    if starts_verdict is not None:
+        _check(saved_starts.DOCTOR_LABEL, *starts_verdict)
     return 0
 
 
@@ -3094,6 +3189,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         autokick_global_override=settings_store.effective_global_autokick(),
         autokick_degraded=settings_store.is_degraded(),
         autokick_session_overrides=settings_store.read_session_overrides(),
+        **_attention_inputs(sd, config, hook_installed=_attention_hook_installed()),
     )
     # Validate our own output before emitting it (the P7 validator doubles
     # as a debug guard — both surfaces validate their own output; the web
@@ -3141,7 +3237,11 @@ def _status_line(card: dict, max_strikes: int = cfg.DEFAULTS["zombie_strikes"]) 
     strike_tag = (f" ⚠ strike {strikes}/{max_strikes} — process died upon revival"
                   if strikes > 0 else "")
     held = " [running elsewhere]" if card.get("running_elsewhere") else ""
-    return (f"#{card['pid']} · {card['sid8']} [{shown}]{held}{model} "
+    # A session the opt-in Notification hook reported as waiting on the
+    # person, and that still is (`attention.verdict`).
+    waiting = card.get("attention")
+    needs = f" [needs you: {waiting['kind']}]" if waiting else ""
+    return (f"#{card['pid']} · {card['sid8']} [{shown}]{held}{needs}{model} "
             f"{card['cwd']}{dup}{sid_tag}{strike_tag}")
 
 
@@ -3655,14 +3755,20 @@ def _exit_log(sd: Path) -> session_end.CombinedExitLog:
 
 def _cmd_revive(_args: argparse.Namespace) -> int:
     config = _load_config()
+    # Every way out of this pass goes through `_saved_starts_pass`: what
+    # stops a revival holds a scheduled start too, and a held start still
+    # has to be marked missed once its grace has run out.
     try:
         boot = boot_identity.detect()
     except NotImplementedError as exc:
         print(f"crr revive: {exc}", file=sys.stderr)
+        _saved_starts_pass(config, boot=None, tmux_spawner=None, blocked=str(exc))
         return 2
     tmux_spawner = _real_tmux(config)
     if not tmux_spawner.available():
         print("crr revive: tmux is required for revival but was not found", file=sys.stderr)
+        _saved_starts_pass(config, boot=boot, tmux_spawner=None,
+                           blocked="tmux was not found on this host")
         return 2
     probe = process_probe.PsProcessProbe(config.get("interop_timeout_seconds"))
     controller = process_probe.PsProcessController(config.get("interop_timeout_seconds"))
@@ -3718,13 +3824,37 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
                 # the opt-in SessionEnd hook recorded as ended at the prompt.
                 exits=_exit_log(sd),
             )
+    # "Needs you" records that stopped counting (answered, too old, session
+    # not running). The hook only ever writes one; this pass, every
+    # `watchdog` interval, is what takes them away again. After the lock:
+    # it touches no journal file, and it must not hold up a revival.
+    # Only when there is a record to judge: the common pass, where nothing
+    # waits, reads one directory and asks tmux and the journal nothing.
+    try:
+        if attention.AttentionStore(sd).has_files():
+            _sweep_attention(sd, config, JournalStore(sd).scan().entries, boot, probe,
+                             tmux_spawner.list_sessions())
+        else:
+            notify.SentStore(sd).prune(
+                time.time(), older_than_seconds=config.get("notify_min_interval_seconds"))
+    except Exception as exc:
+        print(f"crr revive: the needs-you sweep failed ({type(exc).__name__}: {exc}); "
+              "revival is not affected", file=sys.stderr)
     for name, reason in scan.problems:
         print(f"crr revive: skipped unreadable journal file {name}: {reason}", file=sys.stderr)
+    # Scheduled saved starts, after the revivals and held by the same things.
+    # It asks tmux itself, so a pass skipped for an unknown tmux state holds
+    # them as well.
+    saved_starts_blocked = (
+        "the Claude login on this host has expired (log in again: Reauth on the "
+        "dashboard, or `claude auth login` on the host)" if auth_expired else None)
     if outcome.skipped:
         print(
             "crr revive: tmux state unknown — pass skipped (no strikes accrued)",
             file=sys.stderr,
         )
+        _saved_starts_pass(config, boot=boot, tmux_spawner=tmux_spawner,
+                           blocked=saved_starts_blocked)
         # Exit 0, not nonzero: this runs unattended as a systemd oneshot, and
         # a transient tmux query failure flapping the unit into failed state
         # would spam systemd failure alerts for something that resolves
@@ -3780,6 +3910,8 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
         credentials_path=_credentials_path(config),
         auth_status_source=_auth_status_source(config),
     )
+    _saved_starts_pass(config, boot=boot, tmux_spawner=tmux_spawner,
+                       blocked=saved_starts_blocked)
     return 0
 
 
@@ -5306,10 +5438,13 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     tracked — a hook must never break session startup.
 
     ``session-end`` is the command `crr hooks --install` registers (#170):
-    see ``_hook_session_end``.
+    see ``_hook_session_end``. ``notification`` is the other one it
+    registers: see ``_hook_notification``.
     """
     if args.event == "session-end":
         return _hook_session_end()
+    if args.event == "notification":
+        return _hook_notification()
     if args.event != "session-start":
         return 0
     try:
@@ -5377,22 +5512,399 @@ def _hook_session_end() -> int:
     return 0
 
 
+def _hook_notification() -> int:
+    """[hooks] Claude Code's Notification hook: record that a session is
+    waiting on the person, and tell their phone if they asked for that.
+
+    Reads the hook's JSON on stdin. For a notification that means the
+    session is waiting (``attention.KIND_OF_TYPE``: a permission prompt left
+    unanswered, a question, a finished turn with nothing typed since) it
+    writes ``attention/<session id>.json`` in crr's state dir, which the
+    session's card then shows, and, only where the owner ran ``crr notify
+    set``, sends one notification (``_send_notification``). Any other
+    notification, and anything malformed, writes nothing.
+
+    It observes and never decides: crr installs no PermissionRequest hook,
+    and this command prints nothing on stdout and always exits 0, so it
+    cannot answer, allow, deny or block anything. Claude Code runs it
+    ``async`` with a timeout (``claude_hooks``), so it does not hold the
+    session up either. What happened goes to ``notification_hook.log`` in
+    the state dir (never the message, the folder, or where notifications
+    go); a refusal also goes to stderr. It takes no lock and starts no
+    process.
+    """
+    try:
+        sd = state_dir.state_dir()
+        config = _load_config()
+        now = time.time()
+        stdin = sys.stdin
+        if stdin is None:
+            outcome = attention.Outcome(attention.REFUSED, None, "no stdin")
+        elif stdin.isatty():
+            # Run by hand. Claude Code gives a hook a pipe.
+            outcome = attention.Outcome(
+                attention.REFUSED, None, "stdin is a terminal, not Claude Code's input")
+        else:
+            raw = stdin.buffer.read(attention.MAX_INPUT_BYTES + 1)
+            outcome = attention.handle(raw, attention.AttentionStore(sd), now=now)
+        # The record is on disk before anything is sent, so a slow or dead
+        # notification server cannot cost the card its "needs you".
+        sent = (_send_notification(sd, config, outcome.event, now)
+                if outcome.kind == attention.RECORDED else "")
+        attention.log(sd, outcome, _now(), notify=sent,
+                      max_bytes=config.get("attention_log_max_bytes"))
+        if outcome.kind == attention.REFUSED:
+            print(f"crr hook notification: refused ({outcome.detail}); nothing recorded",
+                  file=sys.stderr)
+    except Exception as exc:
+        try:
+            print(f"crr hook notification: {type(exc).__name__}: {exc}; nothing recorded",
+                  file=sys.stderr)
+        except Exception:
+            pass
+    return 0
+
+
+def _send_notification(sd: Path, config: cfg.Config, event: attention.HookEvent,
+                       now: float) -> str:
+    """Send the phone notification for one recorded wait, if one is due.
+    Returns one word for the hook's log: ``sent``, why nothing was sent
+    (``notify.decide``'s answers), or how the attempt failed
+    (``ports.NotifyResult.kind``). Never raises, and never returns text that
+    holds the address or the token.
+
+    One attempt. The attempt is recorded BEFORE it is made, so a server that
+    is down is not tried again for the same session and kind until
+    ``notify_min_interval_seconds`` has passed.
+    """
+    try:
+        target, degraded = notify.NotifyStore(sd).read()
+        attempts = notify.SentStore(sd)
+        decision = notify.decide(
+            target, degraded,
+            kind_enabled=bool(config.get(f"notify_{event.kind}")),
+            last_sent=attempts.last(event.session_id, event.kind) if target else None,
+            now=now, min_interval_seconds=config.get("notify_min_interval_seconds"))
+        if decision != notify.SEND:
+            return decision
+        try:
+            attempts.mark(event.session_id, event.kind, now)
+        except (OSError, ValueError):
+            # Without the mark nothing would hold the next one back.
+            return "not-marked"
+        message = notify.message_for(event.kind, target, folder=event.folder,
+                                     message=event.message)
+        return notify_http.UrllibNotifier().post(
+            target.url, message.body, message.headers,
+            timeout=config.get("notify_timeout_seconds")).kind
+    except Exception:
+        # Deliberately not the exception's text: it could quote the address.
+        return "error"
+
+
 def _claude_settings_path() -> Path:
     return claude_settings.settings_path(os.environ, Path.home())
 
 
 _HOOKS_REMOVE = "remove it with: crr hooks --uninstall"
+_HOOK_LABELS = {
+    claude_hooks.SESSION_END: "SessionEnd hook",
+    claude_hooks.NOTIFICATION: "Notification hook",
+}
+# What each entry is for, printed by `crr hooks` before anything is written.
+_HOOK_DOES = {
+    claude_hooks.SESSION_END: (
+        "It runs when a Claude Code session ends. crr then records an end that "
+        "Claude Code reports as prompt_input_exit (\"User exited while prompt "
+        "input was visible\") so the watchdog does not revive it; every other "
+        "end still revives."),
+    claude_hooks.NOTIFICATION: (
+        "It runs when Claude Code raises a notification: a permission prompt "
+        "nobody has answered, a question, or a finished turn with nothing typed "
+        "since. crr records that the session is waiting for you, so its card says "
+        "so, and sends a phone notification if you set one up (crr notify). It "
+        "only observes: crr installs no PermissionRequest hook and never answers "
+        "a prompt for you."),
+}
 
 
 def _session_end_hook_line() -> tuple[str, bool | None, str]:
-    """`crr doctor`'s line on the opt-in SessionEnd hook (#170): the
-    ``(label, ok, detail)`` ``_check`` takes. Read-only.
+    """`crr doctor`'s line on the opt-in SessionEnd hook (#170)."""
+    return _hook_line(claude_hooks.SESSION_END)
+
+
+def _notification_hook_line() -> tuple[str, bool | None, str]:
+    """`crr doctor`'s line on the opt-in Notification hook ("needs you")."""
+    return _hook_line(claude_hooks.NOTIFICATION)
+
+
+def _attention_hook_installed() -> bool | None:
+    """Is crr's Notification hook in the user's Claude Code settings, so
+    that a session CAN report it is waiting? Tri-state, for the sessions
+    payload's ``attention_hook_installed``: False is a confident "no" (no
+    entry of crr's, or that file sets ``disableAllHooks``), None is a
+    settings file crr could not read well enough to say. Read-only, never
+    raises. It does not prove the hook fires: a ``disableAllHooks`` in
+    another settings file, or a folder whose trust dialog is still open,
+    stops it and is not seen here.
+    """
+    try:
+        found = claude_settings.read(_claude_settings_path())
+        if found.state in (claude_settings.NO_DIR, claude_settings.MISSING):
+            return False
+        if found.state == claude_settings.UNUSABLE:
+            return None
+        if not claude_hooks.owned_commands(found.data, claude_hooks.NOTIFICATION):
+            return False
+        return found.data.get("disableAllHooks") is not True
+    except Exception:
+        return None
+
+
+def _attention_inputs(sd: Path, config: cfg.Config, *,
+                      hook_installed: bool | None) -> dict[str, Any]:
+    """The keyword arguments ``status.assemble_sessions`` takes for "needs
+    you": the records the hook wrote, each one's transcript time (None:
+    could not be read), this host's clock, and the two priors.
+
+    Read fresh on every build: a wait is a live property. Only sessions
+    with a record cost a transcript lookup.
+    """
+    records = attention.AttentionStore(sd).read_all()
+    mtimes: dict[str, float | None] = {}
+    if records:
+        source = transcript_source.RealTranscriptSource()
+        for sid in records:
+            try:
+                mtimes[sid] = source.probe(sid).mtime
+            except Exception:
+                mtimes[sid] = None
+    return {
+        "attention_records": records,
+        "attention_transcript_mtimes": mtimes,
+        "attention_now": time.time(),
+        "attention_clear_margin_seconds": config.get("attention_clear_margin_seconds"),
+        "attention_max_age_hours": config.get("attention_max_age_hours"),
+        "attention_hook_installed": hook_installed,
+    }
+
+
+def _sweep_attention(sd: Path, config: cfg.Config, entries: Sequence[Mapping[str, Any]],
+                     boot: ports.BootIdentity | None, probe: ports.ProcessProbe | None,
+                     live_tmux: set[str] | None) -> int:
+    """Delete the "needs you" records that have stopped counting, and the
+    throttle files that can no longer hold a notification back. Returns how
+    many records went.
+
+    The rule is ``attention.verdict``, the one the cards use, and only a
+    certain verdict deletes (``attention.stale``): answered, too old, or a
+    session crr knows is not running. ``boot``/``probe`` None means the
+    caller did not ask which sessions run, so that is unknown for all of
+    them; a conversation crr does not track is unknown too.
+    """
+    now = time.time()
+    liveness = ({} if boot is None or probe is None
+                else status.attention_liveness(entries, boot, probe, live_tmux))
+    restarts = status.attention_restarts(entries)
+    source = transcript_source.RealTranscriptSource()
+
+    def stopped_counting(record: attention.Record) -> bool:
+        return attention.stale(attention.verdict(
+            record, now=now, live=liveness.get(record.session_id),
+            transcript_mtime=source.probe(record.session_id).mtime,
+            clear_margin_seconds=config.get("attention_clear_margin_seconds"),
+            max_age_hours=config.get("attention_max_age_hours"),
+            restarted_at=restarts.get(record.session_id)))
+
+    removed = attention.AttentionStore(sd).sweep(
+        stopped_counting, now=now,
+        junk_age_seconds=config.get("attention_max_age_hours") * 3600)
+    notify.SentStore(sd).prune(
+        now, older_than_seconds=config.get("notify_min_interval_seconds"))
+    return removed
+
+
+def _notify_line() -> tuple[str, bool | None, str]:
+    """`crr doctor`'s line on phone notifications: the ``(label, ok,
+    detail)`` ``_check`` takes. Read-only. Names the host and nothing else
+    of the address; never the token.
+
+    Off is ``ok``: notifications are optional. ``False`` is "on, and nothing
+    would be sent" (the hook that sends them is not installed).
+    """
+    label = "phone notifications"
+    target, degraded = notify.NotifyStore(state_dir.state_dir()).read()
+    if target is None:
+        if degraded:
+            return label, None, (f"unknown — {notify.FILENAME} cannot be read, so nothing "
+                                 "is sent; run crr notify set URL again")
+        return label, True, "off (optional: crr notify set URL)"
+    what = (f"on, posts to {notify.host_of(target.url)} "
+            f"({'with a' if target.token else 'no'} token; "
+            f"{'folder name and message included' if target.include_details else 'a fixed line only'})")
+    hook = _attention_hook_installed()
+    if hook is False:
+        return label, False, (f"{what}, but the Notification hook is not installed (or "
+                              "hooks are disabled), so nothing will be sent; run crr hooks --install")
+    if hook is None:
+        return label, None, f"{what}; could not tell whether the Notification hook is installed"
+    return label, True, what
+
+
+_NOTIFY_FAILURES = {
+    "refused": "crr does not post to that address; set it again with crr notify set URL",
+    "timeout": "the server did not answer in time (notify_timeout_seconds)",
+    "unreachable": "no connection to the server",
+    "tls": "the server's certificate was not accepted",
+    "redirect": "the server answered with a redirect, which crr does not follow; "
+                "set the address it redirects to",
+    "http-401": "the server wants a token, or did not accept this one",
+    "http-403": "the server refused this token for that topic",
+    "http-404": "the server has nothing at that address",
+    "http-429": "the server is rate-limiting",
+}
+
+
+def _read_token() -> str:
+    """The token for ``crr notify set --token-stdin``: one line from stdin,
+    or a prompt that does not echo when stdin is a terminal."""
+    stdin = sys.stdin
+    if stdin is None:
+        raise notify.NotifyError("there is no stdin to read the token from")
+    if stdin.isatty():
+        import getpass
+        return getpass.getpass("token (not shown): ")
+    text = stdin.read(notify.TOKEN_MAX_CHARS * 4 + 2)
+    for ending in ("\r\n", "\n"):
+        if text.endswith(ending):
+            return text[:-len(ending)]
+    return text
+
+
+def _cmd_notify(args: argparse.Namespace) -> int:
+    """`crr notify`: where a "needs you" phone notification goes.
+
+    ``set URL`` turns notifications on: one HTTP POST per wait to that
+    ntfy-compatible topic URL, sent by the Notification hook (``crr hooks
+    --install``). ``status`` says on or off and names the host; ``test``
+    sends one now; ``off`` forgets the address and the token.
+
+    This command is the only way to set the address. It is stored in
+    ``notify.json`` in crr's state dir (mode 0600), not in config.toml, and
+    no dashboard endpoint can read or change it: a web route that sets an
+    outbound URL would let anyone who reaches the dashboard point this host
+    at an address of their choosing. The topic and the token are secrets
+    and are never printed.
+    """
+    action = getattr(args, "notify_action", None)
+    sd = state_dir.state_dir()
+    store = notify.NotifyStore(sd)
+
+    if action == "set":
+        try:
+            notify.check_url(args.url)
+            if args.click_url is not None:
+                notify.check_click_url(args.click_url)
+            token = notify.check_token(_read_token()) if args.token_stdin else None
+            target = notify.Settings(args.url, token, bool(args.include_details),
+                                     args.click_url)
+            store.write(target)
+        except notify.NotifyError as exc:
+            print(f"crr notify: {exc}; nothing was changed", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"crr notify: could not store the setting ({type(exc).__name__}); "
+                  "nothing was changed", file=sys.stderr)
+            return 1
+        host = notify.host_of(target.url)
+        print(f"notifications on: posting to {host} "
+              f"(token: {'set' if token else 'none'}; "
+              f"click URL: {'set' if target.click_url else 'none'})")
+        if target.include_details:
+            print("each one also carries the session's folder name and Claude Code's "
+                  f"message, and {host} will see them")
+        else:
+            print("each one is a fixed line that says a session is waiting, and nothing "
+                  "about the project (--include-details adds the folder name and the message)")
+        print(f"stored in {sd / notify.FILENAME}, readable only by you; crr does not "
+              "show the topic or the token again")
+        if _attention_hook_installed() is True:
+            print("try it: crr notify test")
+        else:
+            print("the Notification hook is what sends them, and it is not installed "
+                  "(or could not be checked): run crr hooks --install")
+        return 0
+
+    if action == "status":
+        target, degraded = store.read()
+        if target is None:
+            print(f"phone notifications: {notify.FILENAME} cannot be read, so nothing is "
+                  "sent; run crr notify set URL again" if degraded else
+                  "phone notifications: off (turn on with: crr notify set URL)")
+        else:
+            config = _load_config()
+            on = [kind for kind in attention.KINDS if config.get(f"notify_{kind}")]
+            off = [f"notify_{kind}" for kind in attention.KINDS if kind not in on]
+            print("phone notifications: on")
+            print(f"  posts to: {notify.host_of(target.url)}")
+            print(f"  token: {'set' if target.token else 'none'}")
+            print("  details: " + ("folder name and Claude Code's message included"
+                                   if target.include_details else "a fixed line only"))
+            print("  click URL: " + (notify.host_of(target.click_url) or "set"
+                                     if target.click_url else "none"))
+            print(f"  kinds: {', '.join(on) if on else 'none'}"
+                  + (f" (switched off in config: {', '.join(off)})" if off else ""))
+            print(f"  at most one per session and kind every "
+                  f"{config.get('notify_min_interval_seconds')}s (notify_min_interval_seconds)")
+        _check(*_notification_hook_line())
+        return 0
+
+    if action == "test":
+        target, degraded = store.read()
+        if target is None:
+            print(f"crr notify: {notify.FILENAME} cannot be read; run crr notify set URL again"
+                  if degraded else
+                  "crr notify: notifications are off; turn them on with: crr notify set URL",
+                  file=sys.stderr)
+            return 1
+        message = notify.test_message(target)
+        result = notify_http.UrllibNotifier().post(
+            target.url, message.body, message.headers,
+            timeout=_load_config().get("notify_timeout_seconds"))
+        host = notify.host_of(target.url)
+        if result.ok:
+            print(f"sent a test notification to {host}")
+            return 0
+        hint = _NOTIFY_FAILURES.get(result.kind, "")
+        print(f"crr notify: the test notification to {host} was not delivered "
+              f"({result.kind}{': ' + hint if hint else ''})", file=sys.stderr)
+        return 1
+
+    if action == "off":
+        try:
+            was_on = store.clear()
+        except OSError as exc:
+            print(f"crr notify: could not remove {sd / notify.FILENAME} "
+                  f"({type(exc).__name__})", file=sys.stderr)
+            return 1
+        print("notifications off; the address and the token were removed" if was_on
+              else "notifications were already off")
+        return 0
+
+    print("usage: crr notify {set URL [--token-stdin] [--include-details] "
+          "[--click-url URL] | status | test | off}", file=sys.stderr)
+    return 2
+
+
+def _hook_line(event: str) -> tuple[str, bool | None, str]:
+    """`crr doctor`'s line on one of crr's opt-in hooks: the ``(label, ok,
+    detail)`` ``_check`` takes. Read-only.
 
     Tri-state. Not installed is ``ok``: the hook is optional. ``False`` is an
     entry that is there but will not do its job as written. ``None`` is a
     settings file crr could not read well enough to say.
     """
-    label = "SessionEnd hook"
+    label = _HOOK_LABELS[event]
     found = claude_settings.read(_claude_settings_path())
     optional = "not installed (optional: crr hooks --install)"
     if found.state == claude_settings.NO_DIR:
@@ -5401,8 +5913,8 @@ def _session_end_hook_line() -> tuple[str, bool | None, str]:
         return label, None, f"unknown — {found.path}: {found.detail}"
     try:
         own = _resolve_service_bin(None)
-        wanted = claude_hooks.hook_command(own)
-        state = claude_hooks.status(found.data, own)
+        wanted = claude_hooks.hook_command(own, event)
+        state = claude_hooks.status(found.data, own, event)
     except ValueError as exc:            # ShapeError, or no absolute crr path
         return label, None, f"unknown — {found.path}: {exc}"
     if not state.installed:
@@ -5412,7 +5924,7 @@ def _session_end_hook_line() -> tuple[str, bool | None, str]:
         # Installed with --crr-bin, or before a deploy moved the default: a
         # well-formed entry that names another crr is still a working one.
         other = claude_hooks.command_bin(state.commands[0])
-        if other is not None and claude_hooks.status(found.data, other).current:
+        if other is not None and claude_hooks.status(found.data, other, event).current:
             runs = other
     if runs is None:
         return label, False, (
@@ -5431,19 +5943,24 @@ def _session_end_hook_line() -> tuple[str, bool | None, str]:
 
 
 def _cmd_hooks(args: argparse.Namespace) -> int:
-    """`crr hooks`: crr's one entry in the USER's Claude Code settings (#170).
+    """`crr hooks`: crr's entries in the USER's Claude Code settings (#170).
 
-    Bare, it reports whether the SessionEnd hook is installed and prints the
-    entry ``--install`` would add; it changes nothing. ``--install`` and
-    ``--uninstall`` are the only two places crr writes
-    ``~/.claude/settings.json``, and nothing else in crr installs the hook.
+    There are two, one per event in ``claude_hooks.EVENTS``: SessionEnd (a
+    deliberate end is not revived) and Notification (a session that is
+    waiting on you says so). Bare, it reports on each and prints the entries
+    ``--install`` would add; it changes nothing. ``--install`` adds whichever
+    is missing or out of date, ``--uninstall`` removes both; those are the
+    only two places crr writes ``~/.claude/settings.json``, and nothing else
+    in crr installs a hook. crr never installs a PermissionRequest hook.
 
     The file is the user's. It is rewritten only when it is strict JSON
     holding one object with ``hooks`` laid out as Claude Code documents;
     every other key and every other hook is carried over; a backup of the
-    file as it was is kept beside it the first time; and the entry is
+    file as it was is kept beside it the first time; and the entries are
     printed before anything is written (``crr.core.claude_hooks`` decides
-    the change, ``crr.adapters.claude_settings`` does the I/O).
+    the change, ``crr.adapters.claude_settings`` does the I/O). Both events
+    are decided first and written once: a file crr cannot follow at either
+    place is refused whole.
     """
     if args.install and args.uninstall:
         print("crr hooks: --install and --uninstall are mutually exclusive", file=sys.stderr)
@@ -5461,17 +5978,23 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
             return 0
         if found.state == claude_settings.UNUSABLE:
             return refuse(found.detail)
+        new, removed, going = found.data, 0, []
         try:
-            theirs = claude_hooks.owned_commands(found.data)
-            new, removed = claude_hooks.uninstall(found.data)
+            for event in claude_hooks.EVENTS:
+                theirs = claude_hooks.owned_commands(new, event)
+                new, count = claude_hooks.uninstall(new, event)
+                removed += count
+                if count:
+                    going.append((event, theirs))
         except claude_hooks.ShapeError as exc:
             return refuse(str(exc))
         if not removed:
             print(f"crr hooks: no crr hook in {path}; nothing to remove, nothing changed")
             return 0
-        print(f"crr hooks: removing from {path}, under \"hooks\" -> \"{claude_hooks.EVENT}\":")
-        for command in theirs:
-            print(f"  {command}")
+        for event, theirs in going:
+            print(f"crr hooks: removing from {path}, under \"hooks\" -> \"{event}\":")
+            for command in theirs:
+                print(f"  {command}")
         try:
             backup = claude_settings.write(found, new)
         except claude_settings.SettingsError as exc:
@@ -5484,28 +6007,28 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
 
     try:
         crr_bin = _resolve_service_bin(args.crr_bin)
-        group = claude_hooks.hook_group(crr_bin)
+        entries = {event: json.dumps(claude_hooks.hook_group(crr_bin, event), indent=2)
+                   for event in claude_hooks.EVENTS}
     except ValueError:
-        crr_bin, group = None, None
-    entry = json.dumps(group, indent=2) if group is not None else ""
+        crr_bin, entries = None, None
 
     if not args.install:
-        _check(*_session_end_hook_line())
+        for event in claude_hooks.EVENTS:
+            _check(*_hook_line(event))
         print(f"  settings file: {path}")
-        if group is None:
+        if entries is None:
             print("  crr could not work out its own absolute path; "
                   "pass --crr-bin /absolute/path/to/crr to --install")
             return 0
-        print(f"`crr hooks --install` adds this under \"hooks\" -> \"{claude_hooks.EVENT}\" "
-              "(or replaces crr's own entry with it), and changes nothing else:")
-        print(entry)
-        print("It runs when a Claude Code session ends. crr then records an end that "
-              "Claude Code reports as prompt_input_exit (\"User exited while prompt "
-              "input was visible\") so the watchdog does not revive it; every other "
-              "end still revives.")
+        print("`crr hooks --install` adds these (or replaces crr's own entries with "
+              "them), and changes nothing else:")
+        for event in claude_hooks.EVENTS:
+            print(f"under \"hooks\" -> \"{event}\":")
+            print(entries[event])
+            print(_HOOK_DOES[event])
         return 0
 
-    if group is None:
+    if entries is None:
         print("crr hooks: could not work out crr's own absolute path; "
               "pass --crr-bin /absolute/path/to/crr", file=sys.stderr)
         return 2
@@ -5516,22 +6039,28 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
         return 1
     if found.state == claude_settings.UNUSABLE:
         return refuse(found.detail)
+    new, adding, disabled = found.data, [], False
     try:
-        before = claude_hooks.status(found.data, crr_bin)
-        new, changed = claude_hooks.install(found.data, crr_bin)
+        for event in claude_hooks.EVENTS:
+            before = claude_hooks.status(new, crr_bin, event)
+            disabled = disabled or before.disabled
+            new, changed = claude_hooks.install(new, crr_bin, event)
+            if changed:
+                adding.append((event, before))
     except claude_hooks.ShapeError as exc:
         return refuse(str(exc))
-    if not changed:
+    if not adding:
         print(f"crr hooks: already installed in {path}; nothing changed")
-        if before.disabled:
-            print("  note: that file sets disableAllHooks, so Claude Code will not run it")
+        if disabled:
+            print("  note: that file sets disableAllHooks, so Claude Code will not run them")
         return 0
     creating = found.state == claude_settings.MISSING
-    print(f"crr hooks: {'creating' if creating else 'adding to'} {path}, "
-          f"under \"hooks\" -> \"{claude_hooks.EVENT}\":")
-    print(entry)
-    for command in before.commands:
-        print(f"replacing crr's own earlier entry: {command}")
+    for event, before in adding:
+        print(f"crr hooks: {'creating' if creating else 'adding to'} {path}, "
+              f"under \"hooks\" -> \"{event}\":")
+        print(entries[event])
+        for command in before.commands:
+            print(f"replacing crr's own earlier entry: {command}")
     try:
         backup = claude_settings.write(found, new)
     except claude_settings.SettingsError as exc:
@@ -5540,8 +6069,8 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
     print(f"created {path}" if creating else
           "installed; everything else in the file is as it was")
     _say_backup(path, backup)
-    if before.disabled:
-        print("note: that file sets disableAllHooks, so Claude Code will not run it")
+    if disabled:
+        print("note: that file sets disableAllHooks, so Claude Code will not run them")
     print("Claude Code normally picks the change up in sessions that are already "
           f"running. To take it out again, {_HOOKS_REMOVE}")
     return 0
@@ -5853,21 +6382,314 @@ def _start_new_session(config: cfg.Config, sd: Path, cwd: str, *, boot,
     """
     store = JournalStore(sd)
     with mutation_lock(sd):
-        res = new_session.start(
-            store, tmux_spawner, boot, dir_browser.OsDirectoryBrowser(),
-            cwd=cwd, sid=str(uuid.uuid4()), now=_now(), shell=host.login_shell(),
-            remote_control=config.get("remote_control"),
-            prompt=prompt,
-            prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
-            max_live=config.get("new_session_max_live"),
-            crr_bin=_resolve_service_bin(None), trust=_folder_trust(),
-        )
-    settle = config.get("new_session_settle_seconds")
-    if res.ok and settle > 0:
-        time.sleep(settle)
+        res = _new_session_start_locked(config, store, cwd, boot=boot,
+                                        tmux_spawner=tmux_spawner, prompt=prompt)
+    if _new_session_settle(config, res):
         with mutation_lock(sd):
             res = new_session.confirm_started(store, tmux_spawner, res)
     return res
+
+
+def _new_session_start_locked(config: cfg.Config, store: JournalStore, cwd: str, *,
+                              boot, tmux_spawner,
+                              prompt: str | None = None) -> new_session.StartResult:
+    """``new_session.start`` with this host's adapters and limits. The
+    caller holds ``mutation_lock``."""
+    return new_session.start(
+        store, tmux_spawner, boot, dir_browser.OsDirectoryBrowser(),
+        cwd=cwd, sid=str(uuid.uuid4()), now=_now(), shell=host.login_shell(),
+        remote_control=config.get("remote_control"),
+        prompt=prompt,
+        prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
+        max_live=config.get("new_session_max_live"),
+        crr_bin=_resolve_service_bin(None), trust=_folder_trust(),
+    )
+
+
+def _new_session_settle(config: cfg.Config, res: new_session.StartResult) -> bool:
+    """Wait out the settle time after a successful start. True when the
+    caller should now run ``new_session.confirm_started`` (under the lock).
+    Called with NO lock held."""
+    settle = config.get("new_session_settle_seconds")
+    if not res.ok or settle <= 0:
+        return False
+    time.sleep(settle)
+    return True
+
+
+def _saved_starts_listing(config: cfg.Config, sd: Path, *, login: bool) -> dict:
+    """The ``GET /api/saved-starts`` body (and ``crr starts list --json``).
+    ``login``: may this caller see prompt text?"""
+    return saved_starts.listing(
+        saved_starts.SavedStartStore(sd), dir_browser.OsDirectoryBrowser(),
+        login=login, now=_now(),
+        cap=config.get("saved_starts_max"),
+        name_max_chars=config.get("saved_start_name_max_chars"),
+        prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
+        late_grace_minutes=config.get("saved_start_late_grace_minutes"))
+
+
+def _saved_start_action(config: cfg.Config, sd: Path, op: str, fields: Mapping[str, Any],
+                        *, login: bool, boot, tmux_spawner) -> saved_starts.Result:
+    """One saved-start op: the one implementation behind ``POST
+    /api/saved-starts`` and ``crr starts``.
+
+    ``login`` is "a logged-in dashboard request, or the owner at the host's
+    command line"; the core functions refuse a prompt or a schedule without
+    it. Every write is under ``mutation_lock``: the watchdog, a separate
+    process, writes this store too. ``boot`` and ``tmux_spawner`` are used
+    by ``run`` alone.
+    """
+    store = saved_starts.SavedStartStore(sd)
+    browser = dir_browser.OsDirectoryBrowser()
+    if op == "run":
+        # Not under the lock: `_start_new_session` takes it itself, twice,
+        # with the settle wait between.
+        entry, refusal = saved_starts.runnable(store, fields["id"], login=login)
+        if entry is None:
+            return refusal
+        res = _start_new_session(config, sd, entry["cwd"], boot=boot,
+                                 tmux_spawner=tmux_spawner,
+                                 prompt=entry["prompt"] or None)
+        with mutation_lock(sd):
+            saved_starts.record_run(store, entry["id"], at=_now(), ok=res.ok,
+                                    message=res.message, scheduled=False)
+        return saved_starts.Result(res.ok, res.message, degraded=res.degraded,
+                                   id=entry["id"])
+    with mutation_lock(sd):
+        if op == "save":
+            return saved_starts.save(
+                store, browser, new_id=str(uuid.uuid4()), name=fields["name"],
+                cwd=fields["cwd"], prompt=fields.get("prompt") or None, now=_now(),
+                cap=config.get("saved_starts_max"),
+                name_max_chars=config.get("saved_start_name_max_chars"),
+                prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
+                login=login)
+        if op == "delete":
+            return saved_starts.delete(store, fields["id"])
+        if op == "schedule":
+            return saved_starts.schedule(
+                store, browser, fields["id"], run_at=fields["run_at"], now=_now(),
+                login=login,
+                prompt_max_bytes=config.get("new_session_prompt_max_bytes"))
+        if op == "unschedule":
+            return saved_starts.unschedule(store, fields["id"])
+    raise ValueError(f"unknown saved-start op: {op!r}")
+
+
+def _saved_starts_pass(config: cfg.Config, *, boot, tmux_spawner,
+                       blocked: str | None) -> None:
+    """The watchdog's scheduled-start step: run each saved start whose one
+    scheduled time has come, at most once each.
+
+    ``blocked`` is whatever is stopping this pass from reviving (no boot
+    identity, no tmux, an expired Claude login), in words, or None. A due
+    start waits on it, as it waits on `new_session = false`, an unknown
+    tmux state, the session limit and an uncheckable folder
+    (``saved_starts.hold_reason``), until ``saved_start_late_grace_minutes``
+    after its time; past that it is marked missed and never run.
+
+    The order that makes it at-most-once is ``saved_starts.claim_due``'s:
+    the entry loses its ``run_at`` and is marked "attempt made" on disk
+    before ``new_session.start`` is called, in the same lock hold, so
+    nothing that happens from there on (a refusal, a kill, a power cut)
+    leaves anything a later pass would start again.
+
+    A fault here must not fail the watchdog's unit, which exists to revive
+    sessions: it is reported on stderr and the pass goes on. (A fault after
+    the attempt was written down still cannot cause a second start.)
+    """
+    try:
+        _run_due_saved_starts(config, boot=boot, tmux_spawner=tmux_spawner,
+                              blocked=blocked)
+    except Exception as exc:
+        print(f"crr revive: scheduled starts: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+
+
+def _run_due_saved_starts(config: cfg.Config, *, boot, tmux_spawner,
+                          blocked: str | None) -> None:
+    sd = state_dir.state_dir()
+    store = saved_starts.SavedStartStore(sd)
+    if store.is_degraded():
+        print(f"crr revive: scheduled starts: {saved_starts.FILENAME} cannot be read, "
+              "so nothing in it will run (repair or delete it)", file=sys.stderr)
+        return
+    # The common pass: nothing is due. No lock, no tmux call, no write.
+    scheduled = {e["id"] for e in saved_starts.due(store.read(), now=_now())}
+    if not scheduled:
+        return
+    journal_store = JournalStore(sd)
+    browser = dir_browser.OsDirectoryBrowser()
+    claimed: set[str] = set()
+    while True:
+        res = None
+        with mutation_lock(sd):
+            facts: dict[str, Any] = {}
+
+            def not_now(entry: Mapping[str, Any]) -> str | None:
+                if not facts:
+                    # Asked only for a start that is due, and once per claim.
+                    usable = blocked is None and tmux_spawner is not None
+                    facts["live"] = tmux_spawner.list_sessions() if usable else None
+                    facts["entries"] = journal_store.scan().entries
+                return saved_starts.hold_reason(
+                    entry, enabled=config.get("new_session"), blocked=blocked,
+                    live=facts["live"], journal_entries=facts["entries"],
+                    max_live=config.get("new_session_max_live"), browser=browser)
+
+            claim = saved_starts.claim_due(
+                store, now=_now(),
+                grace_minutes=config.get("saved_start_late_grace_minutes"),
+                not_now=not_now)
+            if claim is not None and claim["id"] not in claimed:
+                claimed.add(claim["id"])
+                # From here the store no longer shows this start as scheduled.
+                res = _new_session_start_locked(
+                    config, journal_store, claim["cwd"], boot=boot,
+                    tmux_spawner=tmux_spawner, prompt=claim["prompt"] or None)
+                saved_starts.record_run(store, claim["id"], at=_now(), ok=res.ok,
+                                        message=res.message, scheduled=True)
+        if res is None:
+            break
+        if _new_session_settle(config, res):
+            with mutation_lock(sd):
+                confirmed = new_session.confirm_started(journal_store, tmux_spawner, res)
+                if confirmed.ok != res.ok:
+                    saved_starts.record_run(store, claim["id"], at=_now(),
+                                            ok=confirmed.ok, message=confirmed.message,
+                                            scheduled=True)
+                res = confirmed
+        # Says which start and how it went; never the prompt (the result
+        # message does not carry it).
+        print(f'crr revive: scheduled start "{claim["name"]}": {res.message}',
+              file=sys.stdout if res.ok else sys.stderr)
+    for entry in store.read():
+        run = entry["last_run"]
+        if entry["id"] in scheduled and entry["id"] not in claimed \
+                and entry["run_at"] is None and run is not None and run["missed"]:
+            print(f'crr revive: scheduled start "{entry["name"]}": {run["message"]}',
+                  file=sys.stderr)
+
+
+def _saved_starts_doctor(config: cfg.Config, sd: Path) -> tuple[bool | None, str] | None:
+    """doctor's `scheduled starts` line, or None when nothing is pending or
+    missed."""
+    return saved_starts.doctor_line(
+        saved_starts.SavedStartStore(sd), now=_now(),
+        grace_minutes=config.get("saved_start_late_grace_minutes"))
+
+
+def _local_and_utc(stamp: str) -> str:
+    """A stored UTC instant as this host's local time, with the UTC form
+    beside it: ``2027-01-03 05:30 FXT (2027-01-03T02:30:00+00:00)``."""
+    local = datetime.fromisoformat(stamp).astimezone()
+    return f"{local:%Y-%m-%d %H:%M} {local.tzname() or 'local'} ({stamp})"
+
+
+def _parse_at(text: str) -> str | None:
+    """``crr starts schedule --at``: a date AND a time, read as this host's
+    local time unless it carries its own UTC offset, as an ISO-8601 instant
+    with an offset. None when it is not one."""
+    text = text.strip()
+    if ":" not in text:      # a date alone would silently mean midnight
+        return None
+    try:
+        when = datetime.fromisoformat(text)
+        if when.tzinfo is None:
+            when = when.astimezone()     # naive = the system's local time zone
+        return when.isoformat()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _print_saved_starts(payload: Mapping[str, Any]) -> None:
+    if payload["degraded"]:
+        print(f"crr starts: {saved_starts.FILENAME} in crr's state directory cannot be "
+              "read; repair or delete it", file=sys.stderr)
+        return
+    if not payload["starts"]:
+        print("no saved starts (crr starts save NAME [DIR] [--prompt TEXT])")
+        return
+    for row in payload["starts"]:
+        print(f'{row["id"][:8]}  {row["name"]}')
+        gone = {False: "  (folder is missing)", None: "  (could not check the folder)",
+                True: ""}[row["exists"]]
+        print(f'    folder:    {row["cwd"]}{gone}')
+        size = len((row["prompt"] or "").encode("utf-8"))
+        print("    prompt:    " + (f"yes, {size} bytes" if row["has_prompt"] else "none"))
+        if row["run_at"] is not None:
+            print(f'    scheduled: {_local_and_utc(row["run_at"])}, once')
+            if row["waiting"]:
+                print(f'    waiting:   {row["waiting"]}')
+        run = row["last_run"]
+        if run is not None:
+            word = ("missed" if run["missed"] else
+                    {True: "started", False: "failed", None: "unknown"}[run["ok"]])
+            how = "scheduled" if run["scheduled"] else "run by hand"
+            print(f'    last run:  {word}, {how}, {_local_and_utc(run["at"])}')
+            print(f'               {run["message"]}')
+
+
+def _cmd_starts(args: argparse.Namespace) -> int:
+    """``crr starts``: saved starts from the host's own command line. The
+    person at it owns the host, so prompts and schedules need no dashboard
+    login here (as ``crr new --prompt`` needs none)."""
+    config = _load_config()
+    sd = state_dir.state_dir()
+    action = getattr(args, "action", None) or "list"
+    if action == "list":
+        payload = _saved_starts_listing(config, sd, login=True)
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        _print_saved_starts(payload)
+        return 2 if payload["degraded"] else 0
+
+    boot = tmux_spawner = None
+    if action == "save":
+        # A relative DIR means "relative to where I am", as for `crr new`.
+        fields = {"name": args.name,
+                  "cwd": os.path.abspath(args.dir) if args.dir else os.getcwd(),
+                  "prompt": args.prompt or ""}
+    elif action == "schedule":
+        if not config.get("new_session"):
+            print("crr starts schedule: scheduled starts are off while new_session = "
+                  "false (the watchdog would not run it)", file=sys.stderr)
+            return 2
+        when = _parse_at(args.at)
+        if when is None:
+            print("crr starts schedule: --at takes a date and a time in this host's "
+                  'local time, like --at "2027-01-03 05:30"', file=sys.stderr)
+            return 2
+        fields = {"id": args.start, "run_at": when}
+    else:
+        fields = {"id": args.start}
+    if action == "run":
+        try:
+            boot = boot_identity.detect()
+        except NotImplementedError as exc:
+            print(f"crr starts run: {exc}", file=sys.stderr)
+            return 2
+        tmux_spawner = _real_tmux(config)
+        if not tmux_spawner.available():
+            print("crr starts run: tmux is required to start a session but was not found",
+                  file=sys.stderr)
+            return 2
+    res = _saved_start_action(config, sd, action, fields, login=True, boot=boot,
+                              tmux_spawner=tmux_spawner)
+    if not res.ok:
+        print(f"crr starts {action}: {res.message}", file=sys.stderr)
+        return 2
+    print(res.message)
+    if action == "schedule":
+        entry = saved_starts.find(saved_starts.SavedStartStore(sd).read(), res.id)
+        if entry is not None and entry["run_at"] is not None:
+            print(f'  that is {_local_and_utc(entry["run_at"])}. It runs once, when the '
+                  "watchdog next passes after that time; more than "
+                  f'{config.get("saved_start_late_grace_minutes")} minutes late and it '
+                  "is marked missed instead")
+    return 0
 
 
 def _cmd_new(args: argparse.Namespace) -> int:
@@ -5890,6 +6712,36 @@ def _cmd_new(args: argparse.Namespace) -> int:
                              tmux_spawner=tmux_spawner, prompt=args.prompt)
     print(res.message, file=sys.stdout if res.ok else sys.stderr)
     return 0 if res.ok else 2
+
+
+def _session_changes(config: cfg.Config, store: JournalStore, pid: int) -> dict:
+    """What git says changed in journal entry ``pid``'s folder: the one
+    implementation behind ``GET /api/changes`` and ``crr changes``."""
+    return changes_mod.read(
+        store, dir_browser.OsDirectoryBrowser(), git_changes.SubprocessGitReader(), pid,
+        timeout_seconds=config.get("session_changes_timeout_seconds"),
+        max_files=config.get("session_changes_max_files"),
+        max_diff_bytes=config.get("session_changes_max_diff_bytes"),
+        clock=time.monotonic,
+    )
+
+
+def _cmd_changes(args: argparse.Namespace) -> int:
+    """``crr changes PID``: the CLI twin of the dashboard's what-changed
+    view. Read-only. Exit 0 when git answered (changes or none), 2 when
+    there was nothing to read or crr could not tell, with the reason."""
+    if args.pid <= 0:
+        print("crr changes: pid must be a positive integer", file=sys.stderr)
+        return 2
+    payload = _session_changes(_load_config(), JournalStore(state_dir.state_dir()), args.pid)
+    ok = payload["state"] == changes_mod.OK
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif ok:
+        print(changes_mod.render_text(payload))
+    else:
+        print(f"crr changes: {changes_mod.render_text(payload)}", file=sys.stderr)
+    return 0 if ok else 2
 
 
 def make_web_handler(
@@ -5919,11 +6771,22 @@ def make_web_handler(
     mkdir_provider: Callable[[str, str], tuple[bool, str, str | None]] | None = None,
     pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
     clone_provider: Callable[[str, str, str | None], tuple[bool, str, str | None]] | None = None,
+    saved_starts_provider: Callable[[bool], dict] | None = None,
+    saved_start_action_provider: (
+        Callable[[str, Mapping[str, str], bool], tuple[bool, str, bool, bool]] | None
+    ) = None,
     pane_provider: Callable[[int], dict] | None = None,
     pane_input_provider: (
         Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
     ) = None,
+    pane_choice_provider: (
+        Callable[[int, str, str, str | None], tuple[bool, str]] | None
+    ) = None,
     chat_provider: Callable[[int, str | None, str | None], dict] | None = None,
+    changes_provider: Callable[[int], dict] | None = None,
+    upload_provider: (
+        Callable[[int, str, bytes], tuple[bool, str, str | None, str | None, int | None]] | None
+    ) = None,
     auth_enabled_fn: Callable[[], bool] | None = None,
     auth_check: Callable[[str], bool] | None = None,
     setup_mode_fn: Callable[[], bool] | None = None,
@@ -5946,6 +6809,12 @@ def make_web_handler(
     git_short: str = "",
     session_view_poll_seconds: int | None = None,
     session_view: bool | None = None,
+    session_view_requires_login: bool | None = None,
+    session_changes: bool | None = None,
+    session_upload: bool | None = None,
+    upload_max_bytes: int | None = None,
+    upload_idle_timeout_seconds: float | None = None,
+    request_body_max_bytes: int | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Build an http.server handler bound to the given dependencies.
 
@@ -5970,13 +6839,58 @@ def make_web_handler(
     way: ``_cmd_web``'s callable closes over one ``Config`` loaded at
     startup, so an edit there still needs a restart to take effect — only
     the disk-backed tunnel override is re-read every call.
+
+    Request bodies. Nothing is read from the socket on a Content-Length's
+    say-so alone. For every route but the upload, a body longer than
+    ``request_body_max_bytes`` (or a Content-Length that is not a number)
+    is refused unread (``web.body_refusal``). The upload's body is not read
+    here at all: ``web.handle_request`` asks for it through ``body_reader``
+    once the host, the login, the content type, the pid, the name and the
+    size have all passed, so a request that is going to be refused never
+    gets to send it.
     """
+    body_max = (cfg.DEFAULTS["request_body_max_bytes"] if request_body_max_bytes is None
+                else request_body_max_bytes)
+    upload_idle = (cfg.DEFAULTS["upload_idle_timeout_seconds"]
+                   if upload_idle_timeout_seconds is None else upload_idle_timeout_seconds)
 
     class _Handler(BaseHTTPRequestHandler):
+        def _send(self, resp: web.Response) -> None:
+            self.send_response(resp.status)
+            for key, value in resp.headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(resp.body)))
+            self.end_headers()
+            self.wfile.write(resp.body)
+
+        def _read_upload(self, length: int) -> bytes | None:
+            """The upload's body: ``length`` bytes, fewer if the connection
+            ended first, None if it stalled or broke. The time limit is an
+            IDLE limit (it applies to each wait for more bytes), so a slow
+            phone link is fine and a dead one does not hold a thread and a
+            buffer for good. After this the connection is not reused."""
+            self.close_connection = True
+            try:
+                self.connection.settimeout(upload_idle)
+                return self.rfile.read(length)
+            except (OSError, ValueError):     # socket.timeout is an OSError
+                return None
+
         def _dispatch(self, method: str) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
             path, _, query = self.path.partition("?")
+            body, body_reader = b"", None
+            if web.reads_own_body(method, path):
+                body_reader = self._read_upload
+            else:
+                refusal = web.body_refusal(self.headers, body_max)
+                if refusal is not None:
+                    # The body was not read, so this connection cannot carry
+                    # another request.
+                    self.close_connection = True
+                    self._send(refusal)
+                    return
+                length = web.content_length(self.headers) or 0
+                body = self.rfile.read(length) if length else b""
             auth_enabled = bool(auth_enabled_fn()) if auth_enabled_fn else False
             setup_mode = bool(setup_mode_fn()) if setup_mode_fn else False
             hosts = allowed_hosts() if callable(allowed_hosts) else allowed_hosts
@@ -6005,10 +6919,16 @@ def make_web_handler(
                 new_session_provider=new_session_provider,
                 pane_provider=pane_provider,
                 pane_input_provider=pane_input_provider,
+                pane_choice_provider=pane_choice_provider,
                 chat_provider=chat_provider,
+                changes_provider=changes_provider,
+                upload_provider=upload_provider,
+                body_reader=body_reader,
                 mkdir_provider=mkdir_provider,
                 pins_provider=pins_provider,
                 clone_provider=clone_provider,
+                saved_starts_provider=saved_starts_provider,
+                saved_start_action_provider=saved_start_action_provider,
                 auth_enabled=auth_enabled and auth_check is not None,
                 auth_check=auth_check,
                 # web.handle_request's gate checks auth_enabled first (elif
@@ -6037,13 +6957,16 @@ def make_web_handler(
                 git_short=git_short,
                 session_view_poll_seconds=session_view_poll_seconds,
                 session_view=session_view,
+                session_view_requires_login=session_view_requires_login,
+                session_changes=session_changes,
+                session_upload=session_upload,
+                upload_max_bytes=upload_max_bytes,
             )
-            self.send_response(resp.status)
-            for key, value in resp.headers.items():
-                self.send_header(key, value)
-            self.send_header("Content-Length", str(len(resp.body)))
-            self.end_headers()
-            self.wfile.write(resp.body)
+            if body_reader is not None:
+                # Whether or not the upload's body was read: never reuse
+                # a connection that may still have it in flight.
+                self.close_connection = True
+            self._send(resp)
 
         def do_GET(self) -> None:
             self._dispatch("GET")
@@ -6185,10 +7108,21 @@ def _cmd_gc(_args: argparse.Namespace) -> int:
     # been uninstalled.
     keep_days = config.get("session_end_keep_days")
     ends_removed = session_end.SessionEndStore(sd).prune(time.time(), keep_days)
+    # "Needs you" records. The watchdog sweeps these every pass; this is for
+    # a host where it is not running. Whether a session runs is not asked
+    # here (None: unknown), so only an answered or too-old record goes.
+    try:
+        waits_removed = _sweep_attention(sd, config, [], None, None, None)
+    except Exception as exc:
+        waits_removed = 0
+        print(f"crr gc: the needs-you sweep failed ({type(exc).__name__}: {exc})",
+              file=sys.stderr)
     for name, reason in scan.problems:
         print(f"crr gc: skipped unreadable archive file {name}: {reason}", file=sys.stderr)
     if ends_removed:
         print(f"gc: removed {ends_removed} recorded session end(s) older than {keep_days} days")
+    if waits_removed:
+        print(f"gc: removed {waits_removed} \"needs you\" record(s) that no longer count")
     print(f"gc: removed {len(stale_pids)} stale shell entr{'y' if len(stale_pids) == 1 else 'ies'} "
           "(no conversation, from an earlier boot)")
     print(f"gc: removed {len(removed_sid8s)} archive record(s) older than {retention} days, "
@@ -6725,6 +7659,23 @@ def _cmd_web(args: argparse.Namespace) -> int:
         _reauth_url = None
         _reauth_last_activity = None
 
+    # Whether the Notification hook is installed: one small read of the
+    # user's Claude Code settings, kept for `attention_hook_check_seconds`
+    # so the page's poll does not re-read and re-parse that file every
+    # couple of seconds. The waits themselves are read fresh on every poll.
+    _hook_fact: list = [None, None]          # [monotonic time read, value]
+    _hook_fact_lock = threading.Lock()
+
+    def _hook_installed_cached() -> bool | None:
+        ttl = config.get("attention_hook_check_seconds")
+        with _hook_fact_lock:
+            read_at, value = _hook_fact
+            now_m = time.monotonic()
+            if read_at is None or now_m - read_at >= ttl:
+                value = _attention_hook_installed()
+                _hook_fact[:] = [now_m, value]
+            return value
+
     def provider() -> dict:
         nonlocal _prev_auth_state, _reauth_url, _reauth_timed_out
         now = _now()
@@ -6818,6 +7769,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
             auth_source=auth_source_value,
             auth_reauth_state=reauth_state_value,
             keep_awake=_keep_awake_view(sd, config, entries, _owners),
+            **_attention_inputs(sd, config, hook_installed=_hook_installed_cached()),
         )
         contracts.validate_sessions_payload(payload)
         return payload
@@ -7106,11 +8058,29 @@ def _cmd_web(args: argparse.Namespace) -> int:
                 res = pins.unpin(pin_store, path)
         return res.ok, res.message, False
 
+    # Saved starts (crr.core.saved_starts). `authenticated` is
+    # web.handle_request's fact about THIS request; it is believed only
+    # while the store also says the login is enabled with a passphrase, so
+    # no path into these closures can store a prompt, arm a schedule or read
+    # a prompt back while there is none.
+    def saved_starts_provider(authenticated: bool) -> dict:
+        login = bool(authenticated) and _login_enabled_with_passphrase(auth_store)
+        return _saved_starts_listing(config, sd, login=login)
+
+    def saved_start_action_provider(op: str, fields: Mapping[str, str],
+                                    authenticated: bool) -> tuple[bool, str, bool, bool]:
+        # Takes mutation_lock itself (`run` twice, around the settle wait):
+        # do NOT wrap it. Nothing here logs the fields.
+        login = bool(authenticated) and _login_enabled_with_passphrase(auth_store)
+        res = _saved_start_action(config, sd, op, fields, login=login, boot=boot,
+                                  tmux_spawner=tmux_spawner)
+        return res.ok, res.message, res.degraded, res.needs_login
+
     # `new_session = false` removes EVERY picker endpoint: with no provider
     # the listing is a 404 and each POST a 503, so the dashboard can neither
     # read directory names, nor start anything new, nor create a folder, nor
-    # change the pins, nor clone. `new_session_clone = false` removes the
-    # clone endpoint alone.
+    # change the pins, nor clone, nor list, save or run a saved start.
+    # `new_session_clone = false` removes the clone endpoint alone.
     new_session_on = config.get("new_session")
 
     # --- Terminal and Chat views (crr.core.pane, crr.core.chat) -------------
@@ -7176,10 +8146,61 @@ def _cmd_web(args: argparse.Namespace) -> int:
             )
         return res.ok, res.message
 
+    def pane_choice_provider(pid: int, send: str, digest: str,
+                             sid: str | None) -> tuple[bool, str]:
+        # A prompt's numbered option, answered by its digit. Same gates as
+        # pane_input_provider and the same lock (one input at a time).
+        # pane.send_choice captures the pane again with the settings
+        # pane_provider reads it with, and types only if the prompt on
+        # screen is still the one the page showed.
+        with _pane_input_lock:
+            flags = _session_input_flags()
+            res = pane.send_choice(
+                store, tmux_spawner, pid, send=send, digest=digest, expect_sid=sid,
+                input_enabled=flags["input_enabled"], login_enabled=flags["login_enabled"],
+                scrollback_lines=config.get("session_pane_scrollback_lines"),
+                max_chars=config.get("session_pane_max_chars"),
+                log=_session_input_log, now=_now(),
+            )
+        return res.ok, res.message
+
+    def changes_provider(pid: int) -> dict:
+        # Read-only: a handful of `git` commands in the folder the journal
+        # records for `pid` (crr.core.changes owns every word of them). No
+        # lock: nothing crr stores is read-modified-written, and git is told
+        # not to take the repository's own index lock.
+        return _session_changes(config, store, pid)
+
+    def _session_upload_log(line: str) -> None:
+        # The service log, like session input: time, pid, sid8, the final
+        # file name and the size. Never the content.
+        print(f"crr web: {line}", file=sys.stderr, flush=True)
+
+    def upload_provider(pid: int, name: str, data: bytes):
+        # web.handle_request has already required an authenticated request
+        # on a dashboard whose login is enabled, the octet-stream content
+        # type and a body of the declared size within upload_max_bytes.
+        # upload.save checks the login store again (re-read now), the switch
+        # and the size, then takes the folder from the journal and cleans
+        # the name. No lock: the file is created exclusively, so two uploads
+        # of one name get two names.
+        res = upload_mod.save(
+            store, upload_saver.OsUploadSaver(), pid, name=name, data=data,
+            max_bytes=config.get("upload_max_bytes"),
+            upload_enabled=config.get("session_upload"),
+            login_enabled=_login_enabled_with_passphrase(auth_store),
+            log=_session_upload_log, now=_now(),
+        )
+        return res.ok, res.message, res.path, res.name, res.bytes
+
     # `session_view = false` removes the whole surface: with no provider the
     # reads are a 404 and the input a 503. Typing is not offered into a
-    # session the dashboard may not show.
+    # session the dashboard may not show, and neither is its folder: the
+    # what-changed view and uploads go with it. `session_changes = false`
+    # and `session_upload = false` remove those two alone (404).
     session_view_on = config.get("session_view")
+    session_changes_on = session_view_on and config.get("session_changes")
+    session_upload_on = session_view_on and config.get("session_upload")
 
     def recall_provider(query: str, sid: str | None) -> dict:
         # Lazy GET (never the poll path): print-only transcript search, the
@@ -7239,11 +8260,17 @@ def _cmd_web(args: argparse.Namespace) -> int:
         new_session_provider=new_session_provider if new_session_on else None,
         pane_provider=pane_provider if session_view_on else None,
         pane_input_provider=pane_input_provider if session_view_on else None,
+        pane_choice_provider=pane_choice_provider if session_view_on else None,
         chat_provider=chat_provider if session_view_on else None,
+        changes_provider=changes_provider if session_changes_on else None,
+        upload_provider=upload_provider if session_upload_on else None,
         mkdir_provider=mkdir_provider if new_session_on else None,
         pins_provider=pins_provider if new_session_on else None,
         clone_provider=(clone_provider
                         if new_session_on and config.get("new_session_clone") else None),
+        saved_starts_provider=saved_starts_provider if new_session_on else None,
+        saved_start_action_provider=(saved_start_action_provider
+                                     if new_session_on else None),
         # Fail-closed on a corrupt store (spec 2026-08-26 revision): the
         # gate must activate even though `login_enabled()` itself stays
         # False on corrupt (see dashboard_auth.DashboardAuthStore._read).
@@ -7279,6 +8306,14 @@ def _cmd_web(args: argparse.Namespace) -> int:
         git_short=_git_short(),
         session_view_poll_seconds=config.get("session_view_poll_seconds"),
         session_view=session_view_on,
+        session_view_requires_login=config.get("session_view_requires_login"),
+        # What the page is told is what is actually on offer: off when the
+        # whole surface is off.
+        session_changes=session_changes_on,
+        session_upload=session_upload_on,
+        upload_max_bytes=config.get("upload_max_bytes"),
+        upload_idle_timeout_seconds=config.get("upload_idle_timeout_seconds"),
+        request_body_max_bytes=config.get("request_body_max_bytes"),
     )
 
     # Snapshot the page template NOW ([lesson: template/code skew]) — a lazy

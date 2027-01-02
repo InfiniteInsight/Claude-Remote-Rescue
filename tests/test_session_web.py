@@ -36,6 +36,19 @@ def _logged_in(**kw):
     return dict(auth_enabled=True, auth_check=lambda cookie: cookie == "good", **kw)
 
 
+def _read(path, query="", **kw):
+    """A GET of a session read (/api/pane, /api/chat) by a browser signed
+    in to a dashboard whose login is enabled.
+
+    That is the only reader the default configuration serves: since
+    `session_view_requires_login` (default true), a dashboard without a
+    login answers these two routes 403. The tests that use this helper are
+    about what a PERMITTED read is handed and what is refused about its
+    parameters; who is permitted is tests/test_changes_upload_web.py.
+    """
+    return _handle(path=path, query=query, headers=_COOKIE, **_logged_in(**kw))
+
+
 # --------------------------------------------------------------------------
 # GET /api/pane
 # --------------------------------------------------------------------------
@@ -44,13 +57,14 @@ def _pane_payload(pid=4242):
     return {"contract": contracts.PANE_CONTRACT_VERSION, "pid": pid, "session_id": _SID,
             "tmux_session": f"crr-{_SID}", "state": "ok", "detail": "", "text": "> hi",
             "truncated": False, "cols": 80, "rows": 24, "input": "login-required",
-            "input_detail": "needs the login", "input_max_chars": 10000, "keys": ["Enter"]}
+            "input_detail": "needs the login", "input_max_chars": 10000, "keys": ["Enter"],
+            "choices": [], "choices_digest": ""}
 
 
 def test_pane_get_passes_the_pid_to_the_provider_and_returns_its_payload():
     seen = []
-    resp = _handle(path="/api/pane", query="pid=4242",
-                   pane_provider=lambda pid: seen.append(pid) or _pane_payload(pid))
+    resp = _read(path="/api/pane", query="pid=4242",
+                 pane_provider=lambda pid: seen.append(pid) or _pane_payload(pid))
     assert resp.status == 200
     assert resp.headers["Content-Type"] == "application/json"
     assert resp.headers["Cache-Control"] == "no-store"
@@ -70,8 +84,8 @@ def test_pane_get_is_404_when_the_surface_is_off():
 ])
 def test_pane_get_refuses_anything_but_a_positive_integer_pid(query):
     called = []
-    resp = _handle(path="/api/pane", query=query,
-                   pane_provider=lambda pid: called.append(pid) or _pane_payload())
+    resp = _read(path="/api/pane", query=query,
+                 pane_provider=lambda pid: called.append(pid) or _pane_payload())
     assert resp.status == 400
     assert called == []
 
@@ -80,9 +94,9 @@ def test_pane_get_ignores_every_parameter_but_the_pid():
     # Nothing a client sends can name a tmux session: the provider is only
     # ever handed an int.
     seen = []
-    resp = _handle(path="/api/pane",
-                   query="pid=7&tmux_session=main&name=crr-reauth&target=%3Dmain%3A",
-                   pane_provider=lambda *args: seen.append(args) or _pane_payload(7))
+    resp = _read(path="/api/pane",
+                 query="pid=7&tmux_session=main&name=crr-reauth&target=%3Dmain%3A",
+                 pane_provider=lambda *args: seen.append(args) or _pane_payload(7))
     assert resp.status == 200 and seen == [(7,)]
 
 
@@ -504,13 +518,13 @@ class ChatRecorder:
 
 def test_chat_get_passes_pid_and_cursor_to_the_provider():
     rec = ChatRecorder()
-    resp = _handle(path="/api/chat", query="pid=4242", chat_provider=rec)
+    resp = _read(path="/api/chat", query="pid=4242", chat_provider=rec)
     assert resp.status == 200 and resp.headers["Content-Type"] == "application/json"
     out = json.loads(resp.body)
     contracts.validate_chat_payload(out)
     assert out == _chat_payload()
-    _handle(path="/api/chat", query="pid=4242&after=12.0123456789abcdef", chat_provider=rec)
-    _handle(path="/api/chat", query="pid=4242&before=9.0123456789abcdef", chat_provider=rec)
+    _read(path="/api/chat", query="pid=4242&after=12.0123456789abcdef", chat_provider=rec)
+    _read(path="/api/chat", query="pid=4242&before=9.0123456789abcdef", chat_provider=rec)
     assert rec.calls == [(4242, None, None), (4242, "12.0123456789abcdef", None),
                          (4242, None, "9.0123456789abcdef")]
 
@@ -526,27 +540,27 @@ def test_chat_get_without_a_provider_is_404():
 ])
 def test_chat_get_rejects_a_pid_that_is_not_a_positive_integer(query):
     rec = ChatRecorder()
-    resp = _handle(path="/api/chat", query=query, chat_provider=rec)
+    resp = _read(path="/api/chat", query=query, chat_provider=rec)
     assert resp.status == 400 and rec.calls == []
 
 
 def test_chat_get_rejects_both_cursors_at_once():
     rec = ChatRecorder()
-    resp = _handle(path="/api/chat", query="pid=1&after=1.0123456789abcdef&before=2.0123456789abcdef",
-                   chat_provider=rec)
+    resp = _read(path="/api/chat", query="pid=1&after=1.0123456789abcdef&before=2.0123456789abcdef",
+                 chat_provider=rec)
     assert resp.status == 400 and rec.calls == []
 
 
 def test_chat_get_hands_an_odd_cursor_to_the_provider_to_reset_not_a_400():
     rec = ChatRecorder()
-    resp = _handle(path="/api/chat", query="pid=1&after=garbage%3Brm", chat_provider=rec)
+    resp = _read(path="/api/chat", query="pid=1&after=garbage%3Brm", chat_provider=rec)
     assert resp.status == 200 and rec.calls == [(1, "garbage;rm", None)]
 
 
 def test_chat_get_takes_no_session_or_path_from_the_request():
     rec = ChatRecorder()
-    _handle(path="/api/chat", chat_provider=rec,
-            query="pid=7&sid=" + _SID + "&path=/etc/passwd&session_id=x&tmux_session=main")
+    _read(path="/api/chat", chat_provider=rec,
+          query="pid=7&sid=" + _SID + "&path=/etc/passwd&session_id=x&tmux_session=main")
     assert rec.calls == [(7, None, None)]
 
 

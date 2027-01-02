@@ -1,6 +1,6 @@
 {
   "contract": 2,
-  "defaults_version": 41,
+  "defaults_version": 45,
   "keys": {
     "archive_retention_days": {
       "value": 14,
@@ -12,6 +12,54 @@
         "min": 1,
         "max": 36500,
         "zero_ok": true
+      }
+    },
+    "attention_clear_margin_seconds": {
+      "value": 2,
+      "default": 2,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": true
+      }
+    },
+    "attention_hook_check_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": true
+      }
+    },
+    "attention_log_max_bytes": {
+      "value": 65536,
+      "default": 65536,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1024,
+        "max": 9007199254740991,
+        "zero_ok": true
+      }
+    },
+    "attention_max_age_hours": {
+      "value": 24,
+      "default": 24,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 876000,
+        "zero_ok": false
       }
     },
     "boot_headless_window_seconds": {
@@ -619,6 +667,54 @@
         "zero_ok": false
       }
     },
+    "notify_idle": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "live",
+      "range": null
+    },
+    "notify_min_interval_seconds": {
+      "value": 60,
+      "default": 60,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 2147483,
+        "zero_ok": true
+      }
+    },
+    "notify_permission": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "live",
+      "range": null
+    },
+    "notify_question": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "live",
+      "range": null
+    },
+    "notify_timeout_seconds": {
+      "value": 5,
+      "default": 5,
+      "origin": "default",
+      "type": "int",
+      "apply": "live",
+      "range": {
+        "min": 1,
+        "max": 20,
+        "zero_ok": false
+      }
+    },
     "power_block": {
       "value": "off",
       "default": "off",
@@ -803,6 +899,18 @@
         "zero_ok": false
       }
     },
+    "request_body_max_bytes": {
+      "value": 1048576,
+      "default": 1048576,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 65536,
+        "max": 67108864,
+        "zero_ok": false
+      }
+    },
     "rescue_auto_open": {
       "value": true,
       "default": true,
@@ -820,6 +928,86 @@
       "range": {
         "min": 1,
         "max": 2147483,
+        "zero_ok": false
+      }
+    },
+    "saved_start_late_grace_minutes": {
+      "value": 60,
+      "default": 60,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 52560000,
+        "zero_ok": false
+      }
+    },
+    "saved_start_name_max_chars": {
+      "value": 80,
+      "default": 80,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "saved_starts_max": {
+      "value": 20,
+      "default": 20,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 2147483647,
+        "zero_ok": false
+      }
+    },
+    "session_changes": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
+    "session_changes_max_diff_bytes": {
+      "value": 262144,
+      "default": 262144,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1024,
+        "max": 8388608,
+        "zero_ok": false
+      }
+    },
+    "session_changes_max_files": {
+      "value": 200,
+      "default": 200,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 5000,
+        "zero_ok": false
+      }
+    },
+    "session_changes_timeout_seconds": {
+      "value": 10,
+      "default": 10,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 120,
         "zero_ok": false
       }
     },
@@ -939,6 +1127,14 @@
         "zero_ok": true
       }
     },
+    "session_upload": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
+    },
     "session_view": {
       "value": true,
       "default": true,
@@ -958,6 +1154,14 @@
         "max": 2147483,
         "zero_ok": false
       }
+    },
+    "session_view_requires_login": {
+      "value": true,
+      "default": true,
+      "origin": "default",
+      "type": "bool",
+      "apply": "restart-web",
+      "range": null
     },
     "tab_spawn_timeout_seconds": {
       "value": 30,
@@ -1082,6 +1286,30 @@
       "type": "str",
       "apply": "live",
       "range": null
+    },
+    "upload_idle_timeout_seconds": {
+      "value": 30,
+      "default": 30,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 3600,
+        "zero_ok": false
+      }
+    },
+    "upload_max_bytes": {
+      "value": 10485760,
+      "default": 10485760,
+      "origin": "default",
+      "type": "int",
+      "apply": "restart-web",
+      "range": {
+        "min": 1,
+        "max": 104857600,
+        "zero_ok": false
+      }
     },
     "version_check_seconds": {
       "value": 30,

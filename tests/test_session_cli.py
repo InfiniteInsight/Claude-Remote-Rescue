@@ -15,7 +15,7 @@ import pytest
 from crr import cli
 from crr.adapters import state_dir
 from crr.core import config as cfg
-from crr.core import contracts, dashboard_auth, web
+from crr.core import contracts, dashboard_auth, pane, web
 from crr.core.journal import JournalStore, new_entry
 from crr.core.ports import PaneSnapshot
 
@@ -128,10 +128,10 @@ class Web:
         self.cookie = None
 
     # -- state ------------------------------------------------------------
-    def journal(self, *, pid=_PID, tmux_session=_NAME, sid=_SID):
+    def journal(self, *, pid=_PID, tmux_session=_NAME, sid=_SID, cwd="/home/u/proj"):
         claude = {"session_id": sid, "sid_source": "injected", "started": _NOW,
                   "skip_permissions": False}
-        self.store.write(new_entry(pid=pid, cwd="/home/u/proj", host="tmux", shell="zsh",
+        self.store.write(new_entry(pid=pid, cwd=cwd, host="tmux", shell="zsh",
                                    boot_id="boot", now=_NOW, tmux_session=tmux_session,
                                    claude=claude))
 
@@ -142,22 +142,34 @@ class Web:
         self.cookie = headers["Set-Cookie"].split(";", 1)[0]
 
     # -- requests ---------------------------------------------------------
-    def request(self, method, path, *, query="", body=None, cookie=True, headers=None):
+    def request(self, method, path, *, query="", body=None, cookie=True, headers=None,
+                raw=None):
+        """``body`` is sent as JSON; ``raw`` is sent as bytes, as it is,
+        with whatever content type ``headers`` gives."""
         h = {"Host": "localhost"}
         if body is not None:
             h.update(_JSON)
+        if raw is not None:
+            h["Content-Length"] = str(len(raw))
         if cookie and self.cookie:
             h["Cookie"] = self.cookie
         if headers:
             h.update(headers)
         c = self.captured
         auth_enabled = bool(c["auth_enabled_fn"]())
+        payload = raw if raw is not None else (
+            json.dumps(body).encode() if body is not None else b"")
         return web.handle_request(
-            method, path, h, json.dumps(body).encode() if body is not None else b"",
+            method, path, h, payload,
             sessions_provider=c["provider"],
             pane_provider=c.get("pane_provider"),
             pane_input_provider=c.get("pane_input_provider"),
+            pane_choice_provider=c.get("pane_choice_provider"),
             chat_provider=c.get("chat_provider"),
+            changes_provider=c.get("changes_provider"),
+            upload_provider=c.get("upload_provider"),
+            session_view_requires_login=c.get("session_view_requires_login"),
+            upload_max_bytes=c.get("upload_max_bytes"),
             dashboard_auth_provider=c.get("dashboard_auth_provider"),
             login_provider=c.get("login_provider"),
             auth_enabled=auth_enabled and c.get("auth_check") is not None,
@@ -236,7 +248,7 @@ def test_login_is_not_active_when_the_flag_is_on_but_the_passphrase_is_not_there
 
 def test_pane_reads_the_journaled_sessions_pane(make_web):
     w = make_web()
-    w.auth.dismiss_bootstrap()              # an open dashboard, no login
+    w.enable_login()                        # reading needs the login
     w.journal()
     out = w.get_json("/api/pane", f"pid={_PID}")
     contracts.validate_pane_payload(out)
@@ -249,11 +261,63 @@ def test_pane_reads_the_journaled_sessions_pane(make_web):
 
 
 def test_pane_payload_says_login_required_on_a_dashboard_without_the_login(make_web):
-    w = make_web()
+    # Only reachable with `session_view_requires_login = false`: by default
+    # a dashboard without a login does not get to read the pane at all
+    # (next test).
+    w = make_web(overrides={"session_view_requires_login": False})
+    assert w.captured["session_view_requires_login"] is False
     w.auth.dismiss_bootstrap()
     w.journal()
     out = w.get_json("/api/pane", f"pid={_PID}")
     assert out["input"] == "login-required" and "Settings" in out["input_detail"]
+
+
+def _assert_read_needs_login(resp):
+    assert resp.status == 403, (resp.status, resp.body)
+    assert json.loads(resp.body) == {"error": "login-required",
+                                     "message": pane.VIEW_LOGIN_REQUIRED}
+
+
+def test_reading_is_refused_on_a_dashboard_without_the_login(make_web):
+    # The default (`session_view_requires_login = true`), with the setup
+    # prompt answered "continue without login": the dashboard is open, the
+    # session list shows, and a session's terminal, conversation and
+    # changes do not. Nothing is read to find that out.
+    w = make_web()
+    assert w.captured["session_view_requires_login"] is True
+    w.auth.dismiss_bootstrap()
+    w.journal()
+    _transcript(w, [_u("private")])
+    assert w.request("GET", "/api/sessions").status == 200
+    for path in ("/api/pane", "/api/chat", "/api/changes"):
+        resp = w.request("GET", path, query=f"pid={_PID}")
+        _assert_read_needs_login(resp)
+        assert b"private" not in resp.body
+    assert w.fake.read_calls == []
+
+
+def test_reading_is_refused_again_once_the_login_is_disabled(make_web):
+    # Re-read on every request: disabling the login closes the reads at
+    # once, and the cookie from the login that no longer exists opens
+    # nothing.
+    w = make_web()
+    w.enable_login()
+    w.journal()
+    assert w.get_json("/api/pane", f"pid={_PID}")["state"] == "ok"
+    w.auth.disable(_PASS)
+    for path in ("/api/pane", "/api/chat", "/api/changes"):
+        _assert_read_needs_login(w.request("GET", path, query=f"pid={_PID}"))
+    assert len(w.fake.read_calls) == 1
+
+
+def test_with_the_key_off_a_dashboard_without_the_login_reads_as_it_did(make_web):
+    w = make_web(overrides={"session_view_requires_login": False})
+    w.auth.dismiss_bootstrap()
+    w.journal()
+    _transcript(w, [_u("hello")])
+    assert w.get_json("/api/pane", f"pid={_PID}")["state"] == "ok"
+    assert [m["text"] for m in w.get_json("/api/chat", f"pid={_PID}")["messages"]] == ["hello"]
+    assert w.get_json("/api/changes", f"pid={_PID}")["state"] in ("gone", "unknown")
 
 
 def test_pane_payload_says_allowed_once_the_login_is_enabled(make_web):
@@ -291,7 +355,7 @@ def test_pane_is_blocked_while_the_auth_store_is_corrupt(make_web):
 
 def test_pane_never_reads_a_tmux_session_the_journal_does_not_name(make_web):
     w = make_web(fake=FakePaneTmux(live={"main", "crr-reauth", _NAME}))
-    w.auth.dismiss_bootstrap()
+    w.enable_login()                        # reading needs the login
     w.journal(tmux_session=None)
     out = w.get_json("/api/pane", f"pid={_PID}&tmux_session=main&name=crr-reauth")
     assert out["state"] == "not-in-tmux" and out["text"] == ""
@@ -302,7 +366,7 @@ def test_pane_never_reads_a_tmux_session_the_journal_does_not_name(make_web):
 
 def test_pane_reports_unknown_when_tmux_cannot_say(make_web):
     w = make_web(fake=FakePaneTmux(live=None))
-    w.auth.dismiss_bootstrap()
+    w.enable_login()                        # reading needs the login
     w.journal()
     out = w.get_json("/api/pane", f"pid={_PID}")
     assert out["state"] == "unknown" and w.fake.read_calls == []
@@ -392,8 +456,12 @@ def test_input_refused_after_the_setup_prompt_was_dismissed(make_web, capsys):
     assert "login" in _message(resp).lower()
     _refused(w, _post_input(w, {"pid": _PID, "key": "Enter"}), 403)
     assert "session-input" not in capsys.readouterr().err
-    # The pane read still works there, and says why typing does not.
-    assert w.get_json("/api/pane", f"pid={_PID}")["input"] == "login-required"
+    # Since `session_view_requires_login` (default true) the pane read is
+    # refused there as well, with the reason; it used to work and say why
+    # typing did not (that case is
+    # test_pane_payload_says_login_required_on_a_dashboard_without_the_login).
+    _assert_read_needs_login(w.request("GET", "/api/pane", query=f"pid={_PID}"))
+    assert w.fake.read_calls == []
 
 
 def test_input_refused_after_the_login_was_disabled(make_web):
@@ -594,7 +662,10 @@ def _chat(w, query=f"pid={_PID}", **kw):
 
 
 def test_chat_reads_the_journaled_sessions_conversation(make_web):
-    w = make_web()
+    # A dashboard without a login, allowed to read by
+    # `session_view_requires_login = false`: the last assertions are about
+    # exactly that reader (it may look, and is told it may not type).
+    w = make_web(overrides={"session_view_requires_login": False})
     w.auth.dismiss_bootstrap()
     w.journal()
     _transcript(w, [
@@ -637,7 +708,7 @@ def test_chat_cursor_returns_only_new_messages_and_survives_appends(make_web):
 def test_chat_pages_by_the_configured_cap_forward_and_back(make_web):
     w = make_web(overrides={"session_chat_page_messages": 2,
                             "session_chat_message_max_chars": 5})
-    w.auth.dismiss_bootstrap()
+    w.enable_login()                        # reading needs the login
     w.journal()
     _transcript(w, [_u(f"msg-{i}-tail") for i in range(5)])
     tail = _chat(w)
@@ -652,7 +723,7 @@ def test_chat_pages_by_the_configured_cap_forward_and_back(make_web):
 
 def test_chat_restarts_from_the_tail_when_the_transcript_was_replaced(make_web):
     w = make_web()
-    w.auth.dismiss_bootstrap()
+    w.enable_login()                        # reading needs the login
     w.journal()
     _transcript(w, [_u("old one"), _a("old two"), _u("old three")])
     cursor = _chat(w)["cursor"]
@@ -665,7 +736,7 @@ def test_chat_restarts_from_the_tail_when_the_transcript_was_replaced(make_web):
                                     "5.0000000000000000", "%00", "1" * 400])
 def test_chat_with_a_cursor_crr_did_not_write_restarts_from_the_tail(make_web, cursor):
     w = make_web()
-    w.auth.dismiss_bootstrap()
+    w.enable_login()                        # reading needs the login
     w.journal()
     _transcript(w, [_u("one"), _a("two")])
     out = _chat(w, f"pid={_PID}&after={cursor}")
@@ -674,7 +745,7 @@ def test_chat_with_a_cursor_crr_did_not_write_restarts_from_the_tail(make_web, c
 
 def test_chat_before_the_first_message_is_no_transcript_not_an_error(make_web):
     w = make_web()
-    w.auth.dismiss_bootstrap()
+    w.enable_login()                        # reading needs the login
     w.journal()
     _transcript(w, [_u("someone else")], sid="11111111-2222-4333-8444-555555555555")
     out = _chat(w)
@@ -683,7 +754,7 @@ def test_chat_before_the_first_message_is_no_transcript_not_an_error(make_web):
 
 def test_chat_is_unknown_when_the_projects_directory_cannot_be_seen(make_web):
     w = make_web()
-    w.auth.dismiss_bootstrap()
+    w.enable_login()                        # reading needs the login
     w.journal()
     out = _chat(w)
     assert out["state"] == "unknown" and out["reset"] is False
@@ -691,14 +762,14 @@ def test_chat_is_unknown_when_the_projects_directory_cannot_be_seen(make_web):
 
 def test_chat_of_an_untracked_pid_is_gone(make_web):
     w = make_web()
-    w.auth.dismiss_bootstrap()
+    w.enable_login()                        # reading needs the login
     out = _chat(w, "pid=999")
     assert out["state"] == "gone" and out["pane"] == "gone"
 
 
 def test_chat_reads_a_session_that_is_not_held_in_tmux(make_web):
     w = make_web()
-    w.auth.dismiss_bootstrap()
+    w.enable_login()                        # reading needs the login
     w.journal(tmux_session=None)
     _transcript(w, [_u("hello")])
     out = _chat(w)

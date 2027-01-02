@@ -100,7 +100,12 @@ allowlist above is what keeps strangers off it in the first place.
 - **JSON content-type required on POST** (`application/json`): this forces a
   CORS preflight for cross-origin callers, which neutralizes
   simple-request CSRF. There is **zero CORS** — no `Access-Control-*`
-  response headers are ever emitted.
+  response headers are ever emitted. The one route that takes a file
+  instead (`POST /api/upload`) requires `application/octet-stream`, which
+  forces the same preflight.
+- **Request bodies are bounded before they are read**: a body whose
+  `Content-Length` is over `request_body_max_bytes` (an upload: over
+  `upload_max_bytes`), or is not a number, is refused without reading it.
 - **Strict input validation**: pids and session ids are validated against
   regexes before use. Actions are dispatched by an allowlist of operation
   names, never by reflecting client input into a command.
@@ -303,8 +308,80 @@ trust from the folder it was cloned into.
 If you do not want this surface, set `new_session = false` in
 `config.toml` and restart the dashboard: `/api/dirs` then answers `404` and
 `/api/new-session`, `/api/mkdir`, `/api/pins` and `/api/clone` answer
-`503`. To keep New session and remove only cloning, set
+`503` (and saved starts go with them, see the next section). To keep New session and remove only cloning, set
 `new_session_clone = false`.
+
+## Saved starts: a stored prompt, and a start nobody is watching
+
+A saved start is a folder and an optional first prompt kept under a name
+(`crr starts`, `GET`/`POST /api/saved-starts`). Running one by hand adds
+nothing to the New session section above: it is the same start, under the
+same rules, checked again at the moment it runs. Two things are new.
+
+**A prompt is stored on the host.** Until now crr recorded a first prompt
+nowhere. A saved start's prompt is kept in `saved_starts.json` in crr's
+state directory, readable by the service user only (mode `0600`), until
+you delete the saved start. It is not written to the journal, to a log or
+to any message crr returns. `GET /api/saved-starts` returns the text only
+to a request that is logged in to the dashboard; any other request gets
+`has_prompt` and no text.
+
+**A scheduled start is an agent started with a prompt while nobody is
+there.** This is what limits it:
+
+- **Who can set one.** From the dashboard: only a logged-in request. Saving
+  a start with a prompt, running one that has a prompt, and scheduling any
+  start (prompt or not) are refused unless the dashboard login is enabled
+  with a passphrase and this request carries its session. The check is made
+  by the server at each request, not by the page. Switching the login off
+  later does not cancel what was already scheduled: unschedule it (that
+  needs no login) or set `new_session = false`. From the host:
+  `crr starts` needs no dashboard login, because anyone who can run it can
+  already run `claude` as that user.
+- **What it can run.** Only `claude`, in a folder and with a prompt that
+  both pass every New session rule when the start is saved, when it is
+  scheduled and again when it runs: an existing directory the service user
+  can enter; a prompt of at most `new_session_prompt_max_bytes` that does
+  not begin with `-` and has no control characters; the prompt handed to
+  `claude` as one argument, never through a shell. A saved start cannot
+  carry options, a command or a different program, and it cannot be edited:
+  to change it you delete it and save another. It does not answer Claude
+  Code's folder-trust prompt, so a scheduled start in an untrusted folder
+  waits at that prompt.
+- **How many and how often.** One time per saved start, no repetition; at
+  most `saved_starts_max` (20) saved starts; and each start counts toward
+  `new_session_max_live`, so scheduled starts cannot exceed the number of
+  sessions the picker itself may have running.
+- **At most once.** The watchdog clears the time and records "attempt made"
+  in the store before it starts anything, in one step under crr's lock. A
+  refusal, a crash or a power cut after that leaves nothing a later pass
+  would start again. The cost is the other direction: a crash in that
+  window means the start may not have happened, and crr says the outcome
+  is unknown instead of guessing.
+- **Never late.** A start found more than `saved_start_late_grace_minutes`
+  (60) after its time is marked missed and not run, so a machine that was
+  asleep does not start an agent hours after you meant it to.
+- **Not on "can't tell".** A due start waits while tmux is missing or does
+  not answer, while the Claude login on the host has expired, while the
+  session limit is reached, while its folder cannot be checked, and while
+  `new_session = false`. If that lasts past the grace, it is missed.
+  If `saved_starts.json` cannot be read, nothing in it runs and crr does
+  not overwrite it.
+
+What this does not limit: what the prompt tells Claude to do, and what
+Claude is permitted to do in that folder. Those are Claude Code's own
+permission settings for the folder, exactly as for a session you start
+yourself. A scheduled start also runs whether or not anyone is logged in
+to the dashboard at that moment; the login is checked when it is set.
+
+The names, folders and messages of saved starts are data and must reach a
+page through `textContent` only, like every other picker string.
+
+`new_session = false` turns saved starts off with the rest of New session:
+`GET /api/saved-starts` answers `404`, `POST /api/saved-starts` answers
+`503`, `crr starts schedule` is refused, and the watchdog starts nothing
+that was scheduled (`crr starts run` from the host's own shell still
+works, as `crr new` does).
 
 ## Terminal and Chat: what seeing and typing into a session adds
 
@@ -329,21 +406,32 @@ enough.
   and/or presses one key from a fixed list (Enter, Escape, Tab, Shift-Tab,
   the four arrows, Backspace, Ctrl-C).
 
-The two reads go through the Host allowlist and the dashboard login like
-every other route. That means on a dashboard you opened **without** a
-login, anyone who can reach it can read your sessions' terminals and
-conversations, which is more than the last-prompt line the cards already
-show. Set `session_view = false` if that is not what you want.
+**Reading requires the dashboard login (by default).** The two reads, and
+`GET /api/changes` below, go through the Host allowlist and the dashboard
+login like every other route, and then through one more check: unless
+`session_view_requires_login = false`, the request must have passed the
+cookie check of an **enabled** login. On a dashboard you opened with
+"Continue without login", or whose login you disabled again, they answer
+`403` with the reason and read nothing; the session list and the cards
+still show. The check is re-read on every request, so disabling the login
+closes the reads at once.
+
+With `session_view_requires_login = false` a dashboard without a login can
+read again: anyone who can reach it can then read your sessions'
+terminals, conversations and uncommitted changes, which is more than the
+last-prompt line the cards already show. That switch never opens typing or
+file upload. Set `session_view = false` to remove the surface altogether.
 
 **Typing requires the dashboard login.** `POST /api/pane-input` is refused
 unless a passphrase is set and the request carries that login's session
 cookie. "Continue without login" does not count, and neither does a
-dashboard whose setup choice has not been made: an open dashboard can
-look, and cannot type. The check is made twice, in the request handler
-(the request must have passed the cookie check) and again against the
-login store just before typing, and it is re-read on every request, so
-disabling the login turns typing off immediately. The passphrase, not the
-tailnet, is what stands between a device on your tailnet and a shell.
+dashboard whose setup choice has not been made: an open dashboard cannot
+type, whatever it is allowed to read. The check is made twice, in the
+request handler (the request must have passed the cookie check) and again
+against the login store just before typing, and it is re-read on every
+request, so disabling the login turns typing off immediately. The
+passphrase, not the tailnet, is what stands between a device on your
+tailnet and a shell.
 
 What else limits the typing endpoint:
 
@@ -389,9 +477,153 @@ allowed typing, and shows the server's reason otherwise; that is for
 clarity, not protection. The checks that protect a session are the
 server's, above, and they run on every request whatever the page shows.
 
+**Answering a numbered prompt.** `GET /api/pane` also reports the numbered
+options of a prompt at the bottom of the terminal, when there is one
+(`choices`), with a digest of the prompt they belong to. `POST
+/api/pane-input` accepts `{"choice": {"send": "<digit>", "digest": "..."}}`
+in place of text or a key, never beside them. It is the same endpoint with
+the same gates: the login, the pid-only target, the session-id check, the
+log line. It adds one check and removes none: crr captures the terminal
+again at the moment of the request, recomputes the options and the digest
+(which covers the lines above the options, so the same "Yes / No" under a
+different command is a different prompt), and types only if the digest is
+unchanged and the digit is one of the options now on screen. Otherwise
+nothing is typed and the answer is "the prompt changed; look again". What
+is typed is the single digit, with no Enter. crr does not know what an
+option means and does not choose one: a choice is a keystroke you sent,
+like any other. The options are found by reading screen text, so treat
+them as a convenience; a prompt crr does not recognise simply has no
+buttons, and the terminal view still works.
+
 To turn it off: `session_input = false` removes typing and keeps the two
 reads; `session_view = false` removes all three endpoints (the reads then
-answer `404` and the input `503`). Both apply on a dashboard restart.
+answer `404` and the input `503`), and with them the what-changed view and
+file upload below. Both apply on a dashboard restart.
+
+## What changed: running git in a folder you did not write
+
+`GET /api/changes?pid=N` and `crr changes N` run `git` in the folder a
+session works in and return the branch, the list of changed files and the
+diff of tracked files. It is a read, gated like the two reads above (the
+dashboard login, unless `session_view_requires_login = false`), and it
+returns file content: whatever is in an uncommitted change is in the
+answer. Untracked files are listed by name only and binary files are named,
+not shown. The answer is cut at `session_changes_max_files` and
+`session_changes_max_diff_bytes`, and says when it was.
+
+**The request cannot choose the folder.** It carries a pid and nothing
+else. The folder is the one crr's journal records for that pid; no
+parameter names a path, a revision or a git option.
+
+**The folder is not trusted.** A session's folder is often a repository
+someone else wrote, or one Claude has been editing, and git can be
+configured, per repository, to run programs. Opening this view must not
+run them. Every git command is an argv list (never a shell), with a
+scrubbed environment, a time limit (`session_changes_timeout_seconds`)
+after which its whole process group is killed, and these measures, each of
+which has a test that plants a command in a made-up repository, checks
+that plain git runs it, and checks that crr's git does not:
+
+| What a repository can set | What stops it |
+| --- | --- |
+| `core.fsmonitor` (a program run on every status) | `-c core.fsmonitor=false` |
+| `diff.external`, a diff driver's `command` | `diff --no-ext-diff` |
+| a diff driver's `textconv` | `diff --no-textconv` |
+| `filter.<name>.clean` / `smudge` / `process` with a `.gitattributes` line | every filter named in any configuration git reads is overridden to nothing for the command (`-c filter.<name>.clean=` and so on, `required=false`) |
+| `core.pager` | `--no-pager`, `core.pager=cat`, `GIT_PAGER=cat`, and no terminal |
+| hooks (`post-index-change` runs on a plain `git status`), `core.hooksPath` | `--no-optional-locks` so the index is never rewritten, and `core.hooksPath=/dev/null` |
+| a submodule's own configuration | `--ignore-submodules=all`; git never enters a submodule |
+| a partial clone's remote (`ext::` transport, `uploadpack`) fetched on demand by `git diff` | `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=` (none), `protocol.allow=never`; git never contacts a remote |
+| `core.worktree` pointing outside the folder | refused: the top level git names must own the same `.git` the folder resolves to |
+| `GIT_*` variables in the dashboard's environment | dropped; only the three that choose the global and system config files are kept |
+| credential and passphrase prompts | `GIT_TERMINAL_PROMPT=0`, no askpass, standard input closed |
+
+A filter name that cannot be overridden on the command line (one
+containing `=`) makes the view answer `unknown` rather than run git
+without the override. Anything git refuses (a repository owned by another
+user, a damaged index, a timeout) is the state `unknown` with git's own
+first error line, never a guess.
+
+What this costs: with every filter off, a file that a filter normally
+rewrites (Git LFS, line-ending or keyword filters) can be listed as
+modified when `git status` in a terminal says it is clean; changes inside
+submodules are not listed; and a file that `.gitattributes` forces to be
+text is shown as text. The table is what was measured on git 2.43 on
+Linux. A future git setting that runs a program in `status` or `diff`
+would need its own line; the tests' control half (plain git must run the
+plant) is there to show when git's behaviour moves.
+
+The repository's own git configuration is still **read** (git has to, to
+find the repository), so a setting that only changes what the diff looks
+like is honoured.
+
+To turn it off: `session_changes = false` (the endpoint answers `404`;
+`crr changes` still works in a terminal, where you are already the user).
+
+## Sending a file to a session: a write outside crr's own directory
+
+`POST /api/upload?pid=N&name=<name>` writes the request body to a file
+under `.crr-uploads/` in the session's folder. It is the second place
+(after typing) where reaching the dashboard is not enough, and the only
+place the dashboard writes a file of your choosing outside crr's state
+directory.
+
+- **It requires the dashboard login**, exactly as typing does: a
+  passphrase is set, and the request carries that login's cookie.
+  "Continue without login" is refused (`403`). The check is made in the
+  request handler and again against the login store just before writing.
+  `session_view_requires_login = false` does not change this.
+- **The request cannot choose the folder.** The folder is the one crr's
+  journal records for the pid. The file always goes into the directory
+  named `.crr-uploads` directly inside it.
+- **The name cannot leave that directory.** Only the last component of the
+  name is used (both `/` and `\` separate), after Unicode compatibility
+  normalisation, so look-alike dots and slashes are treated as what they
+  would become; every character outside `A-Z a-z 0-9 . _ -` becomes `_`;
+  leading dots are removed (no hidden files, no `.gitignore`); Windows
+  device names are prefixed; the name is capped at 100 characters and is
+  never empty. Independently of that, the file is created relative to an
+  open handle on `.crr-uploads` with a name that must be a single plain
+  component, so a mistake in the cleaning could not become a path.
+- **Nothing is followed and nothing is overwritten.** `.crr-uploads` is
+  opened without following a symlink and must be a real directory; if it
+  is a link or a file, the upload is refused. The file is created
+  exclusively with mode `0600` (a name that exists, even as a dangling
+  symlink, is not written through); on a clash the name gets a number
+  (`photo-1.jpg`). A file that cannot be written completely is removed.
+- **crr creates `.crr-uploads` as `0700`** with a `.gitignore` containing
+  `*`, so uploads do not show up in `git status` or get committed by
+  accident. A `.crr-uploads` that already exists is used as it is: crr
+  does not change its mode or add the `.gitignore`.
+- **Size.** An upload over `upload_max_bytes` (10 MiB by default) is
+  refused from its `Content-Length`, before any of the body is read; a
+  missing or malformed length is refused; a body that ends early or stalls
+  for `upload_idle_timeout_seconds` is dropped and nothing is written. The
+  file is held in memory while it arrives, which is why the limit has an
+  upper bound of 100 MiB.
+- **CSRF.** The body must be `application/octet-stream`. Like
+  `application/json` on the other POST routes, a page on another site
+  cannot send that content type without a preflight request, and crr
+  never answers one. Form and `text/plain` posts are refused (`415`).
+- **A log line per upload** in the dashboard's log: the time, the pid, the
+  first eight characters of the session id, the final file name and the
+  size. Never the content.
+- **Nothing is typed into the session.** The answer carries the path; you
+  decide whether and how to tell Claude about the file.
+
+What this does not protect against: someone who is signed in can put any
+bytes, under a name of the allowed shape, into `.crr-uploads` of any
+session's folder, up to the size limit per request. crr does not inspect
+the content, does not limit how many files accumulate there, and does not
+delete them. A file there does nothing until something opens it; whether
+Claude reads it is up to what the session is told.
+
+To turn it off: `session_upload = false` (the endpoint answers `404`).
+
+**Every other request body** is now refused unread when its
+`Content-Length` is over `request_body_max_bytes` (1 MiB; the dashboard's
+own requests are a few kilobytes) or is not a number. Before this the
+server read whatever length a request declared.
 
 ## The SessionEnd hook: one entry in a file that is yours (opt-in)
 
@@ -444,20 +676,120 @@ adopted back. The hook cannot start, resume or type into anything.
 
 To turn it off: `crr hooks --uninstall`.
 
+## The Notification hook and the phone notification (opt-in)
+
+`crr hooks --install` adds a second entry to the same file, by the same
+rules as the one above (printed first, only crr's own entry changed, atomic
+write, backup, refusal of anything it does not understand; both entries are
+decided before one write, and a file crr cannot follow at either place is
+refused whole). `--uninstall` removes both.
+
+What the entry is: a `Notification` command hook with no matcher,
+`"async": true` and a 30-second `timeout`, so Claude Code runs
+`<absolute path to crr> hook notification --installed-by=crr-hooks/1` when it
+raises a notification, without waiting for it.
+
+**crr never installs a `PermissionRequest` hook, and the Notification hook
+cannot decide anything.** `crr.core.claude_hooks` can build an entry for
+exactly two events and raises for any other. The command prints nothing on
+stdout and exits 0 on any input, which for a Notification hook means "no
+effect"; it has no way to allow, deny or answer a prompt.
+
+What the hook command does with its input: it reads one JSON object on
+stdin (at most 1 MiB), requires `hook_event_name` to be `Notification` and a
+session id that is a UUID, and, for a notification type that means the
+session is waiting, writes one small file, `attention/<session id>.json`
+(mode 0600), in crr's state directory. The session id is the file name, so
+nothing else in the input can choose a path. The message Claude Code sent is
+kept as one printable line of at most 300 characters: control characters,
+escape sequences and bidirectional overrides are dropped before it is
+stored, and the dashboard contract refuses anything else. Every other
+notification, and anything malformed, writes nothing but a line in
+`notification_hook.log` (capped at `attention_log_max_bytes`), which names
+the type, the kind and the session id and never the message or the folder.
+The hook takes no lock and starts no process. The watchdog deletes records
+that have stopped counting; the hook only ever writes one.
+
+What that adds to the boundary: a process running as you can forge a hook
+input, which can mark one of your sessions as waiting (with a short message
+of its choosing, shown as plain text) and, if you turned notifications on,
+send you one notification per session and kind per
+`notify_min_interval_seconds`. It cannot start, resume, answer or type into
+anything.
+
+**The one request crr sends off the machine on its own.** Only after you run
+`crr notify set URL` on the host, the hook command sends one HTTP `POST` to
+that URL for each recorded wait. Exactly what it carries:
+
+- the body: one fixed sentence for the kind of wait ("A Claude session is
+  waiting for a permission answer", "... for an answer to a question",
+  "... has finished and is waiting for you");
+- the headers `Title` (fixed), `Priority` and `Tags` (fixed per kind),
+  `Content-Type` and `User-Agent: crr`;
+- `Authorization: Bearer <token>` if you gave a token, and `Click: <url>` if
+  you gave a click URL.
+
+Nothing else: no folder, no session id, no host name, no conversation text.
+With `--include-details`, and only then, the body gains a second line with
+the base name of the session's folder and Claude Code's own one-line
+message (for example which tool it wants to use). That is a privacy
+decision you make per server: the operator of the server, and anyone who
+knows the topic on a public one, can read it.
+
+How the request is constrained:
+
+- **The destination is set only by `crr notify set`, on the host.** It is
+  stored in `notify.json` in the state directory (mode 0600), not in
+  `config.toml`, and no dashboard endpoint reads or writes it: a web route
+  that sets an outbound URL would let anyone who reaches the dashboard point
+  this machine at an address of their choosing (request forgery), with your
+  token attached. The token is read from stdin, never from the command
+  line.
+- **https only**, except `http://` to a loopback address (a server on this
+  machine). A URL with a user name or password, a query or a fragment is
+  refused. The address is checked when it is set, when it is read back, and
+  again by the code that opens the connection.
+- **Redirects are not followed.** A 3xx answer is a failure; the token is
+  never sent to a host you did not name.
+- **One attempt, bounded.** It gives up after `notify_timeout_seconds` for
+  the whole request, is never retried, and is held to one per session and
+  kind per `notify_min_interval_seconds` (the attempt is recorded before it
+  is made, so a dead server is not hammered). A failure is logged as one
+  word (`timeout`, `unreachable`, `tls`, `redirect`, `http-403`...) and the
+  session's card is unaffected.
+- **The topic and the token are never printed or logged.** `crr notify
+  status`, `crr doctor` and the hook's log name at most the host.
+- A loopback URL is never sent through a proxy. For any other host the
+  environment's proxy settings apply, as for any program; TLS certificates
+  are verified by Python's defaults.
+
+To turn it off: `crr notify off` (removes the address and the token), and
+`crr hooks --uninstall` for the hook itself.
+
 ## What crr does *not* do
 
 - It does not write any file outside its own state directory and the
-  service definitions you install, with one exception you have to ask for:
-  the `SessionEnd` hook entry above.
+  service definitions you install, with two exceptions you have to ask
+  for: the two hook entries above, and a file you upload to a session,
+  which goes into `.crr-uploads/` in that session's folder.
+- It does not install a `PermissionRequest` hook, and does not allow, deny
+  or answer a Claude Code prompt on its own. A prompt is answered only by a
+  key someone typed, at the terminal or through the logged-in dashboard.
 
 - It does not open any inbound port beyond the loopback dashboard.
 - It does not phone home, and has **zero runtime dependencies** (stdlib-only
   server, dependency-free shell shims) — the supply-chain surface is the
-  Python standard library.
-- It does not send your conversation content to any third party. It does
-  serve it to whoever can use your own dashboard: the last-prompt line on
-  each card, and (unless `session_view = false`) a session's conversation
-  and terminal text, as described above.
+  Python standard library. The only request it sends to another machine on
+  its own is the phone notification above, to the one URL you set, and only
+  after you set it.
+- It does not send your conversation content to any third party, with one
+  exception you have to ask for: `crr notify set --include-details` adds
+  the folder name and Claude Code's one-line notification message to each
+  notification. It does serve conversation content to whoever can use your
+  own dashboard: the last-prompt line on each card and the "needs you"
+  message, and (unless `session_view = false`) a session's conversation,
+  terminal text and uncommitted changes to whoever is signed in to it, as
+  described above.
 
 ## Reporting a vulnerability
 

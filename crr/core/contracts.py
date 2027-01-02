@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime, timedelta
 from typing import Any, Iterable, Mapping
 
 # --------------------------------------------------------------------------
@@ -108,7 +109,22 @@ JOURNAL_SCHEMA_VERSION = 5
 # null when there is no matched running process or no readable version
 # (tray design 2026-11-05, "Dashboard additions"). See
 # readable_claude_version.
-SESSIONS_CONTRACT_VERSION = 22
+# v23: reserved (held by parallel work; its ledger line replaces this one at merge)
+# v24 adds `attention` to the CARD and `attention_hook_installed` to the
+# PAYLOAD ("needs you"). `attention` is null, or `{"kind", "message",
+# "since"}`: the session is waiting on the person, as Claude Code's
+# Notification hook last reported it to `crr hook notification` and as far as
+# crr can tell still is (crr.core.attention.verdict). `kind` is one of
+# ATTENTION_KINDS, `message` the hook's own text cleaned to one bounded line
+# (may be ""), `since` the ISO time of the report. It is null on every card
+# where the hook is not installed, so the payload says which:
+# `attention_hook_installed` is true, false, or null when Claude Code's
+# settings could not be read. A v22 consumer reading null as "nothing is
+# waiting" would be wrong on a machine without the hook, which is why this
+# is a bump and not an optional key. `waiting_for` is untouched: it is
+# Claude Code's undocumented state file, read only for sessions with a
+# matched process.
+SESSIONS_CONTRACT_VERSION = 24
 # v2 adds the plain-English `summary` list (restored 2026-08-08, #38 — this
 #    entry was deleted rather than superseded when v3 landed)
 # v3 adds `params` — the generating caps/lookback/timeout
@@ -192,7 +208,14 @@ DIRS_CONTRACT_VERSION = 3
 # (`unknown`) apart from "confirmed ended" (`gone`), `truncated` says the
 # text was capped, and `input` says whether this dashboard may type at all,
 # so a page can explain a refusal before the user meets it.
-PANE_CONTRACT_VERSION = 1
+# v2 adds `choices` and `choices_digest`: the numbered options of a prompt
+# showing at the bottom of the pane (crr.core.pane.find_choices), each
+# `{"send": "<digit>", "label": "<the option's own text>"}`, and a digest of
+# the prompt they belong to. `POST /api/pane-input` takes a `choice` that
+# names one and repeats the digest, and types the digit only if the pane
+# still shows that same prompt. `choices` is [] and the digest "" when no
+# such block is on screen, when one is ambiguous, and in every state but ok.
+PANE_CONTRACT_VERSION = 2
 # The Chat view's conversation page (`GET /api/chat`).
 # v1: brand new, no prior shape. `state` keeps "no transcript" (confirmed)
 # apart from "could not read it" (`unknown`); `reset` says the cursor the
@@ -201,6 +224,44 @@ PANE_CONTRACT_VERSION = 1
 # when its text was cut. `pane` and `input` are the Terminal view's own
 # answers, carried here so the composer needs no second request.
 CHAT_CONTRACT_VERSION = 1
+# The saved starts list (`GET /api/saved-starts`; see crr.core.saved_starts).
+# v1: brand new, no prior shape. `{contract, starts, degraded, prompt, limits,
+# now}`. Each row of `starts` is `{id, name, cwd, exists, has_prompt, prompt,
+# run_at, waiting, last_run, created}`. Contracted because each of these is
+# an answer a consumer must not have to guess:
+#    `degraded`: the store exists but could not be read, so an empty `starts`
+#    is not "nothing saved";
+#    `exists`: tri-state, so a folder that has gone is shown as gone (and the
+#    row stays), and "could not tell" is not "gone";
+#    `prompt` (payload): whether THIS request may save or run a prompt and
+#    set a schedule (DIRS_PROMPT_STATES). When it is "login-required" every
+#    row's `prompt` is null and `has_prompt` is all that says one exists;
+#    `run_at`, `waiting`: the one-time scheduled instant in UTC, and why a
+#    due start has not run yet;
+#    `last_run`: `{at, ok, message, scheduled, missed}` with `ok` TRI-STATE:
+#    null is "crr began the start and never recorded how it ended", which is
+#    neither a success nor a failure;
+#    `now`: the host's clock, so a page on a phone with another clock or
+#    time zone compares `run_at` against the clock that will act on it.
+SAVED_STARTS_CONTRACT_VERSION = 1
+# The "what changed" view (`GET /api/changes`, `crr changes PID --json`).
+# v1: brand new, no prior shape. `state` keeps "git confirms this is not a
+# repository" (`not-a-repo`) and "the folder is gone" (`gone`) apart from
+# "could not tell" (`unknown`, which carries git's own reason in `detail`).
+# Each file says what the index holds against the last commit (`staged`) and
+# what the folder holds against the index (`unstaged`) as separate answers,
+# and the two diffs are separate strings for the same reason. Every cap has
+# its own flag (`files_truncated`, `unstaged_truncated`, `staged_truncated`):
+# a capped list is not the whole list.
+CHANGES_CONTRACT_VERSION = 1
+# What `POST /api/upload` returns.
+# v1: brand new, no prior shape: `{contract, ok, message, path, name,
+# bytes}`. `path` is the absolute path of the file this request created and
+# `name` its final name, which can differ from the name asked for (it is
+# cleaned, and numbered when that name was taken); both, and `bytes`, are
+# null exactly when `ok` is false, so a client can never hand a session the
+# path of a file that was not written.
+UPLOAD_RESULT_CONTRACT_VERSION = 1
 # The Settings modal's tunnel-provider row (spec 2026-09-08, tunnel slice 2).
 # Brand new: no prior unversioned shape to backfill.
 # v2 adds override_tunnel_name/override_hostname (UX rework 2026-09-09): the
@@ -283,6 +344,20 @@ DASHBOARD_AUTH_STORE_VERSION = 1
 # and says the store is unreadable) and is never overwritten. Brand new: no
 # prior unversioned shape.
 PINS_STORE_VERSION = 1
+# v1: saved_starts.json — the saved starts, `{"v", "starts": [entry]}` in
+# the order they were saved (see crr.core.saved_starts). An entry is
+# `{"id", "name", "cwd", "prompt", "run_at", "waiting", "last_run",
+# "created"}`: `prompt` is "" when there is none; `run_at` is the one-time
+# scheduled instant (an ISO-8601 UTC string) or null; `waiting` is why a due
+# start has not run yet, or null; `last_run` is null or `{"at", "ok",
+# "message", "scheduled", "missed"}` with `ok` tri-state (null: the attempt
+# was written down before the start and its outcome never was). It is read
+# back by the watchdog of whichever crr is installed then, and what it holds
+# decides whether a claude is started unattended, so unlike the older stores
+# an unstamped file is refused too (there is no legacy shape), and a file
+# this build does not understand is refused whole: nothing runs from it and
+# it is never overwritten. Brand new.
+SAVED_STARTS_STORE_VERSION = 1
 # v1: config_overrides.json (#161) — the crr-owned overlay of settings
 # changes, layered over the user's hand-owned config.toml (which crr never
 # writes). Brand new: no prior unversioned shape.
@@ -333,6 +408,28 @@ TRAY_HEARTBEAT_STORE_VERSION = 1
 # file this build does not understand is no claim of an end, and the
 # conversation revives. Brand new: no prior shape.
 SESSION_END_STORE_VERSION = 1
+# v1: attention/<session id>.json ("needs you") — a session waiting on the
+# person, as Claude Code's Notification hook reported it to `crr hook
+# notification`: `{"v", "session_id", "kind", "message", "at"}` (`kind` one
+# of ATTENTION_KINDS, `message` one cleaned line of at most
+# ATTENTION_MESSAGE_MAX characters, `at` epoch seconds on this host's
+# clock). One file per conversation, newest report wins, mode 0600 (the
+# message can quote a command). Read back by the dashboard and the watchdog
+# of whichever crr is installed then (crr.core.attention), so a file this
+# build does not understand claims no wait. Brand new: no prior shape.
+ATTENTION_STORE_VERSION = 1
+# v1: notify.json — where `crr notify set` said phone notifications go:
+# `{"v", "url", "token", "include_details", "click_url"}` (`token` and
+# `click_url` null when not given). Mode 0600: the topic in the URL and the
+# token are both secrets. Written by `crr notify` and by nothing else, never
+# served and never logged (crr.core.notify). A file this build does not
+# understand means no notification is sent, and says so. Brand new.
+NOTIFY_STORE_VERSION = 1
+# v1: notify_sent/<session id>.json — when a notification was last
+# attempted for a session, by kind: `{"v", "sent": {"<kind>": epoch
+# seconds}}`. Only what `notify_min_interval_seconds` needs; a file this
+# build does not understand holds nothing back. Brand new.
+NOTIFY_SENT_STORE_VERSION = 1
 
 
 def store_version_ok(raw: Any, current: int) -> bool:
@@ -500,6 +597,16 @@ def readable_claude_version(value: Any) -> str | None:
     return None
 
 
+# Why a session is waiting on the person (v24 `attention.kind`; the store's
+# `kind`). `permission`: a permission prompt is up. `question`: Claude Code
+# is asking something else (an elicitation, an agent that needs input).
+# `idle`: Claude finished and is waiting for the next prompt.
+ATTENTION_KINDS = ("permission", "idle", "question")
+ATTENTION_VIEW_KEYS = ("kind", "message", "since")
+ATTENTION_RECORD_KEYS = ("v", "session_id", "kind", "message", "at")
+# The longest `message` a record or a card carries, in characters.
+ATTENTION_MESSAGE_MAX = 300
+
 KEEP_AWAKE_STATES = ("holding", "not_holding", "unknown")
 KEEP_AWAKE_KEYS = ("state", "held", "missing", "reason")
 
@@ -577,12 +684,22 @@ SESSION_CARD_KEYS = (
     # reports, or None: nothing matched is running, or the file carried no
     # version crr can read. Never "" and never a guess.
     "claude_version",
+    # (v24) Waiting on the person: None, or {"kind", "message", "since"}
+    # (ATTENTION_VIEW_KEYS). Only ever set on a live or parked card. None
+    # means "nothing is waiting" only where the payload's
+    # `attention_hook_installed` is true.
+    "attention",
 )
 SESSIONS_PAYLOAD_KEYS = (
     "contract", "sessions",
     "auth_state", "auth_expires_in_seconds", "auth_reauth_url",
     "auth_source", "auth_reauth_state",
     "keep_awake",
+    # (v24) Is crr's Notification hook in Claude Code's settings (and hooks
+    # not switched off there)? True, False, or None when the settings could
+    # not be read. Tri-state on purpose: without the hook every card's
+    # `attention` is None, and that must not read as "nothing is waiting".
+    "attention_hook_installed",
 )
 
 DIAGNOSTICS_PAYLOAD_KEYS = (
@@ -837,6 +954,33 @@ def validate_session_card(card: Any) -> None:
         raise ContractError(
             f"session 'claude_version' must be a version string or null, got {version!r}"
         )
+    if card["attention"] is not None:
+        validate_attention_view(card["attention"])
+        if card["state"] not in ("live", "parked"):
+            raise ContractError(
+                f"session 'attention' on a {card['state']!r} card: only a running "
+                "session can be waiting on anyone"
+            )
+
+
+def _require_attention_message(value: Any, what: str) -> None:
+    _require_type(value, str, what)
+    if len(value) > ATTENTION_MESSAGE_MAX:
+        raise ContractError(f"{what} is longer than {ATTENTION_MESSAGE_MAX} characters")
+    if not value.isprintable():       # "" is printable; a newline or ESC is not
+        raise ContractError(f"{what} must be one line with no control characters")
+
+
+def validate_attention_view(view: Any) -> None:
+    """Raise ContractError unless ``view`` is a card's ``attention`` (v24)."""
+    what = "session 'attention'"
+    view = _require_mapping(view, what)
+    _require_exact_keys(view, ATTENTION_VIEW_KEYS, what)
+    _require_enum(view["kind"], ATTENTION_KINDS, f"{what} 'kind'")
+    _require_attention_message(view["message"], f"{what} 'message'")
+    _require_type(view["since"], str, f"{what} 'since'")
+    if not view["since"]:
+        raise ContractError(f"{what} 'since' is empty")
 
 
 def validate_sessions_payload(payload: Any) -> None:
@@ -878,6 +1022,9 @@ def validate_sessions_payload(payload: Any) -> None:
                 "the link's sign-in is not running"
             )
     validate_keep_awake(payload["keep_awake"])
+    installed = payload["attention_hook_installed"]
+    if installed is not None:
+        _require_type(installed, bool, "/api/sessions 'attention_hook_installed'")
 
 
 def validate_keep_awake(view: Any) -> None:
@@ -1019,7 +1166,20 @@ PANE_PAYLOAD_KEYS = (
     "contract", "pid", "session_id", "tmux_session", "state", "detail",
     "text", "truncated", "cols", "rows",
     "input", "input_detail", "input_max_chars", "keys",
+    "choices", "choices_digest",
 )
+PANE_CHOICE_KEYS = ("send", "label")
+# What a choice sends: its own number, one digit.
+PANE_CHOICE_SENDS = tuple("123456789")
+PANE_CHOICE_LABEL_MAX = 120
+_PANE_CHOICES_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def valid_choices_digest(value: Any) -> bool:
+    """True iff ``value`` is a digest ``crr.core.pane.find_choices`` makes."""
+    return isinstance(value, str) and bool(_PANE_CHOICES_DIGEST_RE.fullmatch(value))
+
+
 CHAT_PAYLOAD_KEYS = (
     "contract", "pid", "session_id", "state", "detail", "messages",
     "cursor", "earlier", "more", "reset",
@@ -1030,6 +1190,20 @@ CHAT_STATES = ("ok", "no-transcript", "gone", "unknown")
 CHAT_ROLES = ("user", "assistant", "tool")
 PANE_STATES = ("ok", "not-in-tmux", "gone", "unknown")
 PANE_INPUT_STATES = ("allowed", "login-required", "disabled")
+CHANGES_PAYLOAD_KEYS = (
+    "contract", "pid", "state", "detail", "folder", "root", "branch", "head",
+    "files", "files_truncated",
+    "unstaged_diff", "unstaged_truncated", "staged_diff", "staged_truncated",
+)
+CHANGES_FILE_KEYS = ("path", "orig_path", "staged", "unstaged")
+CHANGES_STATES = ("ok", "not-a-repo", "no-git", "gone", "unknown")
+# What happened to one file, on one side (index against the last commit, or
+# folder against the index). `untracked` only ever appears as `unstaged`.
+CHANGES_FILE_STATUSES = (
+    "modified", "added", "deleted", "renamed", "copied", "type-changed",
+    "conflicted", "untracked",
+)
+UPLOAD_RESULT_KEYS = ("contract", "ok", "message", "path", "name", "bytes")
 DIR_PIN_KEYS = ("path", "exists")
 DIRS_LIMIT_KEYS = ("prompt_max_bytes", "max_live", "live")
 # Whether `POST /api/new-session` would accept a first prompt right now.
@@ -1041,6 +1215,20 @@ DIRS_PROMPT_STATES = ("available", "login-required")
 # as above; "no-git": there is no `git` where the dashboard runs; "off":
 # `new_session_clone = false` (the endpoint answers 503).
 DIRS_CLONE_STATES = ("available", "login-required", "no-git", "off")
+
+# A saved start as it is STORED (SAVED_STARTS_STORE_VERSION) and the record
+# of its last run.
+SAVED_START_KEYS = ("id", "name", "cwd", "prompt", "run_at", "waiting", "last_run",
+                    "created")
+SAVED_START_RUN_KEYS = ("at", "ok", "message", "scheduled", "missed")
+# `GET /api/saved-starts` (SAVED_STARTS_CONTRACT_VERSION). A row is the stored
+# entry plus `exists` and `has_prompt`; its `prompt` is nullable where the
+# stored one is not.
+SAVED_STARTS_PAYLOAD_KEYS = ("contract", "starts", "degraded", "prompt", "limits", "now")
+SAVED_START_ROW_KEYS = ("id", "name", "cwd", "exists", "has_prompt", "prompt", "run_at",
+                        "waiting", "last_run", "created")
+SAVED_STARTS_LIMIT_KEYS = ("max", "name_max_chars", "prompt_max_bytes",
+                           "late_grace_minutes")
 TUNNEL_PAYLOAD_KEYS = (
     "contract", "provider", "origin", "override", "config_default",
     "cloudflare_tunnel_name", "cloudflare_hostname",
@@ -1473,6 +1661,30 @@ def validate_pane_payload(payload: Any) -> None:
     _require_type(payload["keys"], list, f"{what} 'keys'")
     for key in payload["keys"]:
         _require_type(key, str, f"{what} 'keys' item")
+    # (v2) A prompt's own numbered options.
+    choices = payload["choices"]
+    _require_type(choices, list, f"{what} 'choices'")
+    for n, choice in enumerate(choices, start=1):
+        choice = _require_mapping(choice, f"{what} 'choices' item")
+        _require_exact_keys(choice, PANE_CHOICE_KEYS, f"{what} 'choices' item")
+        # Numbered 1..N in order: the digit sent is the number shown.
+        if choice["send"] != str(n):
+            raise ContractError(
+                f"{what} 'choices' item {n} sends {choice['send']!r}, not its own number")
+        _require_type(choice["label"], str, f"{what} 'choices' item 'label'")
+        if not choice["label"] or len(choice["label"]) > PANE_CHOICE_LABEL_MAX:
+            raise ContractError(
+                f"{what} 'choices' item 'label' must be 1..{PANE_CHOICE_LABEL_MAX} characters")
+    if choices:
+        if payload["state"] != "ok":
+            raise ContractError(f"{what} offers choices in state {payload['state']!r}")
+        if not 2 <= len(choices) <= len(PANE_CHOICE_SENDS):
+            raise ContractError(
+                f"{what} 'choices' must be empty or 2..{len(PANE_CHOICE_SENDS)} options")
+        if not valid_choices_digest(payload["choices_digest"]):
+            raise ContractError(f"{what} 'choices_digest' must name the prompt the choices are from")
+    elif payload["choices_digest"] != "":
+        raise ContractError(f"{what} 'choices_digest' without choices")
 
 
 _CHAT_CURSOR_RE = re.compile(r"[0-9]{1,15}\.[0-9a-f]{16}")
@@ -1523,6 +1735,191 @@ def validate_chat_payload(payload: Any) -> None:
     _require_input_fields(payload, what)
 
 
+def validate_changes_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid /api/changes body."""
+    what = "/api/changes"
+    payload = _require_mapping(payload, f"{what} payload")
+    _require_exact_keys(payload, CHANGES_PAYLOAD_KEYS, f"{what} payload")
+    _require_contract(payload, CHANGES_CONTRACT_VERSION, what)
+    _require_pid(payload["pid"], f"{what} 'pid'")
+    _require_enum(payload["state"], CHANGES_STATES, f"{what} 'state'")
+    _require_type(payload["detail"], str, f"{what} 'detail'")
+    for key in ("folder", "root", "branch", "head"):
+        if payload[key] is not None:
+            _require_type(payload[key], str, f"{what} '{key}'")
+    _require_type(payload["files"], list, f"{what} 'files'")
+    for entry in payload["files"]:
+        entry = _require_mapping(entry, f"{what} file")
+        _require_exact_keys(entry, CHANGES_FILE_KEYS, f"{what} file")
+        _require_type(entry["path"], str, f"{what} file 'path'")
+        if not entry["path"]:
+            raise ContractError(f"{what} file 'path' must not be empty")
+        if entry["orig_path"] is not None:
+            _require_type(entry["orig_path"], str, f"{what} file 'orig_path'")
+        for side in ("staged", "unstaged"):
+            if entry[side] is not None:
+                _require_enum(entry[side], CHANGES_FILE_STATUSES, f"{what} file '{side}'")
+        if entry["staged"] is None and entry["unstaged"] is None:
+            raise ContractError(f"{what} file {entry['path']!r} names no change")
+        if entry["staged"] == "untracked":
+            raise ContractError(f"{what} file 'staged' cannot be 'untracked'")
+    for key in ("files_truncated", "unstaged_truncated", "staged_truncated"):
+        _require_type(payload[key], bool, f"{what} '{key}'")
+    for key in ("unstaged_diff", "staged_diff"):
+        _require_type(payload[key], str, f"{what} '{key}'")
+    if payload["state"] == "ok":
+        if payload["detail"]:
+            raise ContractError(f"{what} 'detail' must be empty when the state is ok")
+        for key in ("folder", "root"):
+            if payload[key] is None:
+                raise ContractError(f"{what} '{key}' must be set when the state is ok")
+    else:
+        # Only a repository git answered for has anything to show, and every
+        # other state says why.
+        if not payload["detail"]:
+            raise ContractError(f"{what} state {payload['state']!r} needs a 'detail'")
+        if payload["files"] or payload["unstaged_diff"] or payload["staged_diff"] \
+                or payload["files_truncated"] or payload["unstaged_truncated"] \
+                or payload["staged_truncated"]:
+            raise ContractError(f"{what} carries changes in state {payload['state']!r}")
+        for key in ("root", "branch", "head"):
+            if payload[key] is not None:
+                raise ContractError(f"{what} '{key}' must be null in state "
+                                    f"{payload['state']!r}")
+
+
+def validate_upload_result(payload: Any) -> None:
+    """The result of /api/upload. `ok` and the three facts about the file
+    cannot disagree: a success names the file it wrote, a refusal names
+    none."""
+    what = "upload result"
+    payload = _require_mapping(payload, what)
+    _require_exact_keys(payload, UPLOAD_RESULT_KEYS, what)
+    _require_contract(payload, UPLOAD_RESULT_CONTRACT_VERSION, what)
+    _require_type(payload["ok"], bool, f"{what} 'ok'")
+    _require_type(payload["message"], str, f"{what} 'message'")
+    if payload["ok"]:
+        _require_type(payload["path"], str, f"{what} 'path'")
+        _require_type(payload["name"], str, f"{what} 'name'")
+        if not payload["path"].startswith("/"):
+            raise ContractError(f"{what} 'path' must be an absolute path")
+        if not payload["name"] or "/" in payload["name"] \
+                or not payload["path"].endswith("/" + payload["name"]):
+            raise ContractError(f"{what} 'name' must be the last part of 'path'")
+        _require_pid(payload["bytes"], f"{what} 'bytes'")
+    else:
+        for key in ("path", "name", "bytes"):
+            if payload[key] is not None:
+                raise ContractError(f"{what} '{key}' must be null when 'ok' is false")
+
+
+# --------------------------------------------------------------------------
+# Saved starts (see SAVED_STARTS_STORE_VERSION, SAVED_STARTS_CONTRACT_VERSION).
+# --------------------------------------------------------------------------
+
+def utc_instant(value: Any) -> datetime | None:
+    """``value`` as an aware UTC datetime if it is an ISO-8601 string that
+    names an instant IN UTC (offset zero), else None. A string with no
+    offset names no instant, and one with another offset is not the stored
+    form."""
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if when.tzinfo is None or when.utcoffset() != timedelta(0):
+        return None
+    return when
+
+
+def _require_utc_instant(value: Any, what: str) -> None:
+    if utc_instant(value) is None:
+        raise ContractError(f"{what} must be an ISO-8601 instant in UTC, got {value!r}")
+
+
+def _validate_saved_start_run(run: Any, what: str) -> None:
+    run = _require_mapping(run, what)
+    _require_exact_keys(run, SAVED_START_RUN_KEYS, what)
+    _require_utc_instant(run["at"], f"{what} 'at'")
+    if run["ok"] is not None:
+        _require_type(run["ok"], bool, f"{what} 'ok'")
+    _require_type(run["message"], str, f"{what} 'message'")
+    _require_type(run["scheduled"], bool, f"{what} 'scheduled'")
+    _require_type(run["missed"], bool, f"{what} 'missed'")
+    # A missed start is a scheduled one that was not attempted: it cannot
+    # also be a success, an unknown, or a tap.
+    if run["missed"] and (run["ok"] is not False or not run["scheduled"]):
+        raise ContractError(f"{what} 'missed' needs 'ok' false and 'scheduled' true")
+
+
+def _validate_saved_start_fields(entry: Mapping[str, Any], what: str) -> None:
+    """The fields a stored entry and a listed row share."""
+    if not valid_session_id(entry["id"]):       # a crr-generated UUID
+        raise ContractError(f"{what} 'id' is not a UUID")
+    if not isinstance(entry["name"], str) or not entry["name"]:
+        raise ContractError(f"{what} 'name' must be a non-empty string")
+    if not isinstance(entry["cwd"], str) or not entry["cwd"].startswith("/"):
+        raise ContractError(f"{what} 'cwd' must be an absolute path")
+    if entry["run_at"] is not None:
+        _require_utc_instant(entry["run_at"], f"{what} 'run_at'")
+    if entry["waiting"] is not None:
+        _require_type(entry["waiting"], str, f"{what} 'waiting'")
+    if entry["last_run"] is not None:
+        _validate_saved_start_run(entry["last_run"], f"{what} 'last_run'")
+    _require_utc_instant(entry["created"], f"{what} 'created'")
+
+
+def validate_saved_start(entry: Any) -> None:
+    """Raise ContractError unless ``entry`` is a stored saved start this
+    build can read. The name and folder rules a NEW entry must pass are
+    ``crr.core.saved_starts``'s; this is the shape."""
+    entry = _require_mapping(entry, "saved start")
+    _require_exact_keys(entry, SAVED_START_KEYS, "saved start")
+    _validate_saved_start_fields(entry, "saved start")
+    _require_type(entry["prompt"], str, "saved start 'prompt'")
+
+
+def validate_saved_starts_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid /api/saved-starts
+    body."""
+    what = "/api/saved-starts"
+    payload = _require_mapping(payload, f"{what} payload")
+    _require_exact_keys(payload, SAVED_STARTS_PAYLOAD_KEYS, f"{what} payload")
+    _require_contract(payload, SAVED_STARTS_CONTRACT_VERSION, what)
+    _require_type(payload["degraded"], bool, f"{what} 'degraded'")
+    _require_enum(payload["prompt"], DIRS_PROMPT_STATES, f"{what} 'prompt'")
+    _require_utc_instant(payload["now"], f"{what} 'now'")
+    limits = _require_mapping(payload["limits"], f"{what} 'limits'")
+    _require_exact_keys(limits, SAVED_STARTS_LIMIT_KEYS, f"{what} 'limits'")
+    for key in SAVED_STARTS_LIMIT_KEYS:
+        value = limits[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ContractError(f"{what} 'limits.{key}' must be an int >= 1")
+    _require_type(payload["starts"], list, f"{what} 'starts'")
+    seen: set[str] = set()
+    for row in payload["starts"]:
+        row = _require_mapping(row, f"{what} row")
+        _require_exact_keys(row, SAVED_START_ROW_KEYS, f"{what} row")
+        _validate_saved_start_fields(row, f"{what} row")
+        if row["id"] in seen:
+            raise ContractError(f"{what} row 'id' {row['id']} is listed twice")
+        seen.add(row["id"])
+        if row["exists"] is not None:
+            _require_type(row["exists"], bool, f"{what} row 'exists'")
+        _require_type(row["has_prompt"], bool, f"{what} row 'has_prompt'")
+        # The text travels only with "available", and never disagrees with
+        # the flag: a consumer can trust either one.
+        if payload["prompt"] == "available":
+            _require_type(row["prompt"], str, f"{what} row 'prompt'")
+            if bool(row["prompt"]) != row["has_prompt"]:
+                raise ContractError(f"{what} row 'has_prompt' disagrees with 'prompt'")
+        elif row["prompt"] is not None:
+            raise ContractError(
+                f"{what} row 'prompt' must be null when the payload's 'prompt' is "
+                "'login-required'")
+
+
 # --------------------------------------------------------------------------
 # Holder hold flag (Windows side, see HOLDER_HOLD_STORE_VERSION).
 # --------------------------------------------------------------------------
@@ -1565,6 +1962,24 @@ def validate_session_end_record(record: Any) -> None:
     if isinstance(at, bool) or not isinstance(at, (int, float)) \
             or not math.isfinite(at) or at <= 0:
         raise ContractError("session end 'ended_at' must be a positive, finite number")
+
+
+def validate_attention_record(record: Any) -> None:
+    """Raise ContractError unless ``record`` is an attention record this
+    build can read (see ATTENTION_STORE_VERSION)."""
+    what = "attention record"
+    record = _require_mapping(record, what)
+    _require_exact_keys(record, ATTENTION_RECORD_KEYS, what)
+    if not exact_version(record["v"], ATTENTION_STORE_VERSION):
+        raise ContractError(
+            f"{what} 'v' must be {ATTENTION_STORE_VERSION}, got {record['v']!r}")
+    if not valid_session_id(record["session_id"]):
+        raise ContractError(f"{what} 'session_id' is not a session id")
+    _require_enum(record["kind"], ATTENTION_KINDS, f"{what} 'kind'")
+    _require_attention_message(record["message"], f"{what} 'message'")
+    _require_epoch(record["at"], f"{what} 'at'")
+    if record["at"] <= 0:
+        raise ContractError(f"{what} 'at' must be a positive time")
 
 
 # --------------------------------------------------------------------------

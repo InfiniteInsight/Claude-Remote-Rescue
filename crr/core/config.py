@@ -176,7 +176,33 @@ from crr.core import contracts
 # opt-in SessionEnd hook: how long crr keeps its record of a deliberate end,
 # and how large `crr hook session-end`'s own log may grow; see
 # crr.core.session_end)
-CONFIG_DEFAULTS_VERSION = 41
+# v42: reserved (held by parallel work; its ledger line replaces this one at merge)
+# v43: added attention_clear_margin_seconds / attention_max_age_hours /
+# attention_hook_check_seconds / attention_log_max_bytes ("needs you": when a
+# record written by the opt-in Notification hook stops counting, how long the
+# dashboard trusts one read of Claude Code's settings for "is the hook
+# installed", and the hook's log cap; see crr.core.attention) and
+# notify_timeout_seconds / notify_min_interval_seconds / notify_permission /
+# notify_question / notify_idle (the phone notification `crr notify set`
+# turns on: the request's time limit, the least time between two for one
+# session and kind, and which kinds send one; see crr.core.notify). Where
+# notifications go is NOT a setting: it is a private store only `crr notify`
+# writes.
+# v44: added session_view_requires_login (reading a session's terminal,
+# conversation or changes needs the dashboard login; it was needed only for
+# typing before), the "what changed" view: session_changes (on/off),
+# session_changes_timeout_seconds, session_changes_max_files and
+# session_changes_max_diff_bytes (see crr.core.changes), sending a file into
+# a session's folder: session_upload (on/off), upload_max_bytes and
+# upload_idle_timeout_seconds (see crr.core.upload), and
+# request_body_max_bytes (the most the dashboard reads as the body of any
+# other request; it read whatever Content-Length said before)
+# v45: added saved_starts_max / saved_start_name_max_chars /
+# saved_start_late_grace_minutes (saved starts: a folder and an optional first
+# prompt kept under a name, started with one tap or once at a set time by the
+# watchdog; how many may be saved, how long a name may be, and how late a
+# scheduled start may still run; see crr.core.saved_starts)
+CONFIG_DEFAULTS_VERSION = 45
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -247,6 +273,44 @@ DEFAULTS: dict[str, Any] = {
     # Claude Code gave, and what crr did with it) to session_end_hook.log in
     # the state dir, cut back to its newest half past this size. 0 = no log.
     "session_end_log_max_bytes": 65536,
+    # "Needs you" (crr.core.attention): the opt-in Notification hook records
+    # that a session is waiting on the person. A record stops counting once
+    # the session's transcript is written to later than the record plus this
+    # margin: the answer produced a new line. The margin absorbs a transcript
+    # write that lands in the same moment as the hook call (the two clocks
+    # are the same host's, so there is no skew to cover). 0 = any later
+    # write clears it.
+    "attention_clear_margin_seconds": 2,
+    # ...and once it is this old whatever the transcript says, so a record
+    # whose session crr lost track of cannot say "waiting" for ever. A day
+    # covers a prompt left overnight.
+    "attention_max_age_hours": 24,
+    # How long `crr web` trusts one read of Claude Code's settings file for
+    # "is the Notification hook installed" before reading it again. The
+    # answer changes only when someone runs `crr hooks`, and the sessions
+    # poll runs every few seconds. 0 = read it on every poll.
+    "attention_hook_check_seconds": 30,
+    # `crr hook notification` logs one line per call (the notification type,
+    # what crr did with it, whether a notification was sent) to
+    # notification_hook.log in the state dir, cut back to its newest half
+    # past this size. 0 = no log.
+    "attention_log_max_bytes": 65536,
+    # Phone notifications (crr.core.notify; off until `crr notify set`).
+    # The longest the one HTTP request may take before it is given up. The
+    # hook that makes it is stopped by Claude Code after
+    # claude_hooks.NOTIFICATION_TIMEOUT_SECONDS, so this must end sooner.
+    "notify_timeout_seconds": 5,
+    # The least time between two notifications for the SAME session and the
+    # SAME kind, counted from the last attempt whether or not it got through
+    # (a server that is down is not retried in a loop). Claude Code may
+    # report one wait more than once. 0 = never hold one back.
+    "notify_min_interval_seconds": 60,
+    # Which kinds of waiting send a notification. The card on the dashboard
+    # shows all three regardless. `idle` is "Claude finished and nothing was
+    # typed for about a minute", the most frequent of the three.
+    "notify_permission": True,
+    "notify_question": True,
+    "notify_idle": True,
     # tab spawn (macOS/desktop): which terminal a visible reopen uses.
     # "auto" = $TERM_PROGRAM then a sensible default; or force one — macOS:
     # "terminal"/"iterm"; Linux: "gnome-terminal"/"konsole"/"kitty"/"wezterm"
@@ -435,6 +499,59 @@ DEFAULTS: dict[str, Any] = {
     # Chat: a tool call is shown as its name and one line of what it was
     # asked to do, never its full input or its result. This caps that line.
     "session_chat_tool_summary_chars": 160,
+    # Reading a session (its terminal, its conversation, what changed in its
+    # folder) needs the dashboard login: a passphrase set, and a request
+    # that carries that login's session. true is the default because a
+    # conversation and a diff are the contents of your work, not a status
+    # line; before this key, only typing needed the login. false goes back
+    # to that: on a dashboard opened without a login, anyone who can reach
+    # it can read. Typing, a first prompt, cloning and uploading need the
+    # login whatever this says.
+    "session_view_requires_login": True,
+    # The "what changed" view (`GET /api/changes`, `crr changes PID`; see
+    # SECURITY.md): git's own answer about the folder a session runs in,
+    # read-only. false removes the endpoint (404); `session_view = false`
+    # removes it too.
+    "session_changes": True,
+    # The longest ONE read of the view may take, all its git commands
+    # together, before git is stopped and the view says it could not tell.
+    # A status of a very large repository on a cold disk takes seconds; a
+    # request that holds a phone's spinner longer than this is not worth
+    # waiting for.
+    "session_changes_timeout_seconds": 10,
+    # The most changed files one read lists; the payload says
+    # `files_truncated` when there were more. 200 is already more than a
+    # phone shows without a long scroll.
+    "session_changes_max_files": 200,
+    # The most bytes of diff one read returns, staged and unstaged
+    # together; each says `truncated` when it was cut. 256 KiB is several
+    # thousand changed lines, and a response a phone on a slow link still
+    # loads in a few seconds.
+    "session_changes_max_diff_bytes": 262144,
+    # Sending a file from the dashboard into a session's folder (`POST
+    # /api/upload`; see SECURITY.md): the file is written to
+    # `.crr-uploads/` inside the folder the session runs in, and nothing is
+    # typed. It needs the dashboard login whatever this says. false removes
+    # the endpoint (404); `session_view = false` removes it too.
+    "session_upload": True,
+    # The largest file one upload may be. Refused from the request's
+    # Content-Length, before any of it is read. 10 MiB holds a phone
+    # screenshot or photo and most PDFs; the file is held in memory while
+    # it is written, which is why this cannot be set without limit.
+    "upload_max_bytes": 10 * 1024 * 1024,
+    # How long an upload may send nothing before crr gives up on it and
+    # writes no file. A phone that loses its signal mid-upload never closes
+    # the connection; without this the request would wait for good.
+    "upload_idle_timeout_seconds": 30,
+    # The most bytes the dashboard reads as the body of any request other
+    # than an upload; a longer one is refused (413) from its Content-Length
+    # without being read. Every other request is a small JSON object: the
+    # largest the page sends is a message typed into a session
+    # (`session_input_max_chars`, 10000 characters, at most 12 bytes each
+    # once JSON-escaped, so about 120 KiB). 1 MiB leaves that an eightfold
+    # margin; raise it together with `session_input_max_chars` if you raise
+    # that a long way.
+    "request_body_max_bytes": 1024 * 1024,
     # The most UTF-8 bytes a first prompt may be (`POST /api/new-session`'s
     # `prompt`, `crr new --prompt`). Bytes, not characters: the prompt is one
     # word of a tmux command, and tmux refuses a command over 16 KiB
@@ -476,6 +593,26 @@ DEFAULTS: dict[str, Any] = {
     # a remote server chooses part of that text, so it is kept short.
     # 0 = show nothing from git.
     "new_session_clone_error_chars": 300,
+    # Saved starts (crr.core.saved_starts; `GET`/`POST /api/saved-starts`,
+    # `crr starts`): a folder and an optional first prompt kept under a name
+    # in saved_starts.json in the state dir. Off with `new_session = false`.
+    # How many may be saved. They are a short list of things you start
+    # often, shown as buttons on a phone, and each may hold a prompt of
+    # new_session_prompt_max_bytes, so this also bounds the file. Ones saved
+    # before the cap was lowered stay listed; only a new one is refused.
+    "saved_starts_max": 20,
+    # The longest name, in characters. It is a button label: 80 is more than
+    # fits on one line of a phone and short enough to read in a list.
+    "saved_start_name_max_chars": 80,
+    # A saved start can be given ONE time at which the watchdog starts it
+    # unattended. If the watchdog first sees it more than this many minutes
+    # after that time (the machine was off or asleep, or something stopped
+    # it: no tmux, an expired Claude login, the session limit), it is marked
+    # missed and NOT run: a prompt written for 05:30 is not wanted at noon,
+    # when you may be at the keyboard. An hour rides out a slow resume from
+    # sleep or a reauth; raise it if "late" is still useful to you. There is
+    # no 0: every pass is a few seconds late, so 0 would miss every start.
+    "saved_start_late_grace_minutes": 60,
     # Dropped-Remote-Control watchdog (spec 2026-08-09, Phases 1-3). Detects
     # a session whose mobile Remote Control link has gone down, by reading
     # Claude Code's OWN per-process `bridgeSessionId` state file — see
@@ -689,18 +826,39 @@ APPLY_RULES: dict[str, str] = {
     "session_chat_page_messages": "restart-web",
     "session_chat_message_max_chars": "restart-web",
     "session_chat_tool_summary_chars": "restart-web",
+    "session_view_requires_login": "restart-web",
+    "session_changes": "restart-web",
+    # Also read afresh by `crr changes`; the dashboard is the reader that
+    # needs the restart.
+    "session_changes_timeout_seconds": "restart-web",
+    "session_changes_max_files": "restart-web",
+    "session_changes_max_diff_bytes": "restart-web",
+    "session_upload": "restart-web",
+    "upload_max_bytes": "restart-web",
+    "upload_idle_timeout_seconds": "restart-web",
+    "request_body_max_bytes": "restart-web",
     "new_session_prompt_max_bytes": "restart-web",
     "new_session_max_live": "restart-web",
     "new_session_pin_cap": "restart-web",
     "new_session_clone": "restart-web",
     "new_session_clone_timeout_seconds": "restart-web",
     "new_session_clone_error_chars": "restart-web",
+    # The watchdog reads the grace afresh on every pass, but the dashboard
+    # shows all three from the config it loaded at startup.
+    "saved_starts_max": "restart-web",
+    "saved_start_name_max_chars": "restart-web",
+    "saved_start_late_grace_minutes": "restart-web",
     "remote_control_watch": "restart-web",
     "launcher_tag": "restart-web",
     "reauth_success_display_ms": "restart-web",
     "reauth_timeout_seconds": "restart-web",
     "claude_auth_probe_timeout_seconds": "restart-web",
     "dashboard_session_hours": "restart-web",
+    # "Needs you": the sessions poll applies the clearing rule and reads the
+    # hook's status. (`crr status` and the watchdog read them afresh.)
+    "attention_clear_margin_seconds": "restart-web",
+    "attention_max_age_hours": "restart-web",
+    "attention_hook_check_seconds": "restart-web",
     # --- live: every reader loads config afresh ------------------------------
     # The five dashboard-owned keys. These rules describe a change made through
     # `crr config set`, which routes them to the dashboard's own stores
@@ -719,6 +877,13 @@ APPLY_RULES: dict[str, str] = {
     "archive_retention_days": "live",
     "session_end_keep_days": "live",
     "session_end_log_max_bytes": "live",
+    # Read by `crr hook notification`, a new process for every call.
+    "attention_log_max_bytes": "live",
+    "notify_timeout_seconds": "live",
+    "notify_min_interval_seconds": "live",
+    "notify_permission": "live",
+    "notify_question": "live",
+    "notify_idle": "live",
     "rescue_prompt_timeout_seconds": "live",
     "logs_default_lines": "live",
     "rescue_auto_open": "live",
@@ -848,6 +1013,24 @@ BOUNDS: dict[str, Bounds] = {
     "session_chat_page_messages": _count(),
     "session_chat_message_max_chars": _count(),
     "session_chat_tool_summary_chars": _count(),
+    # The "what changed" view. Seven short git commands share the timeout:
+    # under a second nothing finishes on a cold disk, and past two minutes
+    # every proxy in front of the dashboard has given up on the response.
+    "session_changes_timeout_seconds": Bounds(1, 120, False),
+    # 0 files would list nothing and call every repository truncated.
+    "session_changes_max_files": Bounds(1, 5000, False),
+    # Under 1 KiB not even one file's header and hunk fit; 8 MiB of text is
+    # past what a phone's browser renders in one element.
+    "session_changes_max_diff_bytes": Bounds(1024, 8 * 1024 * 1024, False),
+    # An upload is held in memory while it is written, so the ceiling is a
+    # memory bound: 100 MiB. 0 would refuse every file; `session_upload`
+    # is the off switch.
+    "upload_max_bytes": Bounds(1, 100 * 1024 * 1024, False),
+    # 0 would give up on every upload before its first byte.
+    "upload_idle_timeout_seconds": Bounds(1, 3600, False),
+    # Below 64 KiB the page's own requests (a typed message, the settings)
+    # can be refused; 64 MiB is already far more than any of them.
+    "request_body_max_bytes": Bounds(64 * 1024, 64 * 1024 * 1024, False),
     # tmux refuses a command over 16 KiB. The longest folder path takes 4096
     # of that and the rest of the line (tmux's own words, the exit hook, the
     # session id, the Remote Control name) stays under 1024.
@@ -858,6 +1041,13 @@ BOUNDS: dict[str, Bounds] = {
     # any clone worth starting from a phone.
     "new_session_clone_timeout_seconds": Bounds(5, 3600, False),
     "new_session_clone_error_chars": Bounds(1, 2000, True),     # 0 = nothing from git
+    # Saved starts. 0 would refuse every save (`new_session = false` is the
+    # off switch), allow no name, and mark every scheduled start missed (a
+    # watchdog pass is always a few seconds after the time). A century of
+    # minutes at most, as for diagnose_window_minutes.
+    "saved_starts_max": _count(),
+    "saved_start_name_max_chars": _count(),
+    "saved_start_late_grace_minutes": Bounds(1, _MAX_DAYS * 1440, False),
     "rescue_prompt_timeout_seconds": _seconds(),     # rescue_auto_open skips the prompt
     # 0 = never give up on an abandoned reauth (#94).
     "reauth_timeout_seconds": _seconds(zero_ok=True),
@@ -933,6 +1123,17 @@ BOUNDS: dict[str, Bounds] = {
     "session_end_keep_days": Bounds(1, _MAX_DAYS, False),
     # Under 1 KiB the newest half holds only a handful of lines. 0 = no log.
     "session_end_log_max_bytes": Bounds(1024, _MAX_BYTES, True),
+    # --- "needs you" and notifications ------------------------------------------
+    "attention_clear_margin_seconds": _seconds(zero_ok=True),   # 0 = any later write clears
+    # 0 hours expires each record as it is written. A century of hours.
+    "attention_max_age_hours": Bounds(1, _MAX_DAYS * 24, False),
+    "attention_hook_check_seconds": _seconds(zero_ok=True),     # 0 = read on every poll
+    "attention_log_max_bytes": Bounds(1024, _MAX_BYTES, True),  # 0 = no log
+    # Claude Code stops the hook after 30 s
+    # (claude_hooks.NOTIFICATION_TIMEOUT_SECONDS; a test ties the two), and
+    # the request has to end, and be logged, before that.
+    "notify_timeout_seconds": Bounds(1, 20, False),
+    "notify_min_interval_seconds": _seconds(zero_ok=True),      # 0 = never hold one back
     # --- power ----------------------------------------------------------------
     # power_block "off" is the off switch; 0 hours releases the hold as it is
     # taken. 596 hours is the longest wait the Windows holder's Int32

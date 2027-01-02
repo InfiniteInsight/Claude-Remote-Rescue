@@ -583,6 +583,121 @@ No tag or release has been cut yet. This section describes everything on
     stand-in program in place of `claude` and a stand-in in place of
     `git`. Not tried against a real Claude Code, a real git host or a
     real phone.
+- **Saved starts, and a start at a set time (host side).** A saved start
+  is a folder and an optional first prompt kept under a name. This entry
+  is the store, the endpoints and the command line; the dashboard's screen
+  for it is separate work.
+  - `crr starts list | save NAME [DIR] [--prompt TEXT] | delete START |
+    run START | schedule START --at WHEN | unschedule START`, and
+    `GET /api/saved-starts` and `POST /api/saved-starts`
+    (`{"op": "save" | "delete" | "run" | "schedule" | "unschedule", ...}`,
+    answered in the action-result shape). Both go through the same
+    functions.
+  - Running one is a New session start: the folder and prompt rules are
+    applied when it is saved and again when it is run, it counts toward
+    `new_session_max_live`, and it is journaled with the same `origin`. A
+    saved start whose folder is gone is listed as such and refuses to run.
+  - `schedule` gives a saved start **one** time. The watchdog starts it on
+    its first pass after that time. It is not repeated: recurring
+    schedules are not built.
+  - At most once: the attempt is recorded and the time cleared before
+    anything is started, so a crash in between is never a second start.
+    The outcome is then shown as unknown.
+  - Found more than `saved_start_late_grace_minutes` (60) late, it is
+    marked missed with the reason and not run. Inside that time it waits
+    on a missing or unanswering tmux, an expired Claude login, the session
+    limit, an uncheckable folder and `new_session = false`.
+  - From the dashboard, saving or running a start that has a prompt and
+    scheduling any start need the dashboard login; a start with no prompt
+    does not. Prompt text is returned only to a logged-in request.
+  - Prompts are stored in `saved_starts.json` in the state directory, mode
+    `0600`. At most `saved_starts_max` (20) saved starts; names up to
+    `saved_start_name_max_chars` (80).
+  - `crr doctor` gains one line, `scheduled starts`, shown only when one is
+    pending, was missed, or was begun with no outcome recorded.
+  - `new_session = false` turns all of it off.
+  - Run against real tmux with a stand-in program in place of `claude`,
+    with the watchdog pass called under a controlled clock. Not tried
+    against a real Claude Code, under a real systemd or launchd timer, or
+    across a real sleep.
+- **"Needs you": crr knows when a session is waiting on you** (opt-in,
+  backend; the dashboard page's badge comes separately).
+  - `crr hooks --install` now also adds an entry on Claude Code's
+    `Notification` hook (async, 30-second timeout, no matcher), beside the
+    SessionEnd one. On a machine that already has the SessionEnd entry it
+    adds only the missing one; `crr hooks --uninstall` removes both;
+    `crr hooks` and `crr doctor` report each separately. Both entries are
+    printed before one write, and a settings file crr cannot follow at
+    either place is refused whole. crr never installs a `PermissionRequest`
+    hook and never decides a permission.
+  - `crr hook notification` (what the entry runs) records a wait in
+    `attention/<session id>.json` for a permission prompt left unanswered, a
+    question, or a finished turn with nothing typed since; every other
+    notification is ignored. It prints nothing, always exits 0, and logs one
+    line per notification to `notification_hook.log` (never the message).
+  - Sessions contract v24: each card has `attention` (`null`, or `kind` =
+    `permission` / `question` / `idle`, `message`, `since`), and the payload
+    has `attention_hook_installed` (`true`, `false`, or `null` when the
+    settings file could not be read). `crr status` marks a waiting session
+    `[needs you: <kind>]`.
+  - The mark clears when the transcript is written to more than
+    `attention_clear_margin_seconds` (2) after the record, when the session
+    stops running or is revived, or after `attention_max_age_hours` (24).
+    The watchdog pass deletes stale records; `crr gc` does too.
+  - **Phone notifications**: `crr notify set URL [--token-stdin]
+    [--include-details] [--click-url URL]`, `crr notify status`, `crr notify
+    test`, `crr notify off`. One POST per wait to an ntfy-compatible topic
+    URL. Off until set. By default it carries one fixed line and nothing
+    about the project; `--include-details` adds the folder name and Claude
+    Code's message. https only (or a server on this machine), redirects not
+    followed, one attempt, at most one per session and kind per
+    `notify_min_interval_seconds` (60). The URL and token live in a private
+    file in the state directory: not in `config.toml`, not reachable from
+    the dashboard, never printed. `crr doctor` has a line for it.
+  - **Answering a numbered prompt**: pane contract v2 adds `choices` and
+    `choices_digest` to `GET /api/pane`, and `POST /api/pane-input` accepts
+    `{"choice": {"send", "digest"}}` in place of text or a key. crr reads
+    the terminal again and types the one digit only if the same prompt is
+    still showing; otherwise "the prompt changed; look again". Same login
+    and gates as any typing.
+  - Config defaults v43 adds `attention_clear_margin_seconds` (2),
+    `attention_max_age_hours` (24), `attention_hook_check_seconds` (30),
+    `attention_log_max_bytes` (65536; 0 = no log), `notify_timeout_seconds`
+    (5), `notify_min_interval_seconds` (60) and `notify_permission`,
+    `notify_question`, `notify_idle` (all on).
+  - Built from Claude Code's hooks documentation and not yet run against a
+    real Claude Code: when the notification fires, whether answering always
+    writes the transcript promptly, whether `async` is honoured, and that a
+    digit alone selects an option are unconfirmed. Verified against real
+    tmux with a stand-in program in place of `claude` and stand-in HTTP
+    servers on 127.0.0.1; never sent to a real notification service.
+- **What changed in a session's folder: `GET /api/changes?pid=N` and
+  `crr changes PID [--json]`.** A read-only git view of the folder crr
+  recorded for the session: the branch and commit, each changed file with
+  its staged and unstaged status, and the unified diff of tracked files,
+  staged and unstaged apart. Untracked files are listed by name only,
+  binary files are named and not shown, and the list and the diffs are cut
+  at `session_changes_max_files` (200) and `session_changes_max_diff_bytes`
+  (256 KiB) with a flag that says so; the whole read is stopped after
+  `session_changes_timeout_seconds` (10). The only input is the pid. A
+  folder that is not a repository (`not-a-repo`), a host without git
+  (`no-git`), a pid crr does not track or a folder that is gone (`gone`)
+  and anything git refused (`unknown`, with git's reason) are separate
+  states. New changes contract v1. `session_changes = false` turns the
+  endpoint off. Backend and command only: the dashboard page has no button
+  for it yet. Driven against git 2.43 on Linux with made-up repositories.
+- **Send a file to a session: `POST /api/upload?pid=N&name=NAME`.** The
+  request body (`Content-Type: application/octet-stream`) is written to
+  `.crr-uploads/NAME` in the session's folder and the answer gives the
+  full path; nothing is typed into the session, and it works for a session
+  that is not in tmux. It needs the dashboard login, like typing. The name
+  is reduced to a plain file name, an existing file is never overwritten
+  (`photo.jpg`, then `photo-1.jpg`), the file is `0600`, and crr creates
+  `.crr-uploads` as `0700` with a `.gitignore` of `*`. A file over
+  `upload_max_bytes` (10 MiB) is refused from its `Content-Length` before
+  the body is read. New upload-result contract v1. `session_upload = false`
+  turns it off. Backend only: the dashboard page has no button for it yet.
+
 
 ### Changed
 
@@ -620,6 +735,25 @@ No tag or release has been cut yet. This section describes everything on
   key.** `crr config --effective --json` reports each numeric key's `range`
   (`min`, `max`, `zero_ok`; `null` for other keys), which makes it config
   contract v2.
+- `crr hooks --install` writes two entries where it wrote one (see "Needs
+  you" above). If you installed the SessionEnd hook earlier, run
+  `crr hooks --install` again to get the Notification entry; nothing adds it
+  for you. `crr hooks --uninstall` removes both.
+- **Reading a session now needs the dashboard login.** `GET /api/pane` and
+  `GET /api/chat` (and the new `GET /api/changes`) answer `403` with a JSON
+  reason unless a passphrase is set and the request carries that login's
+  cookie. Before this, a dashboard opened with "Continue without login"
+  could read every session's terminal and conversation. **If you use the
+  dashboard without a login, the Chat button's views stop loading until
+  you set a passphrase in Settings**, or set the new
+  `session_view_requires_login = false` to get the old behaviour back. The
+  session list and the cards are unchanged.
+- The dashboard's server no longer reads a request body on the say-so of
+  its `Content-Length` alone: a body over `request_body_max_bytes` (1 MiB)
+  is refused with `413` without being read, and a `Content-Length` that is
+  not a number is a `400` (it used to end the request with an unhandled
+  error). The dashboard's own requests are a few kilobytes.
+
 
 ### Fixed
 
@@ -1259,3 +1393,23 @@ No tag or release has been cut yet. This section describes everything on
   and the dashboard reauth pane are all covered. Tests run a real tmux
   against hostile folder names and assert the session starts in that folder
   and nothing else happens.
+- **Opening the what-changed view cannot run a repository's configured
+  programs.** git lets a repository's own configuration name programs to
+  run during `status` and `diff`. crr runs git for this view with each of
+  those switched off, and a test per vector plants a command in a made-up
+  repository, requires plain git to run it, and requires crr's git not to:
+  `core.fsmonitor`, `diff.external`, a diff driver's `command` and
+  `textconv`, clean / smudge / process filters (including a `required`
+  one and one from an included config file), `core.pager`, the
+  `post-index-change` hook and `core.hooksPath`, a submodule's own
+  configuration, a partial clone's remote fetched on demand (`ext::`
+  transport and `uploadpack`), `core.worktree` pointing outside the folder,
+  and `GIT_*` variables inherited from the dashboard's environment. See
+  SECURITY.md for what stops each and what it costs (filters are off, so
+  Git LFS files can read as modified; submodule changes are not listed).
+- **An upload's name cannot leave `.crr-uploads`.** The name is cleaned to
+  one plain component (after Unicode normalisation, so look-alike dots and
+  slashes count), and the file is then created exclusively, relative to an
+  open handle on the directory, without following a symlink at the
+  directory or at the name. `.crr-uploads` being a symlink or a file
+  refuses the upload.

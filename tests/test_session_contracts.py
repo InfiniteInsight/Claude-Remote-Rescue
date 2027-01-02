@@ -15,7 +15,8 @@ def _pane(**over):
     base = {"contract": contracts.PANE_CONTRACT_VERSION, "pid": 4242, "session_id": _SID,
             "tmux_session": f"crr-{_SID}", "state": "ok", "detail": "", "text": "> hi",
             "truncated": False, "cols": 80, "rows": 24, "input": "allowed",
-            "input_detail": "", "input_max_chars": 10000, "keys": ["Enter", "Ctrl-C"]}
+            "input_detail": "", "input_max_chars": 10000, "keys": ["Enter", "Ctrl-C"],
+            "choices": [], "choices_digest": ""}
     base.update(over)
     return base
 
@@ -25,7 +26,8 @@ def _not_ok(state, **over):
 
 
 def test_pane_payload_roundtrips():
-    assert contracts.PANE_CONTRACT_VERSION == 1
+    # v2 adds `choices` and `choices_digest` (tests/test_pane_choices.py).
+    assert contracts.PANE_CONTRACT_VERSION == 2
     contracts.validate_pane_payload(_pane())
     contracts.validate_pane_payload(_pane(cols=None, rows=None, truncated=True))
     contracts.validate_pane_payload(_pane(session_id=None))
@@ -167,3 +169,206 @@ def test_chat_payload_rejects_extra_keys_and_non_mappings():
     for bad in (None, [], "x", 5):
         with pytest.raises(contracts.ContractError):
             contracts.validate_chat_payload(bad)
+
+
+# --------------------------------------------------------------------------
+# /api/pane `choices` (v2)
+# --------------------------------------------------------------------------
+
+_DIGEST = "0123456789abcdef"
+
+
+def _choices(n=2):
+    return [{"send": str(i), "label": f"made-up option {i}"} for i in range(1, n + 1)]
+
+
+def test_pane_payload_with_choices_validates():
+    for n in range(2, 10):
+        contracts.validate_pane_payload(_pane(choices=_choices(n), choices_digest=_DIGEST))
+    # Offered whatever the typing policy says: the page decides on buttons.
+    contracts.validate_pane_payload(_pane(choices=_choices(), choices_digest=_DIGEST,
+                                          input="disabled", input_detail="off"))
+
+
+@pytest.mark.parametrize("over", [
+    {"choices": None}, {"choices": "1"}, {"choices": {}},
+    {"choices": _choices(1), "choices_digest": _DIGEST},           # one option is no menu
+    {"choices": _choices(9) + [{"send": "10", "label": "ten"}], "choices_digest": _DIGEST},
+    {"choices": [{"send": "1", "label": "a"}, {"send": "3", "label": "c"}],
+     "choices_digest": _DIGEST},                                    # not its own number
+    {"choices": [{"send": "2", "label": "b"}, {"send": "1", "label": "a"}],
+     "choices_digest": _DIGEST},
+    {"choices": [{"send": 1, "label": "a"}, {"send": 2, "label": "b"}],
+     "choices_digest": _DIGEST},
+    {"choices": [{"send": "1", "label": ""}, {"send": "2", "label": "b"}],
+     "choices_digest": _DIGEST},
+    {"choices": [{"send": "1", "label": "x" * 121}, {"send": "2", "label": "b"}],
+     "choices_digest": _DIGEST},
+    {"choices": [{"send": "1", "label": "a", "key": "Enter"}, {"send": "2", "label": "b"}],
+     "choices_digest": _DIGEST},
+    {"choices": [{"send": "1"}, {"send": "2", "label": "b"}], "choices_digest": _DIGEST},
+    {"choices": _choices(), "choices_digest": ""},                  # choices need a digest
+    {"choices": _choices(), "choices_digest": "XYZ"},
+    {"choices": _choices(), "choices_digest": None},
+    {"choices": [], "choices_digest": _DIGEST},                     # and a digest needs choices
+    {"choices_digest": None},
+])
+def test_pane_payload_rejects_malformed_choices(over):
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_pane_payload(_pane(**over))
+
+
+@pytest.mark.parametrize("state", ["not-in-tmux", "gone", "unknown"])
+def test_pane_payload_offers_choices_only_for_a_confirmed_live_pane(state):
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_pane_payload(
+            _not_ok(state, choices=_choices(), choices_digest=_DIGEST))
+
+
+@pytest.mark.parametrize("value, ok", [
+    (_DIGEST, True), ("0" * 16, True),
+    ("0" * 15, False), ("0" * 17, False), ("ABCDEF0123456789", False), ("", False),
+    (None, False), (0, False), (_DIGEST + "\n", False),
+])
+def test_valid_choices_digest(value, ok):
+    assert contracts.valid_choices_digest(value) is ok
+
+
+# --------------------------------------------------------------------------
+# /api/changes
+# --------------------------------------------------------------------------
+
+def _file(**over):
+    base = {"path": "a.txt", "orig_path": None, "staged": None, "unstaged": "modified"}
+    base.update(over)
+    return base
+
+
+def _changes(**over):
+    base = {"contract": contracts.CHANGES_CONTRACT_VERSION, "pid": 4242, "state": "ok",
+            "detail": "", "folder": "/made-up/proj/sub", "root": "/made-up/proj",
+            "branch": "fixture-branch", "head": "a" * 40, "files": [_file()],
+            "files_truncated": False, "unstaged_diff": "+two\n", "unstaged_truncated": False,
+            "staged_diff": "", "staged_truncated": False}
+    base.update(over)
+    return base
+
+
+def _no_changes(state, **over):
+    base = dict(state=state, detail="why", root=None, branch=None, head=None, files=[],
+                unstaged_diff="")
+    base.update(over)
+    return _changes(**base)
+
+
+def test_changes_payload_roundtrips():
+    assert contracts.CHANGES_CONTRACT_VERSION == 1
+    contracts.validate_changes_payload(_changes())
+    # Detached HEAD, a repository with no commit yet, nothing changed.
+    contracts.validate_changes_payload(_changes(branch=None))
+    contracts.validate_changes_payload(_changes(head=None))
+    contracts.validate_changes_payload(_changes(files=[], unstaged_diff=""))
+    contracts.validate_changes_payload(_changes(
+        files=[_file(path="b.txt", orig_path="a.txt", staged="renamed", unstaged=None),
+               _file(path="new.txt", unstaged="untracked"),
+               _file(staged="added", unstaged="deleted")],
+        files_truncated=True, unstaged_truncated=True, staged_diff="+x\n",
+        staged_truncated=True))
+    for status in contracts.CHANGES_FILE_STATUSES:
+        contracts.validate_changes_payload(_changes(files=[_file(unstaged=status)]))
+    for state in ("not-a-repo", "no-git", "unknown"):
+        contracts.validate_changes_payload(_no_changes(state))
+    # A pid crr does not track has no folder to name.
+    contracts.validate_changes_payload(_no_changes("gone", folder=None))
+
+
+def test_changes_states_are_the_documented_five():
+    assert contracts.CHANGES_STATES == ("ok", "not-a-repo", "no-git", "gone", "unknown")
+
+
+@pytest.mark.parametrize("over", [
+    {"contract": 99},
+    {"pid": "4242"}, {"pid": 0}, {"pid": True},
+    {"state": "dirty"}, {"state": None},
+    {"detail": None}, {"detail": "but it is ok"},
+    {"folder": None}, {"root": None}, {"folder": 5}, {"branch": 5}, {"head": 5},
+    {"files": None}, {"files": [None]}, {"files": [{"path": "a.txt"}]},
+    {"files": [_file(path="")]}, {"files": [_file(path=5)]},
+    {"files": [_file(orig_path=5)]},
+    {"files": [_file(unstaged="changed")]},
+    {"files": [_file(unstaged=None)]},                      # an entry that names no change
+    {"files": [_file(staged="untracked")]},                 # untracked is never staged
+    {"files": [dict(_file(), content="bytes")]},            # no field for a file's content
+    {"files_truncated": "no"}, {"unstaged_truncated": 0}, {"staged_truncated": None},
+    {"unstaged_diff": None}, {"staged_diff": b"+x"},
+])
+def test_changes_payload_rejects_a_wrong_shape(over):
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_changes_payload(_changes(**over))
+
+
+def test_changes_payload_rejects_a_missing_or_extra_key():
+    payload = _changes()
+    del payload["files_truncated"]
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_changes_payload(payload)
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_changes_payload(_changes(untracked_content="x"))
+
+
+@pytest.mark.parametrize("state", ["not-a-repo", "no-git", "gone", "unknown"])
+@pytest.mark.parametrize("over", [
+    {"detail": ""},                                         # every other state says why
+    {"files": [_file()]}, {"unstaged_diff": "+x\n"}, {"staged_diff": "+x\n"},
+    {"files_truncated": True}, {"unstaged_truncated": True}, {"staged_truncated": True},
+    {"root": "/made-up/proj"}, {"branch": "fixture-branch"}, {"head": "a" * 40},
+])
+def test_changes_payload_carries_changes_only_when_git_answered(state, over):
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_changes_payload(_no_changes(state, **over))
+
+
+# --------------------------------------------------------------------------
+# /api/upload
+# --------------------------------------------------------------------------
+
+def _uploaded(**over):
+    base = {"contract": contracts.UPLOAD_RESULT_CONTRACT_VERSION, "ok": True,
+            "message": "saved 5 bytes as /made-up/proj/.crr-uploads/photo.jpg",
+            "path": "/made-up/proj/.crr-uploads/photo.jpg", "name": "photo.jpg", "bytes": 5}
+    base.update(over)
+    return base
+
+
+def test_upload_result_roundtrips():
+    assert contracts.UPLOAD_RESULT_CONTRACT_VERSION == 1
+    contracts.validate_upload_result(_uploaded())
+    contracts.validate_upload_result(_uploaded(ok=False, message="no", path=None, name=None,
+                                               bytes=None))
+
+
+@pytest.mark.parametrize("over", [
+    {"contract": 99},
+    {"ok": "yes"}, {"ok": 1},
+    {"message": None},
+    {"path": None}, {"name": None}, {"bytes": None},        # a success names its file
+    {"path": "made-up/proj/.crr-uploads/photo.jpg"},        # not absolute
+    {"name": "other.jpg"},                                  # not the file the path names
+    {"name": ".crr-uploads/photo.jpg"}, {"name": ""},
+    {"bytes": 0}, {"bytes": "5"}, {"bytes": True}, {"bytes": -1},
+    # A refusal names no file.
+    {"ok": False}, {"ok": False, "path": None, "name": None},
+    {"ok": False, "path": None, "bytes": None}, {"ok": False, "name": None, "bytes": None},
+])
+def test_upload_result_rejects_a_wrong_shape(over):
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_upload_result(_uploaded(**over))
+
+
+def test_upload_result_rejects_a_missing_or_extra_key():
+    payload = _uploaded()
+    del payload["bytes"]
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_upload_result(payload)
+    with pytest.raises(contracts.ContractError):
+        contracts.validate_upload_result(_uploaded(content="bytes"))
