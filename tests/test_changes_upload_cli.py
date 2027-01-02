@@ -707,10 +707,9 @@ def test_crr_changes_and_the_dashboard_share_one_implementation(monkeypatch, cap
     assert calls == [11, 12]
 
 
+@_needs_git
 def test_crr_changes_of_a_folder_that_is_not_a_repository_says_so(state, tmp_path, capsys,
                                                                   own_git_world):
-    if shutil.which("git") is None:
-        pytest.skip("git not installed")
     _journal(state, _folder(tmp_path))
     assert cli.main(["changes", "4242"]) == 2
     captured = capsys.readouterr()
