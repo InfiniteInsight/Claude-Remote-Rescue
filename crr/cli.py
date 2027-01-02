@@ -69,7 +69,7 @@ from crr.core import artifact_stamp, revive_path, terminal_reopen
 from crr.core import tray_handoff
 from crr.core import claude_hooks, session_end
 from crr.core import clone as clone_mod
-from crr.core import new_session, pins
+from crr.core import new_session, pins, saved_starts
 from crr.core import chat
 from crr.core import pane
 from crr.core import service as service_core
@@ -726,6 +726,50 @@ def _build_parser() -> argparse.ArgumentParser:
              "option) or is longer than new_session_prompt_max_bytes. Other "
              "users on this host can see it in the process list")
     new.set_defaults(func=_cmd_new)
+
+    starts = sub.add_parser(
+        "starts",
+        help="saved starts: a folder and an optional first prompt under a name; "
+             "run one now, or once at a set time",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "A saved start is a folder and an optional first prompt, kept under a "
+            "name (the dashboard's saved starts). `run` starts it now, like "
+            "`crr new`. `schedule` gives it ONE time at which the watchdog starts "
+            "it unattended; there is no repeat.\n\n"
+            "START is a saved start's name, its id, or the first characters of "
+            "its id (as `crr starts list` shows)."),
+    )
+    starts.set_defaults(func=_cmd_starts, action="list")
+    starts_sub = starts.add_subparsers(dest="action", metavar="ACTION")
+    s_list = starts_sub.add_parser("list", help="show the saved starts (the default)")
+    s_list.add_argument("--json", action="store_true",
+                        help="emit the /api/saved-starts payload, prompts included")
+    s_save = starts_sub.add_parser("save", help="save a folder (and a prompt) under NAME")
+    s_save.add_argument("name", metavar="NAME")
+    s_save.add_argument("dir", nargs="?", default=None,
+                        help="folder to start in (default: the current directory)")
+    s_save.add_argument(
+        "--prompt", default=None, metavar="TEXT",
+        help="claude's first message, under the same rules as `crr new --prompt`. "
+             "It is stored in saved_starts.json in crr's state directory")
+    s_delete = starts_sub.add_parser("delete", help="delete a saved start")
+    s_run = starts_sub.add_parser("run", help="start a saved start now")
+    s_schedule = starts_sub.add_parser(
+        "schedule", help="start a saved start ONCE, unattended, at a set time",
+        description="Give a saved start the one time the watchdog starts it at. It "
+                    "is run once and the time is then cleared. Found more than "
+                    "saved_start_late_grace_minutes after that time, it is marked "
+                    "missed and not run.")
+    s_schedule.add_argument(
+        "--at", required=True, metavar="WHEN",
+        help='a date and a time in this host\'s local time, like "2027-01-03 05:30" '
+             "(stored in UTC; an explicit offset such as +00:00 is taken as given)")
+    s_unschedule = starts_sub.add_parser(
+        "unschedule", help="take the scheduled time off a saved start")
+    for p_ in (s_delete, s_run, s_schedule, s_unschedule):
+        p_.add_argument("start", metavar="START",
+                        help="its name, its id, or the start of its id")
 
     kick = sub.add_parser("kick", help="restart claude in place on the same conversation")
     kick.add_argument("pid", type=int)
@@ -3045,6 +3089,11 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
              "crr reachable-at-boot --install" if fb_state == "missing" else
              "state unreadable"),
         )
+    # Scheduled saved starts: one line, and only when one is pending, was
+    # missed, or was begun with no outcome on record.
+    starts_verdict = _saved_starts_doctor(config, state_dir.state_dir())
+    if starts_verdict is not None:
+        _check(saved_starts.DOCTOR_LABEL, *starts_verdict)
     return 0
 
 
@@ -3655,14 +3704,20 @@ def _exit_log(sd: Path) -> session_end.CombinedExitLog:
 
 def _cmd_revive(_args: argparse.Namespace) -> int:
     config = _load_config()
+    # Every way out of this pass goes through `_saved_starts_pass`: what
+    # stops a revival holds a scheduled start too, and a held start still
+    # has to be marked missed once its grace has run out.
     try:
         boot = boot_identity.detect()
     except NotImplementedError as exc:
         print(f"crr revive: {exc}", file=sys.stderr)
+        _saved_starts_pass(config, boot=None, tmux_spawner=None, blocked=str(exc))
         return 2
     tmux_spawner = _real_tmux(config)
     if not tmux_spawner.available():
         print("crr revive: tmux is required for revival but was not found", file=sys.stderr)
+        _saved_starts_pass(config, boot=boot, tmux_spawner=None,
+                           blocked="tmux was not found on this host")
         return 2
     probe = process_probe.PsProcessProbe(config.get("interop_timeout_seconds"))
     controller = process_probe.PsProcessController(config.get("interop_timeout_seconds"))
@@ -3720,11 +3775,19 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
             )
     for name, reason in scan.problems:
         print(f"crr revive: skipped unreadable journal file {name}: {reason}", file=sys.stderr)
+    # Scheduled saved starts, after the revivals and held by the same things.
+    # It asks tmux itself, so a pass skipped for an unknown tmux state holds
+    # them as well.
+    saved_starts_blocked = (
+        "the Claude login on this host has expired (log in again: Reauth on the "
+        "dashboard, or `claude auth login` on the host)" if auth_expired else None)
     if outcome.skipped:
         print(
             "crr revive: tmux state unknown — pass skipped (no strikes accrued)",
             file=sys.stderr,
         )
+        _saved_starts_pass(config, boot=boot, tmux_spawner=tmux_spawner,
+                           blocked=saved_starts_blocked)
         # Exit 0, not nonzero: this runs unattended as a systemd oneshot, and
         # a transient tmux query failure flapping the unit into failed state
         # would spam systemd failure alerts for something that resolves
@@ -3780,6 +3843,8 @@ def _cmd_revive(_args: argparse.Namespace) -> int:
         credentials_path=_credentials_path(config),
         auth_status_source=_auth_status_source(config),
     )
+    _saved_starts_pass(config, boot=boot, tmux_spawner=tmux_spawner,
+                       blocked=saved_starts_blocked)
     return 0
 
 
@@ -5853,21 +5918,314 @@ def _start_new_session(config: cfg.Config, sd: Path, cwd: str, *, boot,
     """
     store = JournalStore(sd)
     with mutation_lock(sd):
-        res = new_session.start(
-            store, tmux_spawner, boot, dir_browser.OsDirectoryBrowser(),
-            cwd=cwd, sid=str(uuid.uuid4()), now=_now(), shell=host.login_shell(),
-            remote_control=config.get("remote_control"),
-            prompt=prompt,
-            prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
-            max_live=config.get("new_session_max_live"),
-            crr_bin=_resolve_service_bin(None), trust=_folder_trust(),
-        )
-    settle = config.get("new_session_settle_seconds")
-    if res.ok and settle > 0:
-        time.sleep(settle)
+        res = _new_session_start_locked(config, store, cwd, boot=boot,
+                                        tmux_spawner=tmux_spawner, prompt=prompt)
+    if _new_session_settle(config, res):
         with mutation_lock(sd):
             res = new_session.confirm_started(store, tmux_spawner, res)
     return res
+
+
+def _new_session_start_locked(config: cfg.Config, store: JournalStore, cwd: str, *,
+                              boot, tmux_spawner,
+                              prompt: str | None = None) -> new_session.StartResult:
+    """``new_session.start`` with this host's adapters and limits. The
+    caller holds ``mutation_lock``."""
+    return new_session.start(
+        store, tmux_spawner, boot, dir_browser.OsDirectoryBrowser(),
+        cwd=cwd, sid=str(uuid.uuid4()), now=_now(), shell=host.login_shell(),
+        remote_control=config.get("remote_control"),
+        prompt=prompt,
+        prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
+        max_live=config.get("new_session_max_live"),
+        crr_bin=_resolve_service_bin(None), trust=_folder_trust(),
+    )
+
+
+def _new_session_settle(config: cfg.Config, res: new_session.StartResult) -> bool:
+    """Wait out the settle time after a successful start. True when the
+    caller should now run ``new_session.confirm_started`` (under the lock).
+    Called with NO lock held."""
+    settle = config.get("new_session_settle_seconds")
+    if not res.ok or settle <= 0:
+        return False
+    time.sleep(settle)
+    return True
+
+
+def _saved_starts_listing(config: cfg.Config, sd: Path, *, login: bool) -> dict:
+    """The ``GET /api/saved-starts`` body (and ``crr starts list --json``).
+    ``login``: may this caller see prompt text?"""
+    return saved_starts.listing(
+        saved_starts.SavedStartStore(sd), dir_browser.OsDirectoryBrowser(),
+        login=login, now=_now(),
+        cap=config.get("saved_starts_max"),
+        name_max_chars=config.get("saved_start_name_max_chars"),
+        prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
+        late_grace_minutes=config.get("saved_start_late_grace_minutes"))
+
+
+def _saved_start_action(config: cfg.Config, sd: Path, op: str, fields: Mapping[str, Any],
+                        *, login: bool, boot, tmux_spawner) -> saved_starts.Result:
+    """One saved-start op: the one implementation behind ``POST
+    /api/saved-starts`` and ``crr starts``.
+
+    ``login`` is "a logged-in dashboard request, or the owner at the host's
+    command line"; the core functions refuse a prompt or a schedule without
+    it. Every write is under ``mutation_lock``: the watchdog, a separate
+    process, writes this store too. ``boot`` and ``tmux_spawner`` are used
+    by ``run`` alone.
+    """
+    store = saved_starts.SavedStartStore(sd)
+    browser = dir_browser.OsDirectoryBrowser()
+    if op == "run":
+        # Not under the lock: `_start_new_session` takes it itself, twice,
+        # with the settle wait between.
+        entry, refusal = saved_starts.runnable(store, fields["id"], login=login)
+        if entry is None:
+            return refusal
+        res = _start_new_session(config, sd, entry["cwd"], boot=boot,
+                                 tmux_spawner=tmux_spawner,
+                                 prompt=entry["prompt"] or None)
+        with mutation_lock(sd):
+            saved_starts.record_run(store, entry["id"], at=_now(), ok=res.ok,
+                                    message=res.message, scheduled=False)
+        return saved_starts.Result(res.ok, res.message, degraded=res.degraded,
+                                   id=entry["id"])
+    with mutation_lock(sd):
+        if op == "save":
+            return saved_starts.save(
+                store, browser, new_id=str(uuid.uuid4()), name=fields["name"],
+                cwd=fields["cwd"], prompt=fields.get("prompt") or None, now=_now(),
+                cap=config.get("saved_starts_max"),
+                name_max_chars=config.get("saved_start_name_max_chars"),
+                prompt_max_bytes=config.get("new_session_prompt_max_bytes"),
+                login=login)
+        if op == "delete":
+            return saved_starts.delete(store, fields["id"])
+        if op == "schedule":
+            return saved_starts.schedule(
+                store, browser, fields["id"], run_at=fields["run_at"], now=_now(),
+                login=login,
+                prompt_max_bytes=config.get("new_session_prompt_max_bytes"))
+        if op == "unschedule":
+            return saved_starts.unschedule(store, fields["id"])
+    raise ValueError(f"unknown saved-start op: {op!r}")
+
+
+def _saved_starts_pass(config: cfg.Config, *, boot, tmux_spawner,
+                       blocked: str | None) -> None:
+    """The watchdog's scheduled-start step: run each saved start whose one
+    scheduled time has come, at most once each.
+
+    ``blocked`` is whatever is stopping this pass from reviving (no boot
+    identity, no tmux, an expired Claude login), in words, or None. A due
+    start waits on it, as it waits on `new_session = false`, an unknown
+    tmux state, the session limit and an uncheckable folder
+    (``saved_starts.hold_reason``), until ``saved_start_late_grace_minutes``
+    after its time; past that it is marked missed and never run.
+
+    The order that makes it at-most-once is ``saved_starts.claim_due``'s:
+    the entry loses its ``run_at`` and is marked "attempt made" on disk
+    before ``new_session.start`` is called, in the same lock hold, so
+    nothing that happens from there on (a refusal, a kill, a power cut)
+    leaves anything a later pass would start again.
+
+    A fault here must not fail the watchdog's unit, which exists to revive
+    sessions: it is reported on stderr and the pass goes on. (A fault after
+    the attempt was written down still cannot cause a second start.)
+    """
+    try:
+        _run_due_saved_starts(config, boot=boot, tmux_spawner=tmux_spawner,
+                              blocked=blocked)
+    except Exception as exc:
+        print(f"crr revive: scheduled starts: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+
+
+def _run_due_saved_starts(config: cfg.Config, *, boot, tmux_spawner,
+                          blocked: str | None) -> None:
+    sd = state_dir.state_dir()
+    store = saved_starts.SavedStartStore(sd)
+    if store.is_degraded():
+        print(f"crr revive: scheduled starts: {saved_starts.FILENAME} cannot be read, "
+              "so nothing in it will run (repair or delete it)", file=sys.stderr)
+        return
+    # The common pass: nothing is due. No lock, no tmux call, no write.
+    scheduled = {e["id"] for e in saved_starts.due(store.read(), now=_now())}
+    if not scheduled:
+        return
+    journal_store = JournalStore(sd)
+    browser = dir_browser.OsDirectoryBrowser()
+    claimed: set[str] = set()
+    while True:
+        res = None
+        with mutation_lock(sd):
+            facts: dict[str, Any] = {}
+
+            def not_now(entry: Mapping[str, Any]) -> str | None:
+                if not facts:
+                    # Asked only for a start that is due, and once per claim.
+                    usable = blocked is None and tmux_spawner is not None
+                    facts["live"] = tmux_spawner.list_sessions() if usable else None
+                    facts["entries"] = journal_store.scan().entries
+                return saved_starts.hold_reason(
+                    entry, enabled=config.get("new_session"), blocked=blocked,
+                    live=facts["live"], journal_entries=facts["entries"],
+                    max_live=config.get("new_session_max_live"), browser=browser)
+
+            claim = saved_starts.claim_due(
+                store, now=_now(),
+                grace_minutes=config.get("saved_start_late_grace_minutes"),
+                not_now=not_now)
+            if claim is not None and claim["id"] not in claimed:
+                claimed.add(claim["id"])
+                # From here the store no longer shows this start as scheduled.
+                res = _new_session_start_locked(
+                    config, journal_store, claim["cwd"], boot=boot,
+                    tmux_spawner=tmux_spawner, prompt=claim["prompt"] or None)
+                saved_starts.record_run(store, claim["id"], at=_now(), ok=res.ok,
+                                        message=res.message, scheduled=True)
+        if res is None:
+            break
+        if _new_session_settle(config, res):
+            with mutation_lock(sd):
+                confirmed = new_session.confirm_started(journal_store, tmux_spawner, res)
+                if confirmed.ok != res.ok:
+                    saved_starts.record_run(store, claim["id"], at=_now(),
+                                            ok=confirmed.ok, message=confirmed.message,
+                                            scheduled=True)
+                res = confirmed
+        # Says which start and how it went; never the prompt (the result
+        # message does not carry it).
+        print(f'crr revive: scheduled start "{claim["name"]}": {res.message}',
+              file=sys.stdout if res.ok else sys.stderr)
+    for entry in store.read():
+        run = entry["last_run"]
+        if entry["id"] in scheduled and entry["id"] not in claimed \
+                and entry["run_at"] is None and run is not None and run["missed"]:
+            print(f'crr revive: scheduled start "{entry["name"]}": {run["message"]}',
+                  file=sys.stderr)
+
+
+def _saved_starts_doctor(config: cfg.Config, sd: Path) -> tuple[bool | None, str] | None:
+    """doctor's `scheduled starts` line, or None when nothing is pending or
+    missed."""
+    return saved_starts.doctor_line(
+        saved_starts.SavedStartStore(sd), now=_now(),
+        grace_minutes=config.get("saved_start_late_grace_minutes"))
+
+
+def _local_and_utc(stamp: str) -> str:
+    """A stored UTC instant as this host's local time, with the UTC form
+    beside it: ``2027-01-03 05:30 FXT (2027-01-03T02:30:00+00:00)``."""
+    local = datetime.fromisoformat(stamp).astimezone()
+    return f"{local:%Y-%m-%d %H:%M} {local.tzname() or 'local'} ({stamp})"
+
+
+def _parse_at(text: str) -> str | None:
+    """``crr starts schedule --at``: a date AND a time, read as this host's
+    local time unless it carries its own UTC offset, as an ISO-8601 instant
+    with an offset. None when it is not one."""
+    text = text.strip()
+    if ":" not in text:      # a date alone would silently mean midnight
+        return None
+    try:
+        when = datetime.fromisoformat(text)
+        if when.tzinfo is None:
+            when = when.astimezone()     # naive = the system's local time zone
+        return when.isoformat()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _print_saved_starts(payload: Mapping[str, Any]) -> None:
+    if payload["degraded"]:
+        print(f"crr starts: {saved_starts.FILENAME} in crr's state directory cannot be "
+              "read; repair or delete it", file=sys.stderr)
+        return
+    if not payload["starts"]:
+        print("no saved starts (crr starts save NAME [DIR] [--prompt TEXT])")
+        return
+    for row in payload["starts"]:
+        print(f'{row["id"][:8]}  {row["name"]}')
+        gone = {False: "  (folder is missing)", None: "  (could not check the folder)",
+                True: ""}[row["exists"]]
+        print(f'    folder:    {row["cwd"]}{gone}')
+        size = len((row["prompt"] or "").encode("utf-8"))
+        print("    prompt:    " + (f"yes, {size} bytes" if row["has_prompt"] else "none"))
+        if row["run_at"] is not None:
+            print(f'    scheduled: {_local_and_utc(row["run_at"])}, once')
+            if row["waiting"]:
+                print(f'    waiting:   {row["waiting"]}')
+        run = row["last_run"]
+        if run is not None:
+            word = ("missed" if run["missed"] else
+                    {True: "started", False: "failed", None: "unknown"}[run["ok"]])
+            how = "scheduled" if run["scheduled"] else "run by hand"
+            print(f'    last run:  {word}, {how}, {_local_and_utc(run["at"])}')
+            print(f'               {run["message"]}')
+
+
+def _cmd_starts(args: argparse.Namespace) -> int:
+    """``crr starts``: saved starts from the host's own command line. The
+    person at it owns the host, so prompts and schedules need no dashboard
+    login here (as ``crr new --prompt`` needs none)."""
+    config = _load_config()
+    sd = state_dir.state_dir()
+    action = getattr(args, "action", None) or "list"
+    if action == "list":
+        payload = _saved_starts_listing(config, sd, login=True)
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        _print_saved_starts(payload)
+        return 2 if payload["degraded"] else 0
+
+    boot = tmux_spawner = None
+    if action == "save":
+        # A relative DIR means "relative to where I am", as for `crr new`.
+        fields = {"name": args.name,
+                  "cwd": os.path.abspath(args.dir) if args.dir else os.getcwd(),
+                  "prompt": args.prompt or ""}
+    elif action == "schedule":
+        if not config.get("new_session"):
+            print("crr starts schedule: scheduled starts are off while new_session = "
+                  "false (the watchdog would not run it)", file=sys.stderr)
+            return 2
+        when = _parse_at(args.at)
+        if when is None:
+            print("crr starts schedule: --at takes a date and a time in this host's "
+                  'local time, like --at "2027-01-03 05:30"', file=sys.stderr)
+            return 2
+        fields = {"id": args.start, "run_at": when}
+    else:
+        fields = {"id": args.start}
+    if action == "run":
+        try:
+            boot = boot_identity.detect()
+        except NotImplementedError as exc:
+            print(f"crr starts run: {exc}", file=sys.stderr)
+            return 2
+        tmux_spawner = _real_tmux(config)
+        if not tmux_spawner.available():
+            print("crr starts run: tmux is required to start a session but was not found",
+                  file=sys.stderr)
+            return 2
+    res = _saved_start_action(config, sd, action, fields, login=True, boot=boot,
+                              tmux_spawner=tmux_spawner)
+    if not res.ok:
+        print(f"crr starts {action}: {res.message}", file=sys.stderr)
+        return 2
+    print(res.message)
+    if action == "schedule":
+        entry = saved_starts.find(saved_starts.SavedStartStore(sd).read(), res.id)
+        if entry is not None and entry["run_at"] is not None:
+            print(f'  that is {_local_and_utc(entry["run_at"])}. It runs once, when the '
+                  "watchdog next passes after that time; more than "
+                  f'{config.get("saved_start_late_grace_minutes")} minutes late and it '
+                  "is marked missed instead")
+    return 0
 
 
 def _cmd_new(args: argparse.Namespace) -> int:
@@ -5919,6 +6277,10 @@ def make_web_handler(
     mkdir_provider: Callable[[str, str], tuple[bool, str, str | None]] | None = None,
     pins_provider: Callable[[str, str], tuple[bool, str, bool]] | None = None,
     clone_provider: Callable[[str, str, str | None], tuple[bool, str, str | None]] | None = None,
+    saved_starts_provider: Callable[[bool], dict] | None = None,
+    saved_start_action_provider: (
+        Callable[[str, Mapping[str, str], bool], tuple[bool, str, bool, bool]] | None
+    ) = None,
     pane_provider: Callable[[int], dict] | None = None,
     pane_input_provider: (
         Callable[[int, str | None, str | None, str | None], tuple[bool, str]] | None
@@ -6009,6 +6371,8 @@ def make_web_handler(
                 mkdir_provider=mkdir_provider,
                 pins_provider=pins_provider,
                 clone_provider=clone_provider,
+                saved_starts_provider=saved_starts_provider,
+                saved_start_action_provider=saved_start_action_provider,
                 auth_enabled=auth_enabled and auth_check is not None,
                 auth_check=auth_check,
                 # web.handle_request's gate checks auth_enabled first (elif
@@ -7106,11 +7470,29 @@ def _cmd_web(args: argparse.Namespace) -> int:
                 res = pins.unpin(pin_store, path)
         return res.ok, res.message, False
 
+    # Saved starts (crr.core.saved_starts). `authenticated` is
+    # web.handle_request's fact about THIS request; it is believed only
+    # while the store also says the login is enabled with a passphrase, so
+    # no path into these closures can store a prompt, arm a schedule or read
+    # a prompt back while there is none.
+    def saved_starts_provider(authenticated: bool) -> dict:
+        login = bool(authenticated) and _login_enabled_with_passphrase(auth_store)
+        return _saved_starts_listing(config, sd, login=login)
+
+    def saved_start_action_provider(op: str, fields: Mapping[str, str],
+                                    authenticated: bool) -> tuple[bool, str, bool, bool]:
+        # Takes mutation_lock itself (`run` twice, around the settle wait):
+        # do NOT wrap it. Nothing here logs the fields.
+        login = bool(authenticated) and _login_enabled_with_passphrase(auth_store)
+        res = _saved_start_action(config, sd, op, fields, login=login, boot=boot,
+                                  tmux_spawner=tmux_spawner)
+        return res.ok, res.message, res.degraded, res.needs_login
+
     # `new_session = false` removes EVERY picker endpoint: with no provider
     # the listing is a 404 and each POST a 503, so the dashboard can neither
     # read directory names, nor start anything new, nor create a folder, nor
-    # change the pins, nor clone. `new_session_clone = false` removes the
-    # clone endpoint alone.
+    # change the pins, nor clone, nor list, save or run a saved start.
+    # `new_session_clone = false` removes the clone endpoint alone.
     new_session_on = config.get("new_session")
 
     # --- Terminal and Chat views (crr.core.pane, crr.core.chat) -------------
@@ -7244,6 +7626,9 @@ def _cmd_web(args: argparse.Namespace) -> int:
         pins_provider=pins_provider if new_session_on else None,
         clone_provider=(clone_provider
                         if new_session_on and config.get("new_session_clone") else None),
+        saved_starts_provider=saved_starts_provider if new_session_on else None,
+        saved_start_action_provider=(saved_start_action_provider
+                                     if new_session_on else None),
         # Fail-closed on a corrupt store (spec 2026-08-26 revision): the
         # gate must activate even though `login_enabled()` itself stays
         # False on corrupt (see dashboard_auth.DashboardAuthStore._read).

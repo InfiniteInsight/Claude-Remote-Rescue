@@ -176,7 +176,15 @@ from crr.core import contracts
 # opt-in SessionEnd hook: how long crr keeps its record of a deliberate end,
 # and how large `crr hook session-end`'s own log may grow; see
 # crr.core.session_end)
-CONFIG_DEFAULTS_VERSION = 41
+# v42: reserved (held by parallel work; its ledger line replaces this one at merge)
+# v43: reserved (held by parallel work; its ledger line replaces this one at merge)
+# v44: reserved (held by parallel work; its ledger line replaces this one at merge)
+# v45: added saved_starts_max / saved_start_name_max_chars /
+# saved_start_late_grace_minutes (saved starts: a folder and an optional first
+# prompt kept under a name, started with one tap or once at a set time by the
+# watchdog; how many may be saved, how long a name may be, and how late a
+# scheduled start may still run; see crr.core.saved_starts)
+CONFIG_DEFAULTS_VERSION = 45
 
 # The audit "config floor": each of these was a hardcoded prior the audit
 # caught (or a peer of one). Value is the versioned default.
@@ -476,6 +484,26 @@ DEFAULTS: dict[str, Any] = {
     # a remote server chooses part of that text, so it is kept short.
     # 0 = show nothing from git.
     "new_session_clone_error_chars": 300,
+    # Saved starts (crr.core.saved_starts; `GET`/`POST /api/saved-starts`,
+    # `crr starts`): a folder and an optional first prompt kept under a name
+    # in saved_starts.json in the state dir. Off with `new_session = false`.
+    # How many may be saved. They are a short list of things you start
+    # often, shown as buttons on a phone, and each may hold a prompt of
+    # new_session_prompt_max_bytes, so this also bounds the file. Ones saved
+    # before the cap was lowered stay listed; only a new one is refused.
+    "saved_starts_max": 20,
+    # The longest name, in characters. It is a button label: 80 is more than
+    # fits on one line of a phone and short enough to read in a list.
+    "saved_start_name_max_chars": 80,
+    # A saved start can be given ONE time at which the watchdog starts it
+    # unattended. If the watchdog first sees it more than this many minutes
+    # after that time (the machine was off or asleep, or something stopped
+    # it: no tmux, an expired Claude login, the session limit), it is marked
+    # missed and NOT run: a prompt written for 05:30 is not wanted at noon,
+    # when you may be at the keyboard. An hour rides out a slow resume from
+    # sleep or a reauth; raise it if "late" is still useful to you. There is
+    # no 0: every pass is a few seconds late, so 0 would miss every start.
+    "saved_start_late_grace_minutes": 60,
     # Dropped-Remote-Control watchdog (spec 2026-08-09, Phases 1-3). Detects
     # a session whose mobile Remote Control link has gone down, by reading
     # Claude Code's OWN per-process `bridgeSessionId` state file — see
@@ -695,6 +723,11 @@ APPLY_RULES: dict[str, str] = {
     "new_session_clone": "restart-web",
     "new_session_clone_timeout_seconds": "restart-web",
     "new_session_clone_error_chars": "restart-web",
+    # The watchdog reads the grace afresh on every pass, but the dashboard
+    # shows all three from the config it loaded at startup.
+    "saved_starts_max": "restart-web",
+    "saved_start_name_max_chars": "restart-web",
+    "saved_start_late_grace_minutes": "restart-web",
     "remote_control_watch": "restart-web",
     "launcher_tag": "restart-web",
     "reauth_success_display_ms": "restart-web",
@@ -858,6 +891,13 @@ BOUNDS: dict[str, Bounds] = {
     # any clone worth starting from a phone.
     "new_session_clone_timeout_seconds": Bounds(5, 3600, False),
     "new_session_clone_error_chars": Bounds(1, 2000, True),     # 0 = nothing from git
+    # Saved starts. 0 would refuse every save (`new_session = false` is the
+    # off switch), allow no name, and mark every scheduled start missed (a
+    # watchdog pass is always a few seconds after the time). A century of
+    # minutes at most, as for diagnose_window_minutes.
+    "saved_starts_max": _count(),
+    "saved_start_name_max_chars": _count(),
+    "saved_start_late_grace_minutes": Bounds(1, _MAX_DAYS * 1440, False),
     "rescue_prompt_timeout_seconds": _seconds(),     # rescue_auto_open skips the prompt
     # 0 = never give up on an abandoned reauth (#94).
     "reauth_timeout_seconds": _seconds(zero_ok=True),

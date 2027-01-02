@@ -134,6 +134,45 @@ The endpoints behind them are `POST /api/new-session` (`"prompt"` beside
 `"cwd"`), `POST /api/mkdir`, `POST /api/clone` and `POST /api/pins`;
 `GET /api/dirs` tells the page which of them are on offer.
 
+**Saved starts.** A saved start is a folder and an optional first prompt
+kept under a name, so a start you make often is one step. The host side is
+in this build: `crr starts` and the `/api/saved-starts` endpoints. The
+dashboard's own screen for it is separate work.
+
+```sh
+crr starts save "Morning triage" ~/projects/app --prompt "Summarise the open issues"
+crr starts run "Morning triage"                      # start it now
+crr starts schedule "Morning triage" --at "2027-01-03 05:30"
+crr starts list
+```
+
+- **Running one is a New session start.** The same folder and prompt rules
+  are checked when it is saved and again when it is run, it counts toward
+  `new_session_max_live`, and it is journaled the same way. A saved start
+  whose folder has since been deleted stays in the list, marked missing,
+  and refuses to run.
+- **A scheduled start runs once.** `schedule` gives a saved start one date
+  and time (your host's local time on the command line; stored in UTC and
+  shown both ways). crr's watchdog starts it on its first pass after that
+  time and clears the time. There is **no repeat**: a daily or weekly
+  schedule is not built.
+- **Late means missed, not late.** If the machine was off or asleep and the
+  watchdog finds the start more than `saved_start_late_grace_minutes` (60)
+  after its time, it is marked missed with the reason and is not run.
+  Inside that time it also waits on whatever would stop a revival (no
+  tmux, an expired Claude login), on the session limit and on
+  `new_session = false`. Only the watchdog runs a scheduled start, so its
+  service has to be installed and running (`crr service status`).
+- **At most once.** crr writes down that it is making the attempt, and
+  clears the time, before it starts anything. If it is killed in between,
+  the start is not made later; `crr starts list` then shows the outcome as
+  unknown.
+- **From the dashboard, a prompt needs the login.** Saving or running a
+  start that has a prompt, and scheduling any start, need the dashboard
+  login to be on. A start with no prompt can be saved and run without it.
+  At most `saved_starts_max` (20) are kept. `new_session = false` turns
+  all of it off. See [SECURITY.md](SECURITY.md).
+
 **Terminal and Chat.** Every card has a **Chat** button. It opens that
 session full-screen on a phone (a panel on a desktop) with two tabs:
 
@@ -388,6 +427,7 @@ crr hooks --uninstall  # removes that entry and nothing else
 | `crr reopen --sid ID` / `crr reopen --host-crash-loop` | Restore a session the reviver parked as `host-crash-loop` (its host kept going down shortly after each revival, so it stopped reviving it) — host-death and strike counters reset. `--sid` restores one and reopens it now; `--host-crash-loop` restores all of them and the watchdog revives them on its next pass. Strike give-ups (`gave-up`) are not eligible |
 | `crr dismiss --pid N` | Clean up a crashed session without reviving (archives it) |
 | `crr remove --pid N` | Delist a session, touch nothing else |
+| `crr starts [list \| save NAME [DIR] [--prompt TEXT] \| delete START \| run START \| schedule START --at WHEN \| unschedule START]` | Saved starts: a folder and an optional first prompt under a name. `run` starts one now, exactly as `crr new` would. `schedule --at "2027-01-03 05:30"` (host local time) has the watchdog start it **once**, unattended, at that time; more than `saved_start_late_grace_minutes` (60) late and it is marked missed instead of run. There is no repeating schedule. `START` is a name, an id, or the start of an id; `list --json` prints the `/api/saved-starts` payload |
 | `crr new [DIR] [--prompt TEXT]` | Start a **new** Claude session in `DIR` (default: the current directory) in detached tmux with Remote Control on, and journal it so the dashboard and watchdog treat it like any other session. The command-line form of the dashboard's **+ New session**. Refuses a folder that is not an enterable directory; says so when Claude Code has no trust record for the folder, because the session then waits at its folder-trust prompt (`tmux attach` to answer it). `--prompt TEXT` gives claude its first message as one argument: at most `new_session_prompt_max_bytes` (8000) bytes, and not starting with `-`, which claude would read as an option (write `--prompt="..."` for text your shell would split) |
 | `crr kick <pid>` | Restart claude in place on the same conversation |
 | `crr close <pid>` | End a live session (remote exit); no revival |

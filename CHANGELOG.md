@@ -583,6 +583,43 @@ No tag or release has been cut yet. This section describes everything on
     stand-in program in place of `claude` and a stand-in in place of
     `git`. Not tried against a real Claude Code, a real git host or a
     real phone.
+- **Saved starts, and a start at a set time (host side).** A saved start
+  is a folder and an optional first prompt kept under a name. This entry
+  is the store, the endpoints and the command line; the dashboard's screen
+  for it is separate work.
+  - `crr starts list | save NAME [DIR] [--prompt TEXT] | delete START |
+    run START | schedule START --at WHEN | unschedule START`, and
+    `GET /api/saved-starts` and `POST /api/saved-starts`
+    (`{"op": "save" | "delete" | "run" | "schedule" | "unschedule", ...}`,
+    answered in the action-result shape). Both go through the same
+    functions.
+  - Running one is a New session start: the folder and prompt rules are
+    applied when it is saved and again when it is run, it counts toward
+    `new_session_max_live`, and it is journaled with the same `origin`. A
+    saved start whose folder is gone is listed as such and refuses to run.
+  - `schedule` gives a saved start **one** time. The watchdog starts it on
+    its first pass after that time. It is not repeated: recurring
+    schedules are not built.
+  - At most once: the attempt is recorded and the time cleared before
+    anything is started, so a crash in between is never a second start.
+    The outcome is then shown as unknown.
+  - Found more than `saved_start_late_grace_minutes` (60) late, it is
+    marked missed with the reason and not run. Inside that time it waits
+    on a missing or unanswering tmux, an expired Claude login, the session
+    limit, an uncheckable folder and `new_session = false`.
+  - From the dashboard, saving or running a start that has a prompt and
+    scheduling any start need the dashboard login; a start with no prompt
+    does not. Prompt text is returned only to a logged-in request.
+  - Prompts are stored in `saved_starts.json` in the state directory, mode
+    `0600`. At most `saved_starts_max` (20) saved starts; names up to
+    `saved_start_name_max_chars` (80).
+  - `crr doctor` gains one line, `scheduled starts`, shown only when one is
+    pending, was missed, or was begun with no outcome recorded.
+  - `new_session = false` turns all of it off.
+  - Run against real tmux with a stand-in program in place of `claude`,
+    with the watchdog pass called under a controlled clock. Not tried
+    against a real Claude Code, under a real systemd or launchd timer, or
+    across a real sleep.
 
 ### Changed
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime, timedelta
 from typing import Any, Iterable, Mapping
 
 # --------------------------------------------------------------------------
@@ -201,6 +202,26 @@ PANE_CONTRACT_VERSION = 1
 # when its text was cut. `pane` and `input` are the Terminal view's own
 # answers, carried here so the composer needs no second request.
 CHAT_CONTRACT_VERSION = 1
+# The saved starts list (`GET /api/saved-starts`; see crr.core.saved_starts).
+# v1: brand new, no prior shape. `{contract, starts, degraded, prompt, limits,
+# now}`. Each row of `starts` is `{id, name, cwd, exists, has_prompt, prompt,
+# run_at, waiting, last_run, created}`. Contracted because each of these is
+# an answer a consumer must not have to guess:
+#    `degraded`: the store exists but could not be read, so an empty `starts`
+#    is not "nothing saved";
+#    `exists`: tri-state, so a folder that has gone is shown as gone (and the
+#    row stays), and "could not tell" is not "gone";
+#    `prompt` (payload): whether THIS request may save or run a prompt and
+#    set a schedule (DIRS_PROMPT_STATES). When it is "login-required" every
+#    row's `prompt` is null and `has_prompt` is all that says one exists;
+#    `run_at`, `waiting`: the one-time scheduled instant in UTC, and why a
+#    due start has not run yet;
+#    `last_run`: `{at, ok, message, scheduled, missed}` with `ok` TRI-STATE:
+#    null is "crr began the start and never recorded how it ended", which is
+#    neither a success nor a failure;
+#    `now`: the host's clock, so a page on a phone with another clock or
+#    time zone compares `run_at` against the clock that will act on it.
+SAVED_STARTS_CONTRACT_VERSION = 1
 # The Settings modal's tunnel-provider row (spec 2026-09-08, tunnel slice 2).
 # Brand new: no prior unversioned shape to backfill.
 # v2 adds override_tunnel_name/override_hostname (UX rework 2026-09-09): the
@@ -283,6 +304,20 @@ DASHBOARD_AUTH_STORE_VERSION = 1
 # and says the store is unreadable) and is never overwritten. Brand new: no
 # prior unversioned shape.
 PINS_STORE_VERSION = 1
+# v1: saved_starts.json — the saved starts, `{"v", "starts": [entry]}` in
+# the order they were saved (see crr.core.saved_starts). An entry is
+# `{"id", "name", "cwd", "prompt", "run_at", "waiting", "last_run",
+# "created"}`: `prompt` is "" when there is none; `run_at` is the one-time
+# scheduled instant (an ISO-8601 UTC string) or null; `waiting` is why a due
+# start has not run yet, or null; `last_run` is null or `{"at", "ok",
+# "message", "scheduled", "missed"}` with `ok` tri-state (null: the attempt
+# was written down before the start and its outcome never was). It is read
+# back by the watchdog of whichever crr is installed then, and what it holds
+# decides whether a claude is started unattended, so unlike the older stores
+# an unstamped file is refused too (there is no legacy shape), and a file
+# this build does not understand is refused whole: nothing runs from it and
+# it is never overwritten. Brand new.
+SAVED_STARTS_STORE_VERSION = 1
 # v1: config_overrides.json (#161) — the crr-owned overlay of settings
 # changes, layered over the user's hand-owned config.toml (which crr never
 # writes). Brand new: no prior unversioned shape.
@@ -1041,6 +1076,20 @@ DIRS_PROMPT_STATES = ("available", "login-required")
 # as above; "no-git": there is no `git` where the dashboard runs; "off":
 # `new_session_clone = false` (the endpoint answers 503).
 DIRS_CLONE_STATES = ("available", "login-required", "no-git", "off")
+
+# A saved start as it is STORED (SAVED_STARTS_STORE_VERSION) and the record
+# of its last run.
+SAVED_START_KEYS = ("id", "name", "cwd", "prompt", "run_at", "waiting", "last_run",
+                    "created")
+SAVED_START_RUN_KEYS = ("at", "ok", "message", "scheduled", "missed")
+# `GET /api/saved-starts` (SAVED_STARTS_CONTRACT_VERSION). A row is the stored
+# entry plus `exists` and `has_prompt`; its `prompt` is nullable where the
+# stored one is not.
+SAVED_STARTS_PAYLOAD_KEYS = ("contract", "starts", "degraded", "prompt", "limits", "now")
+SAVED_START_ROW_KEYS = ("id", "name", "cwd", "exists", "has_prompt", "prompt", "run_at",
+                        "waiting", "last_run", "created")
+SAVED_STARTS_LIMIT_KEYS = ("max", "name_max_chars", "prompt_max_bytes",
+                           "late_grace_minutes")
 TUNNEL_PAYLOAD_KEYS = (
     "contract", "provider", "origin", "override", "config_default",
     "cloudflare_tunnel_name", "cloudflare_hostname",
@@ -1521,6 +1570,113 @@ def validate_chat_payload(payload: Any) -> None:
     if (payload["pane"] == "ok") != (payload["pane_detail"] == ""):
         raise ContractError(f"{what} 'pane_detail' must be empty exactly when pane is ok")
     _require_input_fields(payload, what)
+
+
+# --------------------------------------------------------------------------
+# Saved starts (see SAVED_STARTS_STORE_VERSION, SAVED_STARTS_CONTRACT_VERSION).
+# --------------------------------------------------------------------------
+
+def utc_instant(value: Any) -> datetime | None:
+    """``value`` as an aware UTC datetime if it is an ISO-8601 string that
+    names an instant IN UTC (offset zero), else None. A string with no
+    offset names no instant, and one with another offset is not the stored
+    form."""
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if when.tzinfo is None or when.utcoffset() != timedelta(0):
+        return None
+    return when
+
+
+def _require_utc_instant(value: Any, what: str) -> None:
+    if utc_instant(value) is None:
+        raise ContractError(f"{what} must be an ISO-8601 instant in UTC, got {value!r}")
+
+
+def _validate_saved_start_run(run: Any, what: str) -> None:
+    run = _require_mapping(run, what)
+    _require_exact_keys(run, SAVED_START_RUN_KEYS, what)
+    _require_utc_instant(run["at"], f"{what} 'at'")
+    if run["ok"] is not None:
+        _require_type(run["ok"], bool, f"{what} 'ok'")
+    _require_type(run["message"], str, f"{what} 'message'")
+    _require_type(run["scheduled"], bool, f"{what} 'scheduled'")
+    _require_type(run["missed"], bool, f"{what} 'missed'")
+    # A missed start is a scheduled one that was not attempted: it cannot
+    # also be a success, an unknown, or a tap.
+    if run["missed"] and (run["ok"] is not False or not run["scheduled"]):
+        raise ContractError(f"{what} 'missed' needs 'ok' false and 'scheduled' true")
+
+
+def _validate_saved_start_fields(entry: Mapping[str, Any], what: str) -> None:
+    """The fields a stored entry and a listed row share."""
+    if not valid_session_id(entry["id"]):       # a crr-generated UUID
+        raise ContractError(f"{what} 'id' is not a UUID")
+    if not isinstance(entry["name"], str) or not entry["name"]:
+        raise ContractError(f"{what} 'name' must be a non-empty string")
+    if not isinstance(entry["cwd"], str) or not entry["cwd"].startswith("/"):
+        raise ContractError(f"{what} 'cwd' must be an absolute path")
+    if entry["run_at"] is not None:
+        _require_utc_instant(entry["run_at"], f"{what} 'run_at'")
+    if entry["waiting"] is not None:
+        _require_type(entry["waiting"], str, f"{what} 'waiting'")
+    if entry["last_run"] is not None:
+        _validate_saved_start_run(entry["last_run"], f"{what} 'last_run'")
+    _require_utc_instant(entry["created"], f"{what} 'created'")
+
+
+def validate_saved_start(entry: Any) -> None:
+    """Raise ContractError unless ``entry`` is a stored saved start this
+    build can read. The name and folder rules a NEW entry must pass are
+    ``crr.core.saved_starts``'s; this is the shape."""
+    entry = _require_mapping(entry, "saved start")
+    _require_exact_keys(entry, SAVED_START_KEYS, "saved start")
+    _validate_saved_start_fields(entry, "saved start")
+    _require_type(entry["prompt"], str, "saved start 'prompt'")
+
+
+def validate_saved_starts_payload(payload: Any) -> None:
+    """Raise ContractError unless ``payload`` is a valid /api/saved-starts
+    body."""
+    what = "/api/saved-starts"
+    payload = _require_mapping(payload, f"{what} payload")
+    _require_exact_keys(payload, SAVED_STARTS_PAYLOAD_KEYS, f"{what} payload")
+    _require_contract(payload, SAVED_STARTS_CONTRACT_VERSION, what)
+    _require_type(payload["degraded"], bool, f"{what} 'degraded'")
+    _require_enum(payload["prompt"], DIRS_PROMPT_STATES, f"{what} 'prompt'")
+    _require_utc_instant(payload["now"], f"{what} 'now'")
+    limits = _require_mapping(payload["limits"], f"{what} 'limits'")
+    _require_exact_keys(limits, SAVED_STARTS_LIMIT_KEYS, f"{what} 'limits'")
+    for key in SAVED_STARTS_LIMIT_KEYS:
+        value = limits[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ContractError(f"{what} 'limits.{key}' must be an int >= 1")
+    _require_type(payload["starts"], list, f"{what} 'starts'")
+    seen: set[str] = set()
+    for row in payload["starts"]:
+        row = _require_mapping(row, f"{what} row")
+        _require_exact_keys(row, SAVED_START_ROW_KEYS, f"{what} row")
+        _validate_saved_start_fields(row, f"{what} row")
+        if row["id"] in seen:
+            raise ContractError(f"{what} row 'id' {row['id']} is listed twice")
+        seen.add(row["id"])
+        if row["exists"] is not None:
+            _require_type(row["exists"], bool, f"{what} row 'exists'")
+        _require_type(row["has_prompt"], bool, f"{what} row 'has_prompt'")
+        # The text travels only with "available", and never disagrees with
+        # the flag: a consumer can trust either one.
+        if payload["prompt"] == "available":
+            _require_type(row["prompt"], str, f"{what} row 'prompt'")
+            if bool(row["prompt"]) != row["has_prompt"]:
+                raise ContractError(f"{what} row 'has_prompt' disagrees with 'prompt'")
+        elif row["prompt"] is not None:
+            raise ContractError(
+                f"{what} row 'prompt' must be null when the payload's 'prompt' is "
+                "'login-required'")
 
 
 # --------------------------------------------------------------------------

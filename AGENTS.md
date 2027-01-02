@@ -100,7 +100,7 @@ the declaration codifies what the code already does.
   version constant in `crr/core/contracts.py` carries a per-version ledger
   comment saying what that bump changed; `tests/test_version_ledger.py` fails on a hole.
   **Dashboard-managed stores** — `exclusions.json`, `settings.json`,
-  `bridge_kicks.json`, `pinned_folders.json` in the state dir — are read back by later crr builds
+  `bridge_kicks.json`, `pinned_folders.json`, `saved_starts.json` in the state dir — are read back by later crr builds
   and so need the same treatment; see #36.
 - **Golden baseline (P9):** adopted (#41) — `tests/test_golden_sessions.py`.
   A frozen, made-up journal and the answer of every live probe

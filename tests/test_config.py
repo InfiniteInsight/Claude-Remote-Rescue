@@ -138,7 +138,11 @@ def test_vestigial_keys_are_gone_and_version_bumped():
     # `autokick coverage` line warns; was reachability.BLIND_WARN_FRACTION).
     # v41 (2027-01-01): session_end_keep_days / session_end_log_max_bytes
     # (#170 — the opt-in SessionEnd hook's record retention and log cap).
-    assert cfg.CONFIG_DEFAULTS_VERSION == 41
+    # v42, v43, v44: reserved (held by parallel work).
+    # v45 (2027-01-02): saved_starts_max / saved_start_name_max_chars /
+    # saved_start_late_grace_minutes (saved starts and the one-time scheduled
+    # start; see tests/test_saved_starts.py).
+    assert cfg.CONFIG_DEFAULTS_VERSION == 45
     assert cfg.DEFAULTS["session_end_keep_days"] == 30
     assert cfg.DEFAULTS["session_end_log_max_bytes"] == 65536
     assert cfg.APPLY_RULES["session_end_keep_days"] == "live"
@@ -659,6 +663,20 @@ def test_new_session_clone_keys_defaults_and_ranges():
         cfg.check_value("new_session_clone_error_chars", 2001)
     with pytest.raises(cfg.ConfigError):
         cfg.check_value("new_session_clone", "yes")
+
+
+def test_saved_start_defaults_and_ranges():
+    assert cfg.DEFAULTS["saved_starts_max"] == 20
+    assert cfg.DEFAULTS["saved_start_name_max_chars"] == 80
+    assert cfg.DEFAULTS["saved_start_late_grace_minutes"] == 60
+    for key in ("saved_starts_max", "saved_start_name_max_chars",
+                "saved_start_late_grace_minutes"):
+        # Each is shown by the dashboard from the config `crr web` loaded.
+        assert cfg.APPLY_RULES[key] == "restart-web"
+        # 0 saves nothing, names nothing, and misses every start.
+        with pytest.raises(cfg.ConfigError):
+            cfg.check_value(key, 0)
+        cfg.check_value(key, 1)
 
 
 def test_new_session_pin_cap_default():

@@ -303,8 +303,80 @@ trust from the folder it was cloned into.
 If you do not want this surface, set `new_session = false` in
 `config.toml` and restart the dashboard: `/api/dirs` then answers `404` and
 `/api/new-session`, `/api/mkdir`, `/api/pins` and `/api/clone` answer
-`503`. To keep New session and remove only cloning, set
+`503` (and saved starts go with them, see the next section). To keep New session and remove only cloning, set
 `new_session_clone = false`.
+
+## Saved starts: a stored prompt, and a start nobody is watching
+
+A saved start is a folder and an optional first prompt kept under a name
+(`crr starts`, `GET`/`POST /api/saved-starts`). Running one by hand adds
+nothing to the New session section above: it is the same start, under the
+same rules, checked again at the moment it runs. Two things are new.
+
+**A prompt is stored on the host.** Until now crr recorded a first prompt
+nowhere. A saved start's prompt is kept in `saved_starts.json` in crr's
+state directory, readable by the service user only (mode `0600`), until
+you delete the saved start. It is not written to the journal, to a log or
+to any message crr returns. `GET /api/saved-starts` returns the text only
+to a request that is logged in to the dashboard; any other request gets
+`has_prompt` and no text.
+
+**A scheduled start is an agent started with a prompt while nobody is
+there.** This is what limits it:
+
+- **Who can set one.** From the dashboard: only a logged-in request. Saving
+  a start with a prompt, running one that has a prompt, and scheduling any
+  start (prompt or not) are refused unless the dashboard login is enabled
+  with a passphrase and this request carries its session. The check is made
+  by the server at each request, not by the page. Switching the login off
+  later does not cancel what was already scheduled: unschedule it (that
+  needs no login) or set `new_session = false`. From the host:
+  `crr starts` needs no dashboard login, because anyone who can run it can
+  already run `claude` as that user.
+- **What it can run.** Only `claude`, in a folder and with a prompt that
+  both pass every New session rule when the start is saved, when it is
+  scheduled and again when it runs: an existing directory the service user
+  can enter; a prompt of at most `new_session_prompt_max_bytes` that does
+  not begin with `-` and has no control characters; the prompt handed to
+  `claude` as one argument, never through a shell. A saved start cannot
+  carry options, a command or a different program, and it cannot be edited:
+  to change it you delete it and save another. It does not answer Claude
+  Code's folder-trust prompt, so a scheduled start in an untrusted folder
+  waits at that prompt.
+- **How many and how often.** One time per saved start, no repetition; at
+  most `saved_starts_max` (20) saved starts; and each start counts toward
+  `new_session_max_live`, so scheduled starts cannot exceed the number of
+  sessions the picker itself may have running.
+- **At most once.** The watchdog clears the time and records "attempt made"
+  in the store before it starts anything, in one step under crr's lock. A
+  refusal, a crash or a power cut after that leaves nothing a later pass
+  would start again. The cost is the other direction: a crash in that
+  window means the start may not have happened, and crr says the outcome
+  is unknown instead of guessing.
+- **Never late.** A start found more than `saved_start_late_grace_minutes`
+  (60) after its time is marked missed and not run, so a machine that was
+  asleep does not start an agent hours after you meant it to.
+- **Not on "can't tell".** A due start waits while tmux is missing or does
+  not answer, while the Claude login on the host has expired, while the
+  session limit is reached, while its folder cannot be checked, and while
+  `new_session = false`. If that lasts past the grace, it is missed.
+  If `saved_starts.json` cannot be read, nothing in it runs and crr does
+  not overwrite it.
+
+What this does not limit: what the prompt tells Claude to do, and what
+Claude is permitted to do in that folder. Those are Claude Code's own
+permission settings for the folder, exactly as for a session you start
+yourself. A scheduled start also runs whether or not anyone is logged in
+to the dashboard at that moment; the login is checked when it is set.
+
+The names, folders and messages of saved starts are data and must reach a
+page through `textContent` only, like every other picker string.
+
+`new_session = false` turns saved starts off with the rest of New session:
+`GET /api/saved-starts` answers `404`, `POST /api/saved-starts` answers
+`503`, `crr starts schedule` is refused, and the watchdog starts nothing
+that was scheduled (`crr starts run` from the host's own shell still
+works, as `crr new` does).
 
 ## Terminal and Chat: what seeing and typing into a session adds
 
